@@ -164,7 +164,8 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": (
                         "ID of a memory this one corrects or updates. Verify that the correction applies to the "
-                        "same device, project or setting and preserve the other valid details. Weaker evidence never replaces a stronger "
+                        "same device, project or setting, and give the whole memory with only what is wrong changed: "
+                        "a text that leaves out its other details is not saved. Weaker evidence never replaces a stronger "
                         "memory, and only the user's own words replace the user's statements: otherwise both are "
                         "kept and the user is asked which is right."
                     ),

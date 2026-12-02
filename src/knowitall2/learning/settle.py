@@ -538,7 +538,8 @@ def _apply_all(memory: Memory, items: list[_Item], kept: list[_Item], decisions:
                 standing[index] = item.record.id
                 continue
             if (item.status == "corrected" and target is not None and _correction_loses(item, target) and
-                    memory.may_supersede_checked(item.record, target, actor="learner", operation="correct")[0]):
+                    memory.may_supersede_checked(item.record, target, actor="learner", operation="correct",
+                                                disputed=item.disputed)[1] == memory.DROPS_DETAILS):
                 # A correction may change the detail it disputes, not drop the ones it does not: one that loses
                 # an undisputed name, number or "not" is a rewording, and goes as a lossy merge does: the original
                 # stands, no longer provisional, and the rewording stands beside it. No question: nothing
@@ -549,7 +550,8 @@ def _apply_all(memory: Memory, items: list[_Item], kept: list[_Item], decisions:
                 standing[index] = item.record.id
                 continue
             replaced = memory.supersede_checked(item.record.id, ids[0], actor="learner", operation="correct",
-                                                reason=f"the final pass corrected it as [{ids[0]}]")
+                                                reason=f"the final pass corrected it as [{ids[0]}]",
+                                                disputed=item.disputed)
             if replaced != memory.ALLOWED:
                 # The user's own words, or better evidence than the correction has: it stands, no longer
                 # provisional, and the correction stands beside it with a question for the user, never silently
@@ -681,12 +683,9 @@ def _correction_loses(item: _Item, target: RecordRow | None) -> bool:
     review did not name as wrong: a name, number or polarity word of the original missing from the target and
     not in the review's ``disputed`` quote. A correction keeps every detail it does not dispute (review
     2026-10-24, F-07b); significant words are not counted, since a correction may reword what it keeps."""
-    from .maintenance import lost_details
-
     if item.record is None or target is None:
         return False
-    disputed = " ".join(item.disputed.casefold().split())
-    return any(detail not in disputed for detail in lost_details(item.record.text, target.text))
+    return bool(Memory.correction_drops(item.record, target.text, disputed=item.disputed))
 
 
 def _dedup_record(item: _Item) -> RecordRow | None:
@@ -729,7 +728,8 @@ def _retire(memory: Memory, item: _Item, run: str | None) -> str:
             # gate's detail check would read the wrong original, so it goes as the correction it is.
             done = memory.supersede_checked(record.id, target.id, actor="learner",
                                             operation="correct" if item.corrected else "repeat",
-                                            reason=f"the final pass found it {why} [{target.id}]")
+                                            reason=f"the final pass found it {why} [{target.id}]",
+                                            disputed=item.disputed if item.corrected else None)
         else:
             done = memory.retire_checked(record.id, actor="learner", reason=f"the final pass retired it ({why})")
         if done != memory.ALLOWED:

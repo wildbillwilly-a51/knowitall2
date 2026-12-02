@@ -12,6 +12,7 @@ import math
 import re
 import sqlite3
 from collections import Counter, deque
+from difflib import SequenceMatcher
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from itertools import islice
@@ -21,7 +22,8 @@ from .. import journal, review
 from ..secrets import redact
 from ..commands import COMMAND_TAG, RULE_TAG
 from ..memory import (
-    DISPUTED_TAG, PROVISIONAL_TAG, VERIFICATION_STRENGTH, Memory, MemoryInputError, _stem, in_users_words,
+    DISPUTED_TAG, PROVISIONAL_TAG, VERIFICATION_STRENGTH, Memory, MemoryInputError, _STOPWORDS as _SMALL_WORDS,
+    _stem, in_users_words,
     fts_query, is_users_choice, keywords,
     same_statement, significant_words,
 )
@@ -1315,10 +1317,12 @@ def apply_finding(
                 else:
                     outcomes.append("not queued (evidence could not be rechecked)")
             elif (VERIFICATION_STRENGTH[newer.verification] < VERIFICATION_STRENGTH[older.verification]
-                  or not memory.may_supersede_checked(older, newer, actor="maintenance", operation="outdated")[0]):
+                  or memory.may_supersede_checked(older, newer, actor="maintenance", operation="outdated")[1]
+                  not in ("", memory.DROPS_DETAILS)):
                 outcomes.append(_asked(review.ask_conflict(memory, older, newer)))
                 busy.update((older.id, newer.id))
             elif not _one_literal_change(older.text, newer.text):
+                # Stricter than the gate's one changed detail: maintenance changes a literal, never a word.
                 _protect_record(memory, older)
                 if left_alone is not None:
                     left_alone.append(f"outdated [{older.id}] by [{newer.id}] needs a checked correction")
@@ -1537,6 +1541,45 @@ def lost_details(source: str, combined: str) -> set[str]:
     lost.update(set(_NUMBERS.findall(source)) - numbers)
     lost.update(_polarity(source) - polarity)
     return lost
+
+
+def correction_drops(before: str, after: str, *, disputed: str | None = None) -> list[str]:
+    """What correcting ``before`` to ``after`` changes beyond one detail; empty when it keeps the rest.
+
+    A correction changes what is wrong and keeps every other claim of the memory: one that names a port and a
+    recovery page, corrected for the port, still names the page (Codex review of the pilot, 2026-12-02). Every
+    correction that is not the user's own goes through this one rule (``Memory.may_supersede_checked``).
+
+    With ``disputed``, the review's quote of what is wrong (the final pass), every hard detail (``lost_details``)
+    it does not quote must stay; significant words are not counted, since that correction may reword what it
+    keeps (review 2026-10-24, F-07b). Without a quote (an agent's ``remember(replaces=)``, a settled conflict,
+    maintenance), nothing says which detail is the correction, so the statement is compared word by word, in
+    order, as maintenance does (``_one_literal_change``): at most one of its words, small words aside, may be
+    removed or replaced, or one "not" added, and anything else may be added. Counting missing details instead
+    let two ports become one ("ports 1445 and 445" to "port 8443"), moved a port from one service to another,
+    and let the newer side of a conflict, worded on its own, drop the older side's other claims after a week
+    with no one looking (Codex review of this gate). Two sides worded apart are not settled this way: the
+    question stays open until someone says the whole memory again. Returns the words changed, in order.
+    """
+
+    if disputed is not None:
+        quoted = " ".join(disputed.casefold().split())
+        return sorted(detail for detail in lost_details(before, after) if detail not in quoted)
+    old, new = _compared_words(before), _compared_words(after)
+    changed = []
+    for tag, start, end, added_start, added_end in SequenceMatcher(a=old, b=new, autojunk=False).get_opcodes():
+        if tag in ("replace", "delete"):
+            changed += [word for word in old[start:end] if word not in _SMALL_WORDS]
+        if tag in ("replace", "insert"):
+            # An added "not" turns a claim around, wherever it goes.
+            changed += [word for word in new[added_start:added_end] if _POLARITY.fullmatch(word)]
+    return list(dict.fromkeys(changed)) if len(changed) > 1 else []
+
+
+def _compared_words(text: str) -> list[str]:
+    """``text``'s words for a word-by-word comparison: casefolded, without the punctuation around them."""
+
+    return [word for word in (token.strip(".,;:!?()[]{}\"'").casefold() for token in text.split()) if word]
 
 
 # Each input's significant words stay too: "nightly", "encrypted", "restic", "read-only" carry meaning that

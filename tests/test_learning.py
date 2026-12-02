@@ -1244,6 +1244,30 @@ class KnownMemoryTests(LearningTestCase):
         self.assertEqual("observed", self.store.get(replaced.superseded_by).verification)
         self.assertEqual(0, self.store.count_open_questions())
 
+    def test_an_update_that_drops_the_other_details_of_a_known_memory_stands_beside_it(self) -> None:
+        # Codex review of the pilot, 2026-12-02: a correction of one detail replaced the whole memory and lost the
+        # rest. The learner cannot say the whole memory again, so both stand and a question asks which is right.
+        older = self.known("The homelab router runs OpenWrt 22.03 and its admin page is /cgi-bin/luci.")
+        report, _ = self.learn_from(self.candidate(
+            "The homelab router runs OpenWrt 23.05.3.", relation="updates", known_id=older.id,
+        ))
+        self.assertEqual({"saved with a question": 1}, dict(report.outcomes))
+        self.assertEqual("active", self.store.get(older.id).status)
+        [question] = self.store.open_questions(limit=5)
+        self.assertEqual(("conflict", older.id), (question["kind"], question["record_ids"][0]))
+
+    def test_an_update_already_known_that_drops_details_still_asks(self) -> None:
+        # Codex review of this gate: when the part was already known, the question was skipped.
+        older = self.known("The homelab router runs OpenWrt 22.03 and its admin page is /cgi-bin/luci.")
+        part = self.known("The homelab router runs OpenWrt 23.05.3.", subjects=["router"], scope="global")
+        report, _ = self.learn_from(self.candidate(
+            "The homelab router runs OpenWrt 23.05.3.", relation="updates", known_id=older.id,
+        ))
+        self.assertEqual({"saved with a question": 1}, dict(report.outcomes))
+        self.assertEqual(("active", "active"), (self.store.get(older.id).status, self.store.get(part.id).status))
+        [question] = self.store.open_questions(limit=5)
+        self.assertEqual(("conflict", [older.id, part.id]), (question["kind"], question["record_ids"]))
+
     def test_an_update_of_an_unrelated_memory_leaves_it_alone(self) -> None:
         # A sloppy or steered model names a known memory the candidate is not about (review 2026-10-04, L-M1).
         backups = self.known("The NAS backup target is nas01.lab.local:/volume1/backups.", subjects=["NAS"])

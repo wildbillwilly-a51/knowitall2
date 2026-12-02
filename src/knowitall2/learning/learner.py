@@ -18,7 +18,8 @@ from typing import Any, Callable
 
 from .. import journal, review
 from ..memory import (
-    KINDS, PREFERENCE_TAG, PROVISIONAL_TAG, VERIFICATION_FOR_SOURCE, VERIFICATION_STRENGTH, Memory, MemoryInputError,
+    KINDS, PREFERENCE_TAG, PROVISIONAL_TAG, VERIFICATION_FOR_SOURCE, VERIFICATION_STRENGTH, CorrectionDropsDetails,
+    Memory, MemoryInputError, RememberResult,
     _stem, _tokens, in_users_words, is_users_choice, keywords, may_replace_unasked, significant_words,
 )
 from ..quotes import _ELISION, letters, nearly_quoted_in as _nearly_quoted_in, quoted_in as _quoted_in
@@ -942,8 +943,9 @@ def _save_candidate(memory: Memory, candidate: dict[str, Any], dossier: Dossier,
         replaces, older = older.id, None
     elif older is not None and _word_for_word(older.text, checked["text"]):
         return "already known", [older.id]   # nothing to ask: a preference saying what a rule says, word for word
-    try:
-        result = memory.remember(
+
+    def save(replaces: str | None) -> RememberResult:
+        return memory.remember(
             checked["text"],
             kind=checked["kind"],
             subjects=checked["subjects"],
@@ -955,10 +957,21 @@ def _save_candidate(memory: Memory, candidate: dict[str, Any], dossier: Dossier,
             project=dossier.project if dossier.worked_elsewhere else None,
             session=dossier.session_id,
         )
+
+    dropping = None
+    try:
+        try:
+            result = save(replaces)
+        except CorrectionDropsDetails as refused:
+            # It corrects the known memory but drops its other details: both stand, and a question asks which
+            # is right, as for a correction on weaker evidence (Codex review of the pilot, 2026-12-02). Asked
+            # also when the part was already known, since it still disagrees with the whole.
+            replaces, older, dropping = None, refused.older, refused.older
+            result = save(None)
     except MemoryInputError:
         return "rejected (not accepted by memory)", []
     ids = [result.record.id] + ([replaces] if replaces else [])
-    if result.status == "already_known":
+    if result.status == "already_known" and dropping is None:
         return ("updated" if result.replaced else "already known"), ids
     if older is not None:
         review.ask_conflict(memory, older, result.record)

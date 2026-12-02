@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.12.15 (2026-12-02)
+
+- **A correction keeps what it does not correct.** When an agent saves a
+  memory that replaces another, it may change one detail and add more, but
+  it may not leave out the older memory's other details. A replacement that
+  would drop them is not saved; the agent is told what it left out and asked
+  to give the whole memory with only what is wrong changed. Your own words
+  still replace anything.
+- **Conflicts no longer settle by dropping details.** When two memories
+  disagree and the newer one leaves out what the older one says, neither an
+  agent's check, the background review nor the week-old fallback replaces the
+  older one any more. Both stay, and the question waits for a whole
+  correction. Learning keeps both and asks, instead of replacing.
+
 ## 0.12.14 (2026-12-02)
 
 - **Maintenance reviews each memory version exactly.** New and changed

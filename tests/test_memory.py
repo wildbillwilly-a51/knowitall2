@@ -10,7 +10,7 @@ from _support import Clock, make_repository
 
 from knowitall2 import chats, journal
 from knowitall2.identity import find_git_root, identify, identify_remote
-from knowitall2.memory import Memory, MemoryInputError, fts_query
+from knowitall2.memory import CorrectionDropsDetails, Memory, MemoryInputError, _content_hash, fts_query
 from knowitall2.server import accounts
 from knowitall2.store import Store
 
@@ -89,6 +89,91 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual("superseded", self.store.get(old.record.id).status)
         with self.assertRaises(MemoryInputError):
             self.remember("The build server is build03.", replaces=old.record.id)
+
+    def test_a_correction_of_one_detail_keeps_the_other_details_of_the_memory(self) -> None:
+        # Codex review of the pilot, 2026-12-02: "port 445" replacing "port 1445 and recovery page /status" made
+        # /status disappear from recall. A correction changes what is wrong and keeps the rest.
+        old = self.remember("The NAS SMB service listens on port 1445 and its recovery page is /status.",
+                            source="observed").record
+        with self.assertRaises(CorrectionDropsDetails) as refused:
+            self.remember("The NAS SMB service listens on port 445.", source="observed", replaces=old.id)
+        message = str(refused.exception)
+        self.assertIn("/status", message)
+        self.assertIn(f"replaces={old.id}", message)
+        self.assertIn(old.text, message)
+        # Nothing was saved or changed.
+        self.assertEqual(("active", 1), (self.store.get(old.id).status, self.store.stats()["active"]))
+        self.assertIsNone(self.store.find_active_duplicate(
+            _content_hash("The NAS SMB service listens on port 445.", "project", old.project_id),
+            text="The NAS SMB service listens on port 445."))
+        # Said whole, with only the port changed, it replaces the memory and keeps the page.
+        fixed = self.remember("The NAS SMB service listens on port 445 and its recovery page is /status.",
+                              source="observed", replaces=old.id)
+        self.assertEqual(old.id, fixed.replaced.id)
+        self.assertIn(fixed.record.id, self.recall("recovery page status"))
+        # What a correction adds is not counted.
+        again = self.remember("The NAS SMB service listens on port 139 and its recovery page is /status, behind the VPN.",
+                              source="observed", replaces=fixed.record.id)
+        self.assertEqual(fixed.record.id, again.replaced.id)
+
+    def test_a_correction_already_known_is_refused_when_it_drops_details(self) -> None:
+        old = self.remember("The CI runner is ci01 and caches to /var/cache/ci.", source="observed").record
+        known = self.remember("The CI runner is ci02.", source="observed").record
+        with self.assertRaises(CorrectionDropsDetails):
+            self.remember("The CI runner is ci02.", source="observed", replaces=old.id)
+        self.assertEqual(("active", "active"), (self.store.get(old.id).status, self.store.get(known.id).status))
+        self.assertEqual([], self.store.open_questions(limit=5))
+
+    def test_the_users_own_words_correct_a_memory_whatever_they_leave_out(self) -> None:
+        old = self.remember("The NAS SMB service listens on port 1445 and its recovery page is /status.",
+                            source="observed").record
+        said = self.remember("The NAS SMB service listens on port 445.", source="user", replaces=old.id)
+        self.assertEqual(old.id, said.replaced.id)
+        corrected = self.memory.correct(said.record.id, "SMB is off.")
+        self.assertEqual(said.record.id, corrected.replaced.id)
+        # And an agent's correction that drops details never gets past the user's own rule: kept, and asked.
+        rule = self.remember("Never deploy on Fridays or during the backup window at 02:00.", kind="rule",
+                             source="user").record
+        newer = self.remember("Deploying on Fridays is fine.", replaces=rule.id)
+        self.assertEqual((None, rule.id), (newer.replaced, newer.kept.id))
+        self.assertEqual("active", self.store.get(rule.id).status)
+
+    def test_the_gate_keeps_what_a_correction_does_not_correct_on_every_path(self) -> None:
+        older = self.remember("The NAS SMB service listens on port 1445 and its recovery page is /status.",
+                              source="observed").record
+        part = self.remember("The NAS SMB service listens on port 445.", source="observed").record
+        for operation in ("replace", "settle", "correct", "outdated"):
+            with self.subTest(operation):
+                self.assertEqual((False, Memory.DROPS_DETAILS), self.memory.may_supersede_checked(
+                    older, part, actor="agent", operation=operation))
+        # Compared word by word: two ports do not become one, nor does a port move to another service (Codex
+        # review of this gate, 2026-12-02).
+        from knowitall2.learning.maintenance import correction_drops
+
+        self.assertEqual(["ports", "1445", "445"], correction_drops("The service listens on ports 1445 and 445.",
+                                                                    "The service listens on port 8443."))
+        self.assertTrue(correction_drops(
+            "The main service listens on port 1445. The backup service listens on port 445.",
+            "The main service listens on port 445 for the backup service."))
+        for before, after in (("The build server is build01.", "The build server is build02."),
+                              ("The NAS backup runs nightly at 02:00.", "The NAS backup runs weekly on Sundays at 02:00."),
+                              ("Don't expose port 1445.", "Expose port 1445."),
+                              ("nas01 SMB port is 1445", "nas01 serves SMB on port 445")):
+            with self.subTest(before):
+                self.assertEqual([], correction_drops(before, after))
+        # An added "not" is a change of its own; alone, it is the one change.
+        self.assertEqual(["1445", "not"], correction_drops(
+            "The service listens on port 1445 and the recovery page is enabled.",
+            "The service listens on port 445 and the recovery page is not enabled."))
+        self.assertEqual([], correction_drops("The recovery page is enabled.", "The recovery page is not enabled."))
+        # The final pass's quote of what is wrong lets that much change, and no more.
+        self.assertEqual((True, ""), self.memory.may_supersede_checked(
+            older, part, actor="learner", operation="correct", disputed="port 1445 and its recovery page is /status"))
+        self.assertEqual((False, Memory.DROPS_DETAILS), self.memory.may_supersede_checked(
+            older, part, actor="learner", operation="correct", disputed="port 1445"))
+        # The user's own choice, and a tool rule written again, are not held to it.
+        self.assertEqual((True, ""), self.memory.may_supersede_checked(older, part, actor="user", operation="settle"))
+        self.assertEqual((True, ""), self.memory.may_supersede_checked(older, part, actor="learner", operation="rule"))
 
     def test_replacing_with_what_is_already_known_supersedes_the_old_memory(self) -> None:
         # Audit 2026-10-09: the duplicate was confirmed and the replacement silently dropped.
@@ -727,8 +812,12 @@ class GateTests(unittest.TestCase):
                                                                           operation="correct"))
         self.assertEqual("unknown operation 'tidy'", self.memory.supersede_checked(known.id, lossy.id,
                                                                                    actor="learner", operation="tidy"))
+        # It changes what the review quoted as wrong and keeps the rest (Codex review of the pilot, 2026-12-02).
+        self.assertEqual("it would drop details it does not correct", self.memory.supersede_checked(
+            known.id, lossy.id, actor="learner", operation="correct", reason="corrected"))
         self.assertEqual("done", self.memory.supersede_checked(known.id, lossy.id, actor="learner",
-                                                               operation="correct", reason="corrected"))
+                                                               operation="correct", reason="corrected",
+                                                               disputed="must not be restarted"))
         self.assertEqual(("superseded", "corrected"), (self.store.get(known.id).status,
                                                        self.store.get(known.id).retired_reason))
         self.assertEqual("not active", self.memory.supersede_checked(known.id, lossy.id, actor="user", operation="correct"))

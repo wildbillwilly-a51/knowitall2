@@ -8,7 +8,7 @@ import re
 import unicodedata
 import uuid
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as _replace_fields
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
@@ -128,6 +128,21 @@ _STEM_MINIMUM = 4
 
 class MemoryInputError(ValueError):
     """A request the caller can fix; the message explains how."""
+
+
+class CorrectionDropsDetails(MemoryInputError):
+    """A correction (``remember`` with ``replaces``) that would drop details of the memory it replaces besides the
+    one it corrects. Nothing was saved; the message tells the agent how to correct it instead."""
+
+    def __init__(self, older: RecordRow, dropped: Sequence[str]) -> None:
+        self.older, self.dropped = older, list(dropped)
+        super().__init__(
+            f"Not saved: this would replace [{older.id}] but leaves out more of it than one corrected detail "
+            f"({', '.join(dropped)}). [{older.id}] says: \"{_shorten(older.text, 300)}\" A correction keeps what "
+            f"it does not correct, so the other details are not lost: call remember again with replaces={older.id} "
+            "and the whole memory, changing only what is wrong. If its other details are wrong too, forget "
+            f"[{older.id}] with the reason, then save this without replaces."
+        )
 
 
 @dataclass(frozen=True)
@@ -386,19 +401,20 @@ class Memory:
             if existing is not None and not touch_existing:
                 return RememberResult("already_known", existing, None, None)
             if existing is not None:
+                stronger = max(existing.verification, verification, key=VERIFICATION_STRENGTH.__getitem__)
+                # Replacing another memory with what is already known: the known memory takes its place, judged
+                # by the evidence it now has, not the caller's alone (review 2026-10-24, F-03).
+                replaced, kept = self._to_replace(replaces, stronger, keeping=existing.id)
+                self._refuse_dropping(replaced, existing, verification=stronger, source=source)
                 promoted = kind == "rule" and source == "user" and existing.kind != "rule"
                 if promoted:
                     self.store.promote_to_rule(existing.id, agent=self.agent, now=now)
-                stronger = max(existing.verification, verification, key=VERIFICATION_STRENGTH.__getitem__)
                 self.store.confirm(existing.id, verification=stronger, now=now)
                 have = {tag.casefold() for tag in existing.tags}
                 added = [tag for tag in tag_list if tag.casefold() not in have]
                 # Saying it again with new tags adds them; only the user's own words change a rule.
                 if added and (existing.kind != "rule" or source == "user"):
                     self.store.set_tags(existing.id, [*existing.tags, *added], now=now)
-                # Replacing another memory with what is already known: the known memory takes its place, judged
-                # by the evidence it now has, not the caller's alone (review 2026-10-24, F-03).
-                replaced, kept = self._to_replace(replaces, stronger, keeping=existing.id)
                 if replaced is not None and self.supersede_checked(
                         replaced.id, existing.id, actor="user" if source == "user" else "agent",
                         operation="replace") != self.ALLOWED:
@@ -420,6 +436,9 @@ class Memory:
             if recorded_at is not None:
                 now = recorded_at
             replaced, kept = self._to_replace(replaces, verification)
+            if replaced is not None:
+                self._refuse_dropping(replaced, _replace_fields(replaced, kind=kind, text=body),
+                                      verification=verification, source=source)
             record_id = self._new_id()
             self.store.insert_record(
                 record_id=record_id,
@@ -452,6 +471,20 @@ class Memory:
 
                 review.ask_conflict(self, kept, record)
         return RememberResult("saved", record, replaced, kept)
+
+    def _refuse_dropping(self, replaced: RecordRow | None, newer: RecordRow, *, verification: str,
+                         source: str) -> None:
+        """Refuse, before anything is written, an agent's correction the gate would refuse for dropping details of
+        ``replaced`` besides the one it corrects (``may_supersede_checked``). The agent can say the whole memory
+        again; saving the part beside it would leave the two disagreeing (Codex review of the pilot, 2026-12-02).
+        Refused for other reasons (the user's own words), it goes on: both are kept and the user is asked."""
+
+        if replaced is None or source == "user":
+            return
+        _, why = self.may_supersede_checked(replaced, newer, actor="agent", operation="replace",
+                                            verification=verification)
+        if why == self.DROPS_DETAILS:
+            raise CorrectionDropsDetails(replaced, self.correction_drops(replaced, newer.text))
 
     def _to_replace(
         self, replaces: str | None, verification: str, *, keeping: str | None = None,
@@ -712,10 +745,14 @@ class Memory:
     # operation of neither class is refused: a new path must say which it is.
     MERGE_OPERATIONS = frozenset({"merge", "duplicate", "repeat", "combine"})
     CORRECTION_OPERATIONS = frozenset({"correct", "outdated", "settle", "replace", "rule", "said_again"})
+    # Corrections that rewrite on their own: a tool rule written again from the lessons it names, and the user's
+    # words said again (``same_statement``). Every other correction keeps what it does not correct.
+    REWRITE_OPERATIONS = frozenset({"rule", "said_again"})
     ALLOWED = "done"
+    DROPS_DETAILS = "it would drop details it does not correct"
 
     def may_supersede_checked(self, older: RecordRow, newer: RecordRow, *, actor: str, operation: str,
-                              verification: str | None = None) -> tuple[bool, str]:
+                              verification: str | None = None, disputed: str | None = None) -> tuple[bool, str]:
         """Whether ``newer`` may take the place of ``older``: (allowed, why not).
 
         The user's own choice always may. Otherwise the evidence must be at least as strong and the user's
@@ -724,7 +761,11 @@ class Memory:
         older one has (``maintenance.keeps_everything``), since a replacement may reword but never lose. A
         correction (``CORRECTION_OPERATIONS``) may change details, but never on weaker evidence: the final
         pass's correction whose evidence came out weaker than what it corrects stands beside it, with a
-        question for the user (Codex review of the gate, 2026-10-24).
+        question for the user (Codex review of the gate, 2026-10-24). And it changes only what is wrong: one
+        that drops the older memory's other claims is refused (``maintenance.correction_drops``; ``disputed``
+        is the final pass's quote of what is wrong), unless it rewrites on its own (``REWRITE_OPERATIONS``).
+        A memory may hold several claims, and a correction of one of them silently lost the others (Codex
+        review of the pilot, 2026-12-02).
         """
 
         if actor == "user":
@@ -739,17 +780,28 @@ class Memory:
 
             if not keeps_everything([older.text], newer.text):
                 return False, "it would lose details"
+        elif operation not in self.REWRITE_OPERATIONS and self.correction_drops(older, newer.text, disputed=disputed):
+            return False, self.DROPS_DETAILS
         return True, ""
 
+    @staticmethod
+    def correction_drops(older: RecordRow, text: str, *, disputed: str | None = None) -> list[str]:
+        """What a correction of ``older`` to ``text`` changes beyond one detail (the rule:
+        ``maintenance.correction_drops``)."""
+
+        from .learning.maintenance import correction_drops
+
+        return correction_drops(older.text, text, disputed=disputed)
+
     def supersede_checked(self, older_id: str, newer_id: str, *, actor: str, operation: str,
-                          reason: str | None = None) -> str:
+                          reason: str | None = None, disputed: str | None = None) -> str:
         """Put ``newer`` in the place of ``older`` when the rules allow. Returns ``ALLOWED``, or why not; nothing
         is changed when refused, and the caller decides what to do instead (keep both, ask the user)."""
 
         older, newer = self.store.get(older_id), self.store.get(newer_id)
         if older is None or newer is None or older.status != "active" or older.id == newer.id:
             return "not active"
-        allowed, why = self.may_supersede_checked(older, newer, actor=actor, operation=operation)
+        allowed, why = self.may_supersede_checked(older, newer, actor=actor, operation=operation, disputed=disputed)
         if not allowed:
             return why
         self.store.supersede(older.id, newer.id, now=self._clock(), reason=reason)

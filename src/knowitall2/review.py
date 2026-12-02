@@ -696,6 +696,16 @@ def settle_task(memory: Memory, task_id: str, *, choice: str, found: str, certai
         outcome = settle(memory, question, choice, by=who, evidence=found)
         if outcome:
             return f"Settled: {outcome}"
+        dropped = _drops_if_used(memory, question) if choice == "use_new" else None
+        if dropped:
+            # Not the user's to decide, even for what the user said about a system: the agent may correct it,
+            # with the whole statement (Codex review of this gate, 2026-12-02).
+            older, newer = dropped
+            if not leave_unresolved(memory, question["id"], finding=f"{who} checked: {found}"):
+                return "Those memories already changed, so nothing was needed. Thanks."
+            return (f"Thanks. [{newer}] does not replace [{older}]: [{older}] also says what [{newer}] leaves out, "
+                    f"so both stay as they are, with your finding. If you know the whole correct statement, save it "
+                    f"with remember, replaces={older}, changing only what is wrong.")
         routed = _not_settled(memory, question, finding=f"{who} checked: {found}",
                               reason="Only you can change something you said yourself.")
         if routed == "escalated":
@@ -715,6 +725,19 @@ def settle_task(memory: Memory, task_id: str, *, choice: str, found: str, certai
             return "Those memories already changed, so nothing was needed. Thanks."
         memory.store.set_question_stage(question["id"], stage="checking", finding=unsure, now=memory.now())
     return "Thanks. Your note is kept; the check stays open for a session whose work shows the answer."
+
+
+def _drops_if_used(memory: Memory, question: dict[str, Any]) -> tuple[str, str] | None:
+    """(older, newer) ids when using the newer memory of a conflict was refused because it drops the older one's
+    other details (``Memory.DROPS_DETAILS``): the agent can then say the whole correct statement instead."""
+
+    records = [memory.store.get(record_id) for record_id in question["record_ids"]]
+    if len(records) != 2 or any(record is None or record.status != "active" for record in records):
+        return None
+    older, newer = records
+    checked = "observed" if newer.verification == "unverified" else newer.verification   # as ``settle`` counts it
+    _, why = memory.may_supersede_checked(older, newer, actor="agent", operation="settle", verification=checked)
+    return (older.id, newer.id) if why == memory.DROPS_DETAILS else None
 
 
 def offer_tasks(store: Store, *, project_id: str | None, record_ids: list[str] | tuple = (), limit: int = 1,

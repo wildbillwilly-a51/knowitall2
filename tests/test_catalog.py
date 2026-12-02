@@ -353,11 +353,11 @@ class QuestionFlowTests(CatalogTestCase):
         save_settings(LearnerSettings(enabled=True))
         self.now = datetime.fromisoformat(self.clock().replace("Z", "+00:00"))
 
-    def conflict(self, *, older_source="observed", older_kind="fact", newer_source="inferred"):
+    def conflict(self, *, older_source="observed", older_kind="fact", newer_source="inferred",
+                 newer_text="The Cisco access points were tested with a two-certificate chain without logs."):
         older = self.save("The Cisco access points reject the controller certificate at depth 0.", source=older_source,
                           kind=older_kind)
-        newer = self.save("The Cisco access points were tested with a two-certificate chain without logs.",
-                          source=newer_source)
+        newer = self.save(newer_text, source=newer_source)
         review.ask_conflict(self.memory, older, newer)
         [question] = self.store.open_questions(limit=5)
         return older, newer, question
@@ -370,13 +370,22 @@ class QuestionFlowTests(CatalogTestCase):
         }]}
 
     def test_a_clear_conflict_is_settled_without_anyone(self) -> None:
-        older, newer, question = self.conflict(newer_source="observed")
+        older, newer, question = self.conflict(
+            newer_source="observed", newer_text="The Cisco access points reject the controller certificate at depth 1.")
         self.assertEqual([], review.for_user(self.store, now=self.now))
         report = self.run_catalog(FakeEngine(review=[self.decide(question, "use_new", certain=True)]))
         self.assertEqual({"settled": 1}, dict(report.questions))
         self.assertEqual("superseded", self.store.get(older.id).status)
         [event] = self.store.events(kinds=["settle"])
         self.assertEqual(("KnowItAll2", "use_new"), (event["agent"], event["outcome"]))
+
+    def test_the_review_never_settles_for_a_newer_memory_that_drops_what_the_older_says(self) -> None:
+        # Codex review of the correction gate, 2026-12-02: the newer side, worded on its own, does not say what the
+        # older says besides the point they disagree on, so it goes to an agent, who can say the whole memory.
+        older, newer, question = self.conflict(newer_source="observed")
+        report = self.run_catalog(FakeEngine(review=[self.decide(question, "use_new", certain=True)]))
+        self.assertEqual({"sent to an agent": 1}, dict(report.questions))
+        self.assertEqual(("active", "active"), (self.store.get(older.id).status, self.store.get(newer.id).status))
 
     def test_the_review_never_settles_a_conflict_for_the_weaker_memory(self) -> None:
         # Review 2026-10-11, L-M5: an unverified memory that only claimed to be a later observation replaced an
@@ -496,7 +505,8 @@ class QuestionFlowTests(CatalogTestCase):
 
     def test_questions_are_reviewed_even_when_filing_always_has_work(self) -> None:
         # From 2026-09-28 to 10-08 every run spent its two calls filing and describing, and the review never ran.
-        older, newer, question = self.conflict(newer_source="observed")
+        older, newer, question = self.conflict(
+            newer_source="observed", newer_text="The Cisco access points reject the controller certificate at depth 1.")
         engine = FakeEngine(review=[self.decide(question, "use_new", certain=True)])
         with mock.patch.object(cataloguer, "FILE_BATCH", 1):  # the two unfiled memories alone fill the budget
             report = self.run_catalog(engine, budget=2)

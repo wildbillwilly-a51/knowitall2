@@ -88,6 +88,55 @@ class EvidenceTests(ReviewTestCase):
         self.assertEqual((second.id, "active"), (self.store.get(first.id).superseded_by,
                                                  self.store.get(second.id).status))
 
+    def test_settling_for_a_newer_memory_never_drops_the_other_details_of_the_older(self) -> None:
+        # Codex review of the pilot, 2026-12-02: the newer memory corrects one detail of a memory that says more.
+        older = self.save("The NAS SMB service listens on port 1445 and its recovery page is /status.",
+                          source="observed")
+        newer = self.save("The NAS SMB service listens on port 445.", source="observed")
+        self.assertTrue(review.ask_conflict(self.memory, older, newer))
+        [question] = self.store.open_questions(limit=5)
+        task = review.start_check(self.memory, question, [older, newer], plain=None, labels=None, reason=None)
+        reply = review.settle_task(Memory(self.store, agent="codex", clock=self.clock), task, choice="use_new",
+                                   found="smbstatus shows port 445", certain=True)
+        self.assertIn(f"[{older.id}] also says what [{newer.id}] leaves out", reply)
+        self.assertIn(f"replaces={older.id}", reply)
+        self.assertEqual(("active", "active"), (self.store.get(older.id).status, self.store.get(newer.id).status))
+        # Nor does a week without an answer settle it for the newer one.
+        self.assertFalse(review._settled_by_evidence(self.memory, question["id"]))
+        self.assertEqual("active", self.store.get(older.id).status)
+
+    def test_a_week_without_an_answer_never_drops_what_only_the_older_memory_says(self) -> None:
+        # Codex review of the correction gate, 2026-12-02: worded on its own, the newer observation would replace
+        # the older after a week with no one looking, and the encryption fact would be gone.
+        older = self.save("The service listens on port 1445 and encrypts backups.", source="observed")
+        newer = self.save("The service listens on port 445.", source="observed")
+        self.assertTrue(review.ask_conflict(self.memory, older, newer))
+        [question] = self.store.open_questions(limit=5)
+        review.start_check(self.memory, question, [older, newer], plain=None, labels=None, reason=None)
+        self.clock.value = "2026-10-05T12:00:00Z"
+        counts = review.expire_tasks(self.memory)
+        self.assertNotIn("settled by evidence", counts)
+        self.assertEqual(1, counts.get("unresolved"))
+        self.assertEqual(("active", "active"), (self.store.get(older.id).status, self.store.get(newer.id).status))
+
+    def test_an_incomplete_correction_of_what_the_user_said_about_a_system_is_the_agents_to_finish(self) -> None:
+        # Codex review of this gate: it was handed to the user as "the user's own words", though the agent may
+        # correct a system fact the user stated, with the whole statement.
+        older = self.save("The NAS SMB service listens on port 1445 and its recovery page is /status.",
+                          source="user")
+        newer = self.save("The NAS SMB service listens on port 445.", source="observed")
+        self.assertTrue(review.ask_conflict(self.memory, older, newer))
+        [question] = self.store.open_questions(limit=5)
+        task = review.start_check(self.memory, question, [older, newer], plain=None, labels=None, reason=None)
+        agent = Memory(self.store, agent="codex", clock=self.clock)
+        reply = review.settle_task(agent, task, choice="use_new", found="smbstatus shows port 445", certain=True)
+        self.assertIn(f"replaces={older.id}", reply)
+        self.assertNotIn("the user decides", reply)
+        self.assertEqual("unresolved", self.store.question_stage(question["id"])["stage"])
+        whole = agent.remember("The NAS SMB service listens on port 445 and its recovery page is /status.",
+                               source="observed", replaces=older.id, project_path=self.project)
+        self.assertEqual(older.id, whole.replaced.id)
+
     def test_a_dispute_ends_with_its_question_however_it_closes(self) -> None:
         # Candidate review, C-M3: a closed question left its memory "disputed" for good.
         older, newer, question, task = self.disagree()
