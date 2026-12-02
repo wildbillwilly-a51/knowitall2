@@ -237,6 +237,56 @@ class MemoryTests(unittest.TestCase):
         self.assertIn(decision.record.id, everywhere)
         self.assertIn("project alpha", everywhere)
 
+    def test_pointers_require_exact_selective_identity(self) -> None:
+        self.remember("OrchidSensorQ27 is queued for deployment.", scope="project")
+        similar = self.remember("OrchidSensorQ270 was configured on a different network.",
+                                scope="project", project_path=self.other).record
+        self.assertNotIn(similar.id, self.recall("OrchidSensorQ27"))
+        for number in range(6):
+            self.remember(f"OrchidSensorQ27 was mentioned in project journal number {number}.",
+                          scope="project", project_path=self.other)
+        self.assertNotIn("Related project records", self.recall("OrchidSensorQ27"))
+
+    def test_many_local_mentions_keep_a_selective_pointer_visible(self) -> None:
+        setup = self.remember("OrchidSensorQ27 was configured in the other project.",
+                              scope="project", project_path=self.other).record
+        for number in range(6):
+            self.remember(f"OrchidSensorQ27 appears in this site's inventory entry {number}.", scope="project")
+        self.assertIn(setup.id, self.recall("orchidsensorq27"))
+        self.remember("Use sha256 to check the site manifest.", scope="project")
+        unrelated = self.remember("Use sha256 to check the other manifest.", scope="project",
+                                  project_path=self.other).record
+        self.assertNotIn(unrelated.id, self.recall("sha256"))
+
+    def test_exact_device_subject_can_link_a_lowercase_name(self) -> None:
+        self.remember("The local address for nas01 is still unconfirmed.", subjects=["nas01"], scope="project")
+        setup = self.remember("The lab address for nas01 was documented here.", subjects=["nas01"],
+                              scope="project", project_path=self.other).record
+        self.assertIn(setup.id, self.recall("nas01"))
+
+    def test_recheck_is_visible_until_a_checked_same_scope_correction(self) -> None:
+        from knowitall2.learning.maintenance import queue_recheck
+
+        older = self.remember("The Codex peer default timeout under CedarRunner is 240 seconds.",
+                              source="observed", scope="global").record
+        newer = self.remember("The Codex peer default timeout under CedarRunner is 600 seconds.",
+                              source="observed", scope="global").record
+        claude = self.remember("The Claude peer default timeout under CedarRunner is 240 seconds.",
+                               source="observed", scope="global").record
+        self.assertTrue(queue_recheck(self.memory, older, newer))
+        recalled = self.recall(older.id)
+        self.assertIn(f"unresolved recheck against [{newer.id}]", recalled)
+        self.assertEqual("active", self.store.get(older.id).status)
+        self.assertEqual(Memory.ALLOWED, self.memory.supersede_checked(
+            older.id, newer.id, actor="maintenance", operation="outdated"
+        ))
+        result = self.recall("CedarRunner peer timeout")
+        self.assertIn(newer.id, result)
+        self.assertIn(claude.id, result)
+        self.assertNotIn(older.id, result)
+        self.assertEqual(newer.id, self.store.get(older.id).superseded_by)
+        self.assertIn("240 seconds", self.store.get(older.id).text)
+
     def test_global_memories_are_shared_across_projects(self) -> None:
         fact = self.remember("GitLab runs at gitlab.example.com.")
         self.assertEqual("global", fact.record.scope)

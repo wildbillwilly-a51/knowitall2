@@ -109,6 +109,13 @@ class Engines:
         other = _other(primary) or CLAUDE
         return self._try(other, None, "upkeep").engine
 
+    def filing_on(self, backend: str) -> Any:
+        """Resume a deferred filing batch on its original backend when available."""
+        if backend in (CLAUDE, CODEX):
+            return self._try(backend, backend, "deferred filing",
+                             as_primary=backend == getattr(self.primary, "name", None)).engine
+        return None
+
     def _unusable(self, backend: str) -> str | None:
         """Why ``backend`` cannot run now, read before it is built (no engine process for a paused engine)."""
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import contextmanager
 import re
 import sqlite3
 import sys
@@ -16,11 +17,11 @@ from typing import Any
 
 from .. import commands as shell_commands
 from .. import journal
-from ..connected import maintenance_turn, renew_maintenance_turn, share_quietly
+from ..connected import is_connected, maintenance_turn, renew_maintenance_turn, share_quietly
 from ..memory import Memory
 from ..paths import database_path
-from ..store import Store, StoreError
-from . import ledger, moments
+from ..store import Store, StoreError, maintenance_pressure
+from . import health, ledger, moments
 from .dossier import build_dossiers
 from .extractor import (
     ClaudeCliExtractor,
@@ -31,7 +32,7 @@ from .extractor import (
     find_claude_cli,
     find_codex_cli,
 )
-from .cataloguer import CATALOG_AGENT, CatalogReport, run_catalog
+from .cataloguer import CATALOG_AGENT, CatalogReport, due_attached_filing, run_catalog
 from .command_tags import BATCH as COMMAND_BATCH, TagReport, tag_commands
 from .command_tags import waiting as command_waiting
 from .tool_rules import GROUPS_PER_CALL as RULE_GROUPS, RuleReport, write_rules
@@ -39,11 +40,12 @@ from .tool_rules import RULES_AGENT, retire_orphans
 from .tool_rules import waiting as rules_waiting
 from .cataloguer import plan as catalog_plan
 from .learner import LEARNER_AGENT, SET_ASIDE_DAYS, SETTLED, SETTLED_EVENT_INDEX, LearnReport, learn
-from .maintenance import MAINTENANCE_AGENT, EngineReviewer, MaintenanceReport, maintain, retire_old_status
+from .maintenance import MAINTENANCE_AGENT, EngineReviewer, MaintenanceReport, maintain, pressure_issues, retire_old_status
 from .settle import confirm_stale
 from .state import (
-    CLAUDE_MODEL, FORMER_CLAUDE_MODELS, LearnerSettings, LearnerState, LockBusy, RunLock, day_ago, learner_lock,
-    load_settings, save_settings, source_held, upkeep_allowance,
+    CLAUDE_MODEL, FORMER_CLAUDE_MODELS, MAINTENANCE_RESERVE, OBSERVATION_ONLY, LearnerSettings, LearnerState,
+    LockBusy, RunLock,
+    day_ago, learner_lock, load_settings, maintenance_reserve_left, save_settings, source_held, upkeep_allowance,
 )
 from .transcripts import claude_code_logs, codex_logs, is_codex_log, read_session, session_folder, session_logs
 from .transcripts import line_boundary as _line_boundary
@@ -166,6 +168,8 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
         reconcile_questions(store)   # before learning, which can stop early (Codex review 2026-11-15)
         requested = learn_requests(store, state, settings, extractor, engines=engines)
         if not sweep or requested.blocked:
+            if sweep:
+                _note_learning_backlog(state, settings, blocked=True)
             if requested.saved and not requested.blocked:
                 # File what was just learned, so "What it knows" shows it: part of the work, not of upkeep, and on
                 # the engine that learned it (the plan's attached upkeep; the primary when several engines did).
@@ -175,7 +179,7 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
                 with ledger.context(mode="work-request", trigger="filing after work"):
                     filing = run_catalog(memory=Memory(store, agent=CATALOG_AGENT), engine=filer, state=state,
                                          run=run, budget=min(2, _remaining_budget(work_limits(settings), state, used=0)),
-                                         origin="work")
+                                         origin="work", coalesce_filing=True)
                 if filing.calls:
                     journal.record(store, "catalog", filing.describe(), outcome="stopped" if filing.blocked else "ok",
                                    agent=CATALOG_AGENT, run=run, details=filing.details())
@@ -196,6 +200,7 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
                 engines=engines,
             )
         print(report.describe(dry_run=False))
+        _note_learning_backlog(state, settings, blocked=bool(report.blocked or report.engine_blocks))
         if report.calls or report.blocked or report.held:
             moments.add_news(news_entry(report, settings, reason="catch-up", run=run, requests=[]))
         # What the quick pass saved from a chat that will not be settled (learning was off, the log is gone).
@@ -203,26 +208,34 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
                             if entry.get("pending_reviews") or int(entry.get("offset", 0)) > int(entry.get("settled", 0))}
         confirm_stale(Memory(store, agent=LEARNER_AGENT, record_events=False), now=datetime.now(timezone.utc),
                       exclude_sessions=pending_sessions)
-        retire_old_status(Memory(store, agent=MAINTENANCE_AGENT))
+        expired = retire_old_status(Memory(store, agent=MAINTENANCE_AGENT)) if settings.maintenance_calls_per_day else 0
         reconcile_questions(store)
         upkeep = filing = None
         # Upkeep runs on the primary engine, or on the other one when the primary cannot run now.
         worker = _upkeep_engine(engines, extractor)
         if not report.blocked and worker is not None:
-            share_quietly(store)
-            with maintenance_turn() as ours:
+            synced = sync_usable(share_quietly(store))
+            if not synced:
+                # Shared upkeep decides from what other computers changed: on a store that failed to sync it
+                # could review stale versions and report stale health. It waits for the next good sync.
+                print("The sync before tidying up failed; tidying up is left for later.")
+            with maintenance_turn() if synced else _no_turn() as ours:
                 if ours:
                     # Maintenance, the catalog, and noting commands follow learning, each with its own calls a day:
                     # learning from the user's work used up the daily limit, and maintenance made none in 13 days
                     # (2026-10-11).
-                    moments.set_now({"since": moments.now_iso(), "doing": "tidying up memories"})
-                    upkeep = maintain(
-                        memory=Memory(store, agent=MAINTENANCE_AGENT), reviewer=EngineReviewer(worker),
-                        state=state, budget=_upkeep_budget(settings, state, "maintenance"), dry_run=False, run=run,
-                    )
-                    print(upkeep.describe(dry_run=False))
+                    if settings.maintenance_calls_per_day:
+                        moments.set_now({"since": moments.now_iso(), "doing": "tidying up memories"})
+                        upkeep = maintain(
+                            memory=Memory(store, agent=MAINTENANCE_AGENT), reviewer=EngineReviewer(worker),
+                            state=state, budget=_upkeep_budget(settings, state, "maintenance"), dry_run=False, run=run,
+                        )
+                        upkeep.budget_left = _upkeep_budget(settings, state, "maintenance")
+                        print(upkeep.describe(dry_run=False))
+                        # Published while the lease is still held: only the lease holder speaks for health.
+                        _note_maintenance_pressure(store, upkeep, ordinary_left=upkeep.budget_left)
                     # Maintenance can take long: hold the turn again for the catalogue, or leave it for later.
-                    if not upkeep.blocked and renew_maintenance_turn():
+                    if (upkeep is None or not upkeep.blocked) and renew_maintenance_turn():
                         moments.set_now({"since": moments.now_iso(), "doing": "filing memories under systems"})
                         filing = run_catalog(
                             memory=Memory(store, agent=CATALOG_AGENT), engine=worker, state=state, run=run,
@@ -236,9 +249,24 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
                             if not tagging.blocked:
                                 write_waiting_rules(store, worker, state=state, run=run, budget=min(
                                     RULE_CALLS_PER_RUN, _upkeep_budget(settings, state, "commands")))
-                else:
+                elif synced:
                     print("Another computer sharing this memory is tidying it up, or the server cannot be "
                           "reached; tidying up is left for later.")
+        if not report.blocked:
+            # Attached filing was already local work. Renewing or losing the maintenance lease must not
+            # strand it. Let the ordinary catalog satisfy any pending filing first when it can.
+            _flush_attached_filing(store, worker, state, run, engines=engines)
+        if settings.maintenance_calls_per_day:
+            if upkeep is None:
+                # Without the lease (or an engine) this computer only counts the queue for doctor. That count
+                # is not the lease holder's: it neither enters the daily trend nor changes incident health.
+                memory = Memory(store, agent=MAINTENANCE_AGENT)
+                upkeep = maintain(memory=memory, reviewer=None, state=None, budget=0, dry_run=True)
+                upkeep.origin = OBSERVATION_ONLY
+                upkeep.budget_left = _upkeep_budget(settings, state, "maintenance")
+                upkeep.observe(state, memory.now())
+                state.save()
+            upkeep.statuses_expired = expired
         record_learning_run(store, run, report, upkeep, engine=extractor, seconds=time.monotonic() - started,
                             filing=filing)
         journal.prune(store)
@@ -247,6 +275,53 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
         share_quietly(store)
     finally:
         store.close()
+
+
+@contextmanager
+def _no_turn():
+    yield False
+
+
+def sync_usable(result: Any) -> bool:
+    """Whether shared upkeep may work from this store now: always when not connected; when connected, only
+    after a sync that reported no problem (``share_quietly`` returns None when it failed outright)."""
+    if not is_connected():
+        return True
+    return result is not None and not getattr(result, "problem", None)
+
+
+def _note_learning_backlog(state: LearnerState, settings: LearnerSettings, *, blocked: bool) -> None:
+    now = datetime.now(timezone.utc)
+    try:
+        backlog = state.backlog(quiet_before=(now - timedelta(minutes=settings.settle_minutes)).timestamp(),
+                                remember_waiting=True)
+        left = max(0, settings.max_calls_per_day - state.limited_calls_since(day_ago(now)))
+        health.observe_learning(now=now, waiting=backlog["waiting"], oldest=backlog["oldest"],
+                                resumed_oldest=backlog["resumed_oldest"], budget_left=left, blocked=blocked,
+                                incomplete=bool(backlog["unreadable"]))
+    except Exception:
+        journal.problem("learning", "Could not record the final-review backlog observation.")
+
+
+def _flush_attached_filing(store: Store, worker: Any, state: LearnerState, run: str, *, engines: Any) -> None:
+    memory = Memory(store, agent=CATALOG_AGENT)
+    backend = due_attached_filing(memory)
+    if backend is None:
+        return
+    if backend == "default":
+        engine = worker
+    elif engines is not None:
+        engine = engines.filing_on(backend)
+    else:
+        engine = worker if backend == getattr(worker, "name", None) else None
+    if engine is None:
+        return
+    with ledger.context(mode="work-request", trigger="deferred filing"):
+        report = run_catalog(memory=memory, engine=engine, state=state, run=run, budget=1,
+                             origin="work", file_only=True)
+    if report.calls or report.blocked:
+        journal.record(store, "catalog", report.describe(), outcome="stopped" if report.blocked else "ok",
+                       agent=CATALOG_AGENT, run=run, details=report.details())
 
 
 def let_provisional_stand() -> None:
@@ -651,7 +726,38 @@ def maintenance_details(report: MaintenanceReport) -> dict:
         "groups": dict(report.statuses()), "calls": report.calls, "deferred": report.deferred,
         "failed": report.failed, "changes": dict(report.changes), "blocked": report.blocked,
         "usage": dict(report.usage), "left_alone": report.left_alone, "near_repeats": report.near_repeats,
+        "queue": report.queue_details(),
+        "origin": report.origin, "budget_left": report.budget_left,
+        "observed_intake": report.observed_intake, "observed_since": report.observed_since,
+        "statuses_expired": report.statuses_expired,
     }
+
+
+def _note_maintenance_pressure(store: Store, report: MaintenanceReport, *, ordinary_left: int | None) -> None:
+    """Publish the health of a maintenance run made while holding the lease (only such a run may)."""
+
+    now = datetime.now(timezone.utc)
+    day = now.date().isoformat()
+    key = "maintenance.pressure_notice_day"
+    try:
+        queue = report.queue_details()
+        latest = ((queue["ready_versions"], ordinary_left, queue["actionable_priority_versions"])
+                  if report.origin == "maintenance" and type(ordinary_left) is int else None)
+        # This run's own sample counts for today even before its journal entry is written.
+        trend = (maintenance_pressure(store.connection, now, latest=latest) if queue["ready_versions"]
+                 else {"growing_at_cap": False})
+        issues = pressure_issues(queue, trend, now) if queue["ready_versions"] else []
+        blocked = bool(report.blocked or (report.calls > 0 and report.failed == report.calls))
+        # Without three comparable days the trend says nothing: open pressure stays as it was.
+        pressure = bool(issues) if issues or trend.get("trend_known", True) else None
+        health.observe_maintenance(now=now, ready=queue["ready_versions"], budget_left=ordinary_left,
+                                   pressure=pressure, blocked=blocked, worked=bool(report.completed_versions),
+                                   growing_at_cap=trend["growing_at_cap"])
+        if issues and store.get_meta(key) != day:
+            journal.problem("maintenance", "Maintenance is falling behind. " + ". ".join(issues).capitalize() + ".")
+            store.set_meta(key, day)
+    except (StoreError, sqlite3.Error, OSError):
+        journal.problem("maintenance", "Could not read the queue trend for the maintenance warning.")
 
 
 def run_maintain(arguments: argparse.Namespace) -> int:
@@ -666,7 +772,20 @@ def run_maintain(arguments: argparse.Namespace) -> int:
             "`knowitall2 maintain --dry-run`, or turn learning on with `knowitall2 learn --enable`."
         )
         return 0
-    engine = None if arguments.dry_run else primary_engine(settings, arguments.model)
+    backend = getattr(arguments, "backend", None)
+    engine = None
+    if not arguments.dry_run:
+        if backend is None:
+            engine = primary_engine(settings, arguments.model)
+        else:
+            is_codex = backend == "codex-cli"
+            model = arguments.model or (settings.codex_model if is_codex else settings.claude_model)
+            engine = build_engine(backend, model or None)
+            if engine is None or (arguments.model and engine.model != arguments.model):
+                print("The requested maintenance engine or model is unavailable.", file=sys.stderr)
+                return 1
+            if is_codex:
+                engine.effort = settings.codex_effort
     if not arguments.dry_run and engine is None:
         print("knowitall2: neither Claude Code nor Codex was found, so no review can run yet.", file=sys.stderr)
         return 1
@@ -674,7 +793,9 @@ def run_maintain(arguments: argparse.Namespace) -> int:
         if arguments.dry_run:
             return _maintain_once(None, None, settings, dry_run=True)
         with learner_lock():
-            return _maintain_once(EngineReviewer(engine), LearnerState(), settings, dry_run=False)
+            return _maintain_once(EngineReviewer(engine), LearnerState(), settings, dry_run=False,
+                                  within_daily_limit=getattr(arguments, "within_daily_limit", False),
+                                  reserve=getattr(arguments, "reserve", False))
     except LockBusy:
         print("A learning run is in progress; it reviews memories when it finishes.")
         return 0
@@ -866,31 +987,49 @@ def _engine_name(backend: str) -> str:
     return _ENGINE_NAMES.get(backend, backend)
 
 
-def _maintain_once(reviewer, state, settings: LearnerSettings, *, dry_run: bool) -> int:
+def _maintain_once(reviewer, state, settings: LearnerSettings, *, dry_run: bool,
+                   within_daily_limit: bool = False, reserve: bool = False) -> int:
     if not dry_run:
         with maintenance_turn() as ours:
             if not ours:
                 print("Another computer sharing this memory is tidying it up, or the server cannot be reached; "
                       "try again later.")
                 return 0
-            return _maintain_now(reviewer, state, settings, dry_run=False)
+            return _maintain_now(reviewer, state, settings, dry_run=False,
+                                 within_daily_limit=within_daily_limit, reserve=reserve)
     return _maintain_now(reviewer, state, settings, dry_run=True)
 
 
-def _maintain_now(reviewer, state, settings: LearnerSettings, *, dry_run: bool) -> int:
+def _maintain_now(reviewer, state, settings: LearnerSettings, *, dry_run: bool,
+                  within_daily_limit: bool = False, reserve: bool = False) -> int:
+    origin = MAINTENANCE_RESERVE if reserve else ("maintenance" if within_daily_limit else "user")
+    budget = 0 if state is None else settings.max_calls_per_run
+    if reserve and state is not None:
+        budget = min(budget, maintenance_reserve_left(settings, state, datetime.now(timezone.utc)))
+        if not budget:
+            print("No maintenance reserve is available on this computer. No review calls were started.")
+            return 0
+    if within_daily_limit and state is not None:
+        budget = min(budget, _upkeep_budget(settings, state, origin))
+        if not budget:
+            print("Today's maintenance allowance is used. No review calls were started.")
+            return 0
     store = Store.open(database_path())
     try:
-        if not dry_run:
-            share_quietly(store)
-        # The user asked for it now: held back neither by the daily limit nor by upkeep's own calls.
-        budget = 0 if state is None else settings.max_calls_per_run
+        if not dry_run and not sync_usable(share_quietly(store)):
+            print("The sync before maintenance failed. No review calls were started; try again later.")
+            return 0
         run = None if dry_run else new_run_id()
         with ledger.context(mode="user", trigger="maintain command"):
             report = maintain(
                 memory=Memory(store, agent=MAINTENANCE_AGENT), reviewer=reviewer, state=state, budget=budget,
-                dry_run=dry_run, run=run, origin="user",
+                dry_run=dry_run, run=run, origin=origin,
             )
         if run is not None:
+            if within_daily_limit:
+                report.budget_left = _upkeep_budget(settings, state, origin)
+            elif reserve:
+                report.budget_left = maintenance_reserve_left(settings, state, datetime.now(timezone.utc))
             changed = sum(report.changes.get(name, 0) for name in ("merged duplicate", "replaced outdated",
                                                                     "retired snapshot"))
             outcome = "stopped" if report.blocked else ("ok" if report.calls else "nothing to review")
@@ -900,11 +1039,13 @@ def _maintain_now(reviewer, state, settings: LearnerSettings, *, dry_run: bool) 
                            details=maintenance_details(report))
             if report.blocked:
                 journal.problem("maintenance", f"maintenance stopped: {report.blocked}")
+            if settings.maintenance_calls_per_day:
+                _note_maintenance_pressure(store, report, ordinary_left=_upkeep_budget(settings, state, "maintenance"))
             share_quietly(store)
     finally:
         store.close()
     print(report.describe(dry_run=dry_run))
-    return 0
+    return 1 if reserve and report.blocked else 0
 
 
 def _remaining_budget(settings: LearnerSettings, state: LearnerState, *, used: int) -> int:

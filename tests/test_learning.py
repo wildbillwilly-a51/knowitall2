@@ -779,7 +779,7 @@ class LearnerTests(LearningTestCase):
         second = (LogBuilder(self.project).user("please check the switch")
                   .tool("t1", "Bash", {"command": "cat /etc/switch_release"}, "SWITCH_RELEASE='4.2'")
                   .write(self.root / "two.jsonl"))
-        quiet_longer(second)   # background learning takes the newest first
+        quiet_longer(first)
         extractor = FakeExtractor([
             [{"text": "The homelab router runs OpenWrt 23.05.3.", "kind": "fact", "subjects": ["router"],
               "scope": "global", "evidence": "DISTRIB_RELEASE='23.05.3'"}],
@@ -853,14 +853,14 @@ class LearnerTests(LearningTestCase):
         os.utime(path, (moment, moment))
         return path
 
-    def test_background_learning_takes_the_newest_waiting_sessions_first(self) -> None:
+    def test_background_learning_takes_the_oldest_waiting_sessions_first(self) -> None:
         older = self.waiting_log("older-session", days=1)
         self.sample_log().write(self.log_path)
         self.settings.max_calls_per_run = 1
         report = self.run_learner(FakeExtractor([[]]), logs=[older, self.log_path])
         self.assertEqual((1, 1), (report.calls, report.deferred))
-        self.assertEqual("done", self.state.entry(self.log_path)["status"])
-        self.assertEqual(0, self.state.entry(older).get("offset", 0))
+        self.assertEqual("done", self.state.entry(older)["status"])
+        self.assertEqual(0, self.state.entry(self.log_path).get("offset", 0))
 
     def test_a_session_that_waited_two_days_goes_before_newer_ones_longest_waiting_first(self) -> None:
         # Review 2026-11-12: newest-first under a daily limit let a steady stream of newer chats hold an older one
@@ -871,12 +871,37 @@ class LearnerTests(LearningTestCase):
         self.sample_log().write(self.log_path)
         self.settings.max_calls_per_run = 1
         logs = [newer, older, self.log_path, oldest]
-        for expected in (oldest, older, self.log_path):
+        for expected in (oldest, older, newer):
             with self.subTest(expected=expected.name):
                 report = self.run_learner(FakeExtractor([[]]), logs=logs)
                 self.assertEqual(1, report.calls)
                 self.assertEqual("done", self.state.entry(expected)["status"])
-        self.assertEqual(0, self.state.entry(newer).get("offset", 0))
+        self.assertEqual(0, self.state.entry(self.log_path).get("offset", 0))
+
+    def test_quiet_chat_keeps_original_waiting_age_after_being_reopened(self) -> None:
+        from knowitall2.learning.state import FINAL_WAITING_SINCE
+
+        first = self.waiting_log("reopened", days=1)
+        second = self.waiting_log("other", days=0.5)
+        self.state.entry(first)
+        self.state.entry(second)
+        cutoff = time.time() - 60
+        original = self.state.backlog(quiet_before=cutoff, remember_waiting=True)["oldest"]
+        self.assertIsNotNone(original)
+        recent = cutoff + 30
+        os.utime(first, (recent, recent))
+        waiting = self.state.backlog(quiet_before=cutoff, remember_waiting=True)
+        self.assertEqual(original, waiting["resumed_oldest"])
+        quiet_again = time.time() - 4 * 3600
+        os.utime(first, (quiet_again, quiet_again))
+        self.assertEqual(original, self.state.backlog(quiet_before=cutoff)["oldest"])
+        self.settings.max_calls_per_run = 1
+        report = self.run_learner(FakeExtractor([[]]), logs=[second, first])
+        self.assertEqual(first, report.ready[0].log)
+        entry = self.state.entry(first)
+        entry["settled"] = first.stat().st_size
+        self.state.backlog(quiet_before=cutoff, remember_waiting=True)
+        self.assertNotIn(FINAL_WAITING_SINCE, entry)
 
     def test_sessions_waiting_over_14_days_are_set_aside_and_catching_up_takes_them(self) -> None:
         # 2026-10-11: about 100 sessions waited for the daily limit, and the backlog only grew.
@@ -940,7 +965,7 @@ class LearnerTests(LearningTestCase):
         self.sample_log().write(self.log_path)
         other = self.logs / "C--work-homelab" / "other-session.jsonl"
         LogBuilder(self.project).user("check the NAS").assistant(text("The NAS is fine.")).write(other)
-        quiet_longer(other)
+        quiet_longer(self.log_path)
         failing = ExtractionError("model unavailable")
         for attempt in range(1, 4):
             extractor = FakeExtractor([failing, []] if attempt == 1 else [failing])
@@ -1082,11 +1107,11 @@ class LearnerTests(LearningTestCase):
     def test_once_the_budget_is_spent_waiting_sessions_are_counted_without_being_read(self) -> None:
         # Audit 2026-10-09: each run read every waiting log after its calls ran out, about 8 minutes live.
         self.sample_log().write(self.log_path)
+        quiet_longer(self.log_path)
         waiting = []
         for number in range(3):
             path = self.logs / "C--work-homelab" / f"waiting-{number}.jsonl"
             LogBuilder(self.project).user("check the NAS").assistant(text(f"Check {number} passed.")).write(path)
-            quiet_longer(path)
             waiting.append(path)
         self.settings.max_calls_per_run = 1
         with mock.patch("knowitall2.learning.learner.read_session", wraps=read_session) as reading:

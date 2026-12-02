@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import sqlite3
 import sys
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
 
@@ -12,7 +14,7 @@ from .agents import AGENT_NAMES, Check, adapter_for, probe_server, server_launch
 from .agents.base import cli_command, was_set_up
 from .paths import data_home, database_path, in_package_storage
 from .secrets import find_secrets
-from .store import SCHEMA_VERSION, StoreError, inspect_database, inspect_maintenance
+from .store import SCHEMA_VERSION, Store, StoreError, inspect_database, inspect_maintenance, maintenance_pressure
 from .update import update_command
 
 # How many memories that look like secrets are named; the rest are counted.
@@ -150,13 +152,14 @@ def _maintenance_check() -> Check:
     groups waited, and nothing said so.
     """
 
-    from datetime import datetime, timedelta, timezone
-
     from .learning.state import load_settings
 
     name = "maintenance"
-    if not load_settings().enabled:
+    settings = load_settings()
+    if not settings.enabled:
         return Check(name, True, "learning is off, and tidying up memories with it")
+    if not settings.maintenance_calls_per_day:
+        return Check(name, True, "automatic maintenance is off on this computer")
     path = database_path()
     if not path.exists():
         return Check(name, True, "nothing to tidy up yet")
@@ -166,17 +169,136 @@ def _maintenance_check() -> Check:
         return Check(name, True, f"could not read the journal: {exc}")
     last, waiting = found["last_call"], found["waiting"]
     when = last[:16].replace("T", " ") + " UTC" if last else "never"
-    since = (datetime.now(timezone.utc) - timedelta(days=MAINTENANCE_STALLED_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now = datetime.now(timezone.utc)
+    since = (now - timedelta(days=MAINTENANCE_STALLED_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    queue = found.get("queue")
+    live, pressure_issues = _maintenance_readiness(path, settings, now, queue)
+    if queue is not None:
+        by_version = "fresh_versions" in queue
+        units = "versions" if by_version else "groups"
+        fresh_key = "unreviewed_versions" if "unreviewed_versions" in queue else f"fresh_{units}"
+        fresh, periodic = queue[fresh_key], queue[f"periodic_{units}"]
+        expiring_key = "expiring_unreviewed_versions"
+        fresh -= queue.get(expiring_key, 0)
+        subject = "record version(s)" if by_version else "group(s)"
+        sampling = queue.get("sample_interval_days") is not None
+        routine = ("eligible for sampling" if sampling else "eligible for routine rotation"
+                   if by_version else "due for periodic recheck")
+        requested = queue.get("requested_versions", 0) if by_version else 0
+        counts = (f"{fresh} unreviewed record version(s), {requested} targeted recheck(s), and {periodic} {routine}"
+                  if by_version else f"{fresh} {subject} with unreviewed versions and {periodic} {routine}")
+        detail = (f"{counts} after the plan recorded {found['queue_at'][:16].replace('T', ' ')} UTC; "
+                  f"last model call {when}")
+        dates = ((queue.get("oldest_fresh_record"), "oldest last update of an actionable unreviewed record"
+                  if by_version else "oldest unreviewed record dated"),
+                 (queue.get("oldest_requested_record"), "oldest record awaiting a targeted recheck dated"),
+                 (queue.get("oldest_periodic_due"), "oldest routine candidate eligible since"
+                  if by_version else "oldest periodic recheck due"))
+        for at, label in dates:
+            if isinstance(at, str) and len(at) >= 10:
+                detail += f"; {label} {at[:10]}"
+        waiting = queue[f"waiting_{units}"]
+        if waiting:
+            detail += f"; {waiting} waiting for the scope to settle"
+        if sampling:
+            attempt = queue.get("last_sample_at")
+            detail += f"; last sampling attempt {attempt[:10] if isinstance(attempt, str) else 'never'}"
+        earlier = found.get("earlier_queue")
+        issues = list(pressure_issues)
+        if earlier and (expiring_key in queue) == (expiring_key in earlier):
+            earlier_fresh = earlier[fresh_key] - earlier.get(expiring_key, 0)
+            detail += (f"; on {earlier['at'][:10]} the counts were "
+                       f"{earlier_fresh} and {earlier[f'periodic_{units}']}")
+            if fresh > earlier_fresh:
+                issues.append("the queue of unreviewed versions grew")
+            if by_version and not sampling and periodic > earlier["periodic_versions"]:
+                issues.append("the number eligible for routine rotation grew")
+        else:
+            detail += "; no comparable snapshot from about a week earlier"
+        fresh_old = queue.get("oldest_fresh_record")
+        week_ago = (now - timedelta(days=7)).strftime("%Y-%m-%d")
+        if by_version and "ready_versions" not in queue and isinstance(fresh_old, str) and fresh_old[:10] < week_ago:
+            issues.append("actionable unreviewed records are more than a week old")
+        gave_up = queue[f"gave_up_{units}"]
+        held = queue.get("held_versions", 0) if by_version else 0
+        if held:
+            detail += f"; {held} held by open questions"
+        expiring = queue.get("expiring_versions", 0) if by_version else 0
+        if expiring:
+            detail += f"; {expiring} waiting for normal status expiry"
+        alone = queue.get("alone_versions", 0) if by_version else 0
+        if alone:
+            detail += f"; {alone} have no other eligible record in their scope"
+        missing = queue.get("missing_evidence_versions", 0) if by_version else 0
+        if missing:
+            issues.append(f"{missing} targeted recheck(s) are missing their triggering evidence")
+        unresolved = queue.get("unresolved_corrections", 0) if by_version else 0
+        if unresolved:
+            issues.append(f"{unresolved} conflict(s) still need a checked correction")
+        if gave_up:
+            issues.append(f"{gave_up} {subject} stopped after repeated failures")
+        fix = "Review recent upkeep and its failures in KnowItAll2 activity."
+        actionable = queue.get("actionable_priority_versions") if sampling else None
+        if actionable is None:
+            actionable = fresh + requested + periodic - gave_up - held - missing
+        if actionable > 0 and (last or "") < since and (found["first_run"] or since) < since:
+            issues.append(f"no model call since {when}")
+            fix = (f"Run: {cli_command('maintain')} to tidy up now, or check why upkeep "
+                   "has not run in KnowItAll2 activity.")
+        if issues:
+            return Check(name, True, detail + live + "; " + "; ".join(issues), fix)
+        return Check(name, True, detail + live)
     if not waiting or (last or "") >= since or (found["first_run"] or since) >= since:
         detail = f"last tidied up memories {when}" + (f"; {waiting} groups wait for it" if waiting else "")
-        return Check(name, True, detail)
+        if pressure_issues:
+            return Check(name, True, detail + live + "; " + "; ".join(pressure_issues),
+                         "Review recent upkeep and its failures in KnowItAll2 activity.")
+        return Check(name, True, detail + live)
     return Check(
         name, True,
         f"tidying up memories (merging duplicates, settling outdated ones) has made no model call since {when}, "
-        f"and {waiting} groups of memories wait for it",
+        f"and {waiting} groups of memories wait for it" + live,
         f"Run: {cli_command('maintain')} to tidy up now; each run reviews a few groups, so run it again until "
         "none wait.",
     )
+
+
+def _maintenance_readiness(path: Path, settings, now: datetime, last_queue: dict | None) -> tuple[str, list[str]]:
+    from .learning.maintenance import MAINTENANCE_AGENT, maintain, pressure_issues
+    from .learning.state import LearnerState, day_ago, maintenance_reserve_left
+    from .memory import Memory
+
+    recent = {"growing_at_cap": False}
+    try:
+        state = LearnerState()
+        used = state.calls_since(day_ago(now), origins=("maintenance",))
+        reserve = maintenance_reserve_left(settings, state, now)
+        with closing(Store.open_read_only(path)) as store:
+            recent = maintenance_pressure(store.connection, now)
+            memory = Memory(store, agent=MAINTENANCE_AGENT, record_events=False)
+            report = maintain(memory=memory, reviewer=None, state=None, budget=0, dry_run=True)
+            seen = report.observed_ready(state, now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+            report.oldest_observed_ready = min(seen.values(), default=None)
+            queue = report.queue_details()
+    except Exception:
+        return "; current readiness unavailable, showing the last recorded signals", pressure_issues(last_queue or {}, recent, now)
+    detail = (f"; current queue has {queue['ready_versions']} ready and {queue['waiting_versions']} waiting to batch"
+              f"; ordinary rolling budget {used}/{settings.maintenance_calls_per_day} used, reserve {reserve} available")
+    if oldest := queue["oldest_observed_ready"]:
+        detail += f"; oldest continuously observed ready since {oldest[:16].replace('T', ' ')} UTC"
+    if recent["normal_days"] or recent["reserve"] or recent["manual"]:
+        intake = f"{recent['intake']} newly observed" if recent["observations"] else "intake baseline pending"
+        detail += (f"; recorded observations over the last seven days include {intake}, {recent['expired']} statuses expired, "
+                   f"{recent['normal_completed']} completed in {recent['normal']} ordinary calls and "
+                   f"{recent['reserve_completed']} completed in {recent['reserve']} reserve calls")
+        if recent["manual"]:
+            detail += f", plus {recent['manual_completed']} completed in {recent['manual']} manual calls"
+    issues = pressure_issues(queue, recent, now)
+    last_scan = (state.maintenance_observation or {}).get("at")
+    cutoff = (now - timedelta(days=MAINTENANCE_STALLED_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if queue["ready_versions"] and (not isinstance(last_scan, str) or last_scan < cutoff):
+        issues.append("ready work has no recent maintenance observation")
+    return detail, issues
 
 
 def _sharing_check() -> Check:

@@ -24,6 +24,9 @@ KINDS = ("fact", "procedure", "decision", "lesson", "rule", "note")
 SOURCES = ("user", "observed", "inferred")
 SCOPES = ("global", "project")
 RECALL_SCOPES = ("all", "project", "global", "everywhere")
+RELATED_RECALL_LIMIT = 2
+RELATED_RECALL_MATCH_LIMIT = 5
+_DEVICE_IDENTIFIER = re.compile(r"(?i)\b(?=[a-z0-9-]{5,40}\b)(?=[a-z0-9-]*[0-9])[a-z][a-z0-9]*(?:-[a-z0-9]+)*\b")
 
 MAX_TEXT_CHARACTERS = 2000
 MAX_LABELS = 8
@@ -510,7 +513,7 @@ class Memory:
             if not records:
                 return (f"No active referenced memory is available in scope '{scope}'. "
                         "For another project's records, use its project_path or scope 'everywhere'.")
-            return _format_recall(cleaned, records, project)
+            return _format_recall(cleaned, records, project) + self._recall_rechecks(records)
         terms = _query_terms(cleaned)
         match = _fts_match(terms)
         if match is None:
@@ -550,8 +553,50 @@ class Memory:
             if scope == "all" and project is not None:
                 text += ("\nThis searched this project and global memories. For a related project's procedures, "
                          "use its project_path or scope 'everywhere'.")
+        text += self._recall_rechecks(records + partial)
+        if scope == "all" and project is not None and records:
+            text += self._related_recall_pointers(cleaned, records, project.id)
         offers = self._task_lines(project_id=None, record_ids=found)
         return text + ("\n" + "\n".join(offers) if offers else "")
+
+    def _related_recall_pointers(self, query: str, matches: list[RecordRow], project_id: str) -> str:
+        """Offer bounded leads for an exact identity already present in a strong scoped match."""
+        query_terms = _tokens(query)
+        subjects = {tuple(_tokens(subject)) for row in matches for subject in row.subjects}
+        query_identifiers = {tuple(_tokens(match[0])) for match in _DEVICE_IDENTIFIER.finditer(query)}
+        subjects = {words for words in subjects if words in query_identifiers
+                    or (2 <= len(words) <= 5 and _covers(query_terms, _Term(words)))}
+        identifiers = {words for row in matches for match in _DEVICE_IDENTIFIER.finditer(row.text)
+                       if (words := tuple(_tokens(match[0]))) in query_identifiers
+                       and ("-" in match[0] or re.search(r"\d[a-z]", match[0], re.I)
+                            or (any(letter.isupper() for letter in match[0]) and not match[0].isupper()))}
+        anchors = [min(words, key=lambda item: (-len(item), item)) for words in (identifiers, subjects) if words]
+        for anchor in dict.fromkeys(anchors):
+            candidates = self.store.search(f'"{" ".join(anchor)}"', project_id=project_id, scope="everywhere",
+                                           limit=RELATED_RECALL_MATCH_LIMIT + 1, other_projects=True)
+            if len(candidates) > RELATED_RECALL_MATCH_LIMIT:
+                continue
+            related = {}
+            for row, _ in candidates:
+                if (PROVISIONAL_TAG in row.tags or (anchor not in identifiers
+                        and not any(tuple(_tokens(subject)) == anchor for subject in row.subjects))):
+                    continue
+                related.setdefault(row.project_id, row)
+            if 0 < len(related) <= RELATED_RECALL_LIMIT:
+                lines = ["\nRelated project records (check identity, date and applicability before use). "
+                         "Open by memory ID with scope 'everywhere':"]
+                lines.extend(f"- [{row.id}] {_scope_label(row, None)} | {_provenance(row)}" for row in related.values())
+                return "\n".join(lines)
+        return ""
+
+    def _recall_rechecks(self, records: list[RecordRow]) -> str:
+        if not records:
+            return ""
+        from .learning.maintenance import recall_rechecks
+
+        return "".join(f"\n[{target}] has an unresolved recheck against [{evidence}]. "
+                       "Check both records before relying on the disputed detail."
+                       for target, evidence in recall_rechecks(self, records))
 
     def nearest(
         self, text: str, *, project_id: str | None, scope: str = "all", limit: int = 8,

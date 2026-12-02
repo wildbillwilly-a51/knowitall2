@@ -28,7 +28,8 @@ from ..store import RecordRow, StoreError
 from .dossier import Dossier, build_dossiers, file_by_work
 from . import ledger
 from .extractor import ExtractionError, Extractor
-from .state import MAX_FAILURES, LearnerSettings, LearnerState, chargeable, day_ago
+from .state import (FINAL_WAITING_SINCE, MAX_FAILURES, LearnerSettings, LearnerState, chargeable, day_ago,
+                    final_waiting_since)
 from .transcripts import line_boundary, read_session
 
 MIN_TEXT_CHARACTERS = 20
@@ -69,9 +70,7 @@ SETTLED_PRINT = "settled:"
 # Background learning sets aside a session quiet for this long, so a backlog cannot grow forever (about 100 sessions
 # waited on 2026-10-11); ``learn --catch-up`` still takes it.
 SET_ASIDE_DAYS = 14
-# A chat of the user's quiet this long and not yet learned is served before newer chats, oldest first, so a steady
-# stream of newer chats cannot hold it back until it is set aside (2026-11-12: Codex chats from November 5 still
-# waited behind newer work). doctor reports learning as behind past the same wait.
+# Doctor reports final learning as behind past this age.
 WAITED_LONG_DAYS = 2
 # Marks a session the learner set aside on its own, apart from one the user skipped with --start-from-now.
 SET_ASIDE_AT = "set_aside_at"
@@ -390,11 +389,8 @@ def learn(
                 continue
             except OSError:
                 continue
-        if not right_away:
-            # Sessions quiet for WAITED_LONG_DAYS first, longest-waiting first; then the newest. One quiet for
-            # weeks is set aside.
-            # With no budget left nothing is read (every log is deferred), so the order needs no activity read.
-            found.sort(key=_priority(state, moment, read_activity=dry_run or remaining() > 0))
+        if not right_away and (dry_run or remaining() > 0):
+            found.sort(key=_priority(state, moment, quiet_before=settled_since.timestamp()))
         set_aside_before = moment - timedelta(days=SET_ASIDE_DAYS)
         for log, status in found:
             entry = state.entry(log)
@@ -528,7 +524,7 @@ def learn(
                 if recovery:
                     _finish_recovery(entry, recovery, end, 0)
                     continue
-                _finish(entry, session.session_id, end, moment, settled=not quick)
+                _finish(entry, session.session_id, end, moment, settled=not quick, complete=end >= status.st_size)
                 continue
             if extractor is None and engines is None:
                 raise ExtractionError("no extractor is configured")
@@ -539,7 +535,7 @@ def learn(
             if not quick and duplicates:
                 # The same stretch was settled already, from another copy of the log.
                 report.outcomes["duplicate dossier"] += len(dossiers)
-                _finish(entry, session.session_id, end, moment, settled=True,
+                _finish(entry, session.session_id, end, moment, settled=True, complete=end >= status.st_size,
                         event_index=dossiers[-1].end_event_index if dossiers else 0)
                 continue
             route = engines.for_source(session.agent) if engines is not None else None
@@ -621,7 +617,7 @@ def learn(
                 if recovery:
                     _finish_recovery(entry, recovery, end, dossiers[-1].end_event_index if dossiers else 0)
                     continue
-                _finish(entry, session.session_id, end, moment, settled=True,
+                _finish(entry, session.session_id, end, moment, settled=True, complete=end >= status.st_size,
                         event_index=dossiers[-1].end_event_index if dossiers else 0)
                 continue
             budget = remaining()
@@ -1544,32 +1540,29 @@ def _repeatedly_undecided(entry: dict[str, Any]) -> bool:
 
 
 def _priority(state: LearnerState, moment: datetime, *,
-              read_activity: bool = True) -> Callable[[tuple[Path, os.stat_result]], tuple[int, float]]:
-    """The order background learning takes logs in: those quiet for WAITED_LONG_DAYS with work left, longest-quiet
-    first; then the rest, newest first.
-
-    Windows leaves an open log's mtime behind its activity, so an old-looking log with work left is placed by when
-    it was last written to (``session_activity``), or a chat used again lately would go ahead of one that has truly
-    waited (review 2026-11-12). Only logs with work left are read, and only a 64 KiB tail of each.
-    """
+              quiet_before: float | None = None) -> Callable[[tuple[Path, os.stat_result]], tuple[int, float]]:
+    """Order unfinished quiet chats oldest-first, keeping their age across chat activity."""
 
     from .log_identity import path_key
     from .transcripts import session_activity
 
-    waited_long = (moment - timedelta(days=WAITED_LONG_DAYS)).timestamp()
-    settled: dict[str, int] = {}
-    for name, entry in state.logs.items():
-        settled[path_key(name)] = int(entry.get(SETTLED, entry.get("offset", 0)) or 0)
+    quiet_before = moment.timestamp() if quiet_before is None else quiet_before
+    logs = {path_key(name): entry for name, entry in state.logs.items()}
     for alias, canonical in state.log_aliases.items():
         if canonical in state.logs:
-            settled[alias] = int(state.logs[canonical].get(SETTLED, state.logs[canonical].get("offset", 0)) or 0)
+            logs[path_key(alias)] = state.logs[canonical]
 
     def key(item: tuple[Path, os.stat_result]) -> tuple[int, float]:
         log, status = item
-        quiet = status.st_mtime
-        if read_activity and quiet < waited_long and status.st_size > settled.get(path_key(log), 0):
-            quiet = session_activity(log, modified=quiet, now=moment)
-        return (0, quiet) if quiet < waited_long else (1, -quiet)
+        entry = logs.get(path_key(log), {})
+        settled = int(entry.get(SETTLED, entry.get("offset", 0)) or 0)
+        if status.st_mtime >= quiet_before or (status.st_size <= settled and not entry.get("recovery_ranges")):
+            return (1, status.st_mtime)
+        age_from = final_waiting_since(entry, status.st_mtime)
+        if age_from < status.st_mtime:
+            return (0, age_from)  # the live loop still checks for resumed activity before processing this chat
+        quiet = session_activity(log, modified=status.st_mtime, now=moment)
+        return (0, quiet) if quiet < quiet_before else (1, quiet)
 
     return key
 
@@ -1590,6 +1583,7 @@ def _set_aside(entry: dict[str, Any], log: Path, moment: datetime, *, missed: bo
         return False
     if end <= int(entry.get("offset", 0)):
         return False
+    entry.pop(FINAL_WAITING_SINCE, None)
     entry.update({"offset": end, "event_index": 0, SETTLED: end, SETTLED_EVENT_INDEX: 0, "status": SKIPPED, SET_ASIDE_TO: end, "failures": 0,
                   "updated_at": moment.isoformat()})
     if missed:
@@ -1640,7 +1634,8 @@ def _pending_review(entry, phase, start, event_index, end, end_index, session_id
         entry[f"{phase}_retry_at"] = (moment + timedelta(hours=min(24, 2 ** min(5, failures - MAX_FAILURES)))).isoformat()
 
 
-def _finish(entry: dict[str, Any], session_id: str, end: int, moment: datetime, *, settled: bool = False, event_index: int = 0) -> None:
+def _finish(entry: dict[str, Any], session_id: str, end: int, moment: datetime, *,
+            settled: bool = False, event_index: int = 0, complete: bool = False) -> None:
     """Note that ``entry``'s log was read up to ``end``: by the quick pass, or (``settled``) by the final pass,
     which also leaves the quick pass nothing before it to read."""
 
@@ -1654,6 +1649,8 @@ def _finish(entry: dict[str, Any], session_id: str, end: int, moment: datetime, 
         entry.pop(LEARN_TO, None)
     if settled:
         entry[SETTLED], entry[SETTLED_EVENT_INDEX] = end, event_index
+        if complete:
+            entry.pop(FINAL_WAITING_SINCE, None)
         previous = (int(entry.get("offset", 0)), int(entry.get("event_index", 0)))
         end, event_index = max((end, event_index), previous)
         entry["final_failures"] = 0

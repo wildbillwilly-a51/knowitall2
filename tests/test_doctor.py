@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -183,6 +184,107 @@ class StalledMaintenanceTests(unittest.TestCase):
         self.runs((5, 0, 9))
         save_settings(LearnerSettings(enabled=False))
         self.assertIsNone(doctor._maintenance_check().fix)
+
+    def test_week_of_post_run_debt_is_reported_even_when_calls_continue(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from knowitall2 import journal
+
+        store = Store.open(database_path())
+        try:
+            now = datetime.now(timezone.utc)
+            for days, fresh, periodic in ((7, 40, 12), (0, 48, 8)):
+                at = (now - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                queue = {"fresh_groups": fresh, "periodic_groups": periodic, "waiting_groups": 3,
+                         "gave_up_groups": 0, "completed_groups": 8, "oldest_fresh_record": "2026-01-15"}
+                journal.record(store, "learning", "run", at=at, details={
+                    "maintenance": {"calls": 8, "groups": {"review": 100}, "queue": queue}
+                })
+            journal.record(store, "learning", "run without maintenance")
+        finally:
+            store.close()
+
+        check = doctor._maintenance_check()
+        self.assertIn("48 group(s) with unreviewed versions and 8", check.detail)
+        self.assertIn("oldest unreviewed record dated 2026-01-15", check.detail)
+        self.assertIn("the counts were 40 and 12", check.detail)
+        self.assertIn("queue of unreviewed versions grew", check.detail)
+        self.assertTrue(describe_checks([check]).startswith("NOTE maintenance:"))
+
+    def test_three_saturated_days_warn_and_reserve_work_is_reported_separately(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from knowitall2 import journal
+
+        now = datetime.now(timezone.utc)
+        with closing(Store.open(database_path())) as store:
+            for index in range(3):
+                day = now - timedelta(days=2 - index)
+                at = day.strftime("%Y-%m-%dT%H:%M:%SZ")
+                queue = {"fresh_groups": 1, "periodic_groups": 0, "waiting_groups": 0, "gave_up_groups": 0,
+                         "completed_groups": 1, "ready_versions": index + 3, "actionable_priority_versions": index + 3,
+                         "first_completed": 5, "requested_completed": 1}
+                journal.record(store, "learning", "ordinary run", at=at, details={"maintenance": {
+                    "queue": queue, "origin": "maintenance", "budget_left": 0, "calls": 8,
+                    "observed_intake": 7, "observed_since": (day - timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "statuses_expired": 1,
+                }})
+            journal.record(store, "maintenance", "reserve run", at=at, details={
+                "queue": {**queue, "first_completed": 2, "requested_completed": 0},
+                "origin": "maintenance-reserve", "budget_left": 0, "calls": 2,
+            })
+        check = doctor._maintenance_check()
+        self.assertIn("three daily observations", check.detail)
+        self.assertIn("21 newly observed, 3 statuses expired", check.detail)
+        self.assertIn("18 completed in 24 ordinary calls and 2 completed in 2 reserve calls", check.detail)
+        self.assertTrue(describe_checks([check]).startswith("NOTE maintenance:"))
+
+    def test_ready_work_is_visible_when_upkeep_has_no_recent_observation(self) -> None:
+        with closing(Store.open(database_path())) as store:
+            memory = Memory(store)
+            memory.remember("AsterRecorder stores its stop log in the archive.", scope="global")
+            memory.remember("AsterRecorder logs start events to the journal.", scope="global")
+        check = doctor._maintenance_check()
+        self.assertIn("2 ready and 0 waiting", check.detail)
+        self.assertIn("no recent maintenance observation", check.detail)
+        self.assertTrue(describe_checks([check]).startswith("NOTE maintenance:"))
+
+    def test_record_version_backlog_has_its_own_units_and_flags_old_work(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from knowitall2 import journal
+
+        groups = {name: 0 for name in ("fresh_groups", "periodic_groups", "waiting_groups",
+                                      "gave_up_groups", "completed_groups")}
+        versions = {"fresh_versions": 48, "requested_versions": 2, "periodic_versions": 16,
+                    "waiting_versions": 5, "gave_up_versions": 0, "completed_versions": 90,
+                    "held_versions": 4, "alone_versions": 3, "oldest_fresh_record": "2026-01-15T00:00:00Z"}
+        now = datetime.now(timezone.utc)
+        with closing(Store.open(database_path())) as store:
+            for days, queue in ((7, groups), (0, {**groups, **versions})):
+                at = (now - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                journal.record(store, "learning", "run", at=at, details={
+                    "maintenance": {"calls": 8, "queue": queue}
+                })
+
+        check = doctor._maintenance_check()
+        self.assertIn("48 unreviewed record version(s), 2 targeted recheck(s), and 16", check.detail)
+        self.assertIn("no comparable snapshot", check.detail)
+        self.assertIn("actionable unreviewed records are more than a week old", check.detail)
+        self.assertIn("4 held by open questions", check.detail)
+        self.assertIn("3 have no other eligible record", check.detail)
+
+    def test_groups_that_gave_up_do_not_count_as_an_actionable_stall(self) -> None:
+        self.runs((10, 1, 2))
+        status = {"last_call": "2026-01-01T00:00:00Z", "first_run": "2026-01-01T00:00:00Z", "waiting": 0,
+                  "queue_at": "2026-01-09T00:00:00Z",
+                  "queue": {"fresh_groups": 2, "periodic_groups": 0, "waiting_groups": 0,
+                            "gave_up_groups": 2, "completed_groups": 0}}
+        with mock.patch.object(doctor, "inspect_maintenance", return_value=status):
+            stopped = doctor._maintenance_check()
+            self.assertIn("2 group(s) stopped", stopped.detail)
+            self.assertNotIn("no model call", stopped.detail)
+            status["queue"]["gave_up_groups"] = 1
+            stalled = doctor._maintenance_check()
+            self.assertIn("no model call", stalled.detail)
+            self.assertIn("knowitall2 maintain", stalled.fix)
 
 
 class LearningBacklogTests(unittest.TestCase):

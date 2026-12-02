@@ -207,8 +207,22 @@ def _apply_change(store: Store, connection_id: str, operation: dict[str, Any], n
     if operation.get("op") == "delete":
         if not table.deletable:
             raise SyncError(f"{table.name} are never deleted")
-        if existing is not None:
-            delete_row(connection, table, key)
+        if existing is None:
+            return {"result": "applied"}  # already gone: a repeated or crossed delete settles
+        # A delete has no version of its own to weigh, so it applies only to the exact revision its sender
+        # last saw. Otherwise a computer that is behind would erase a newer receipt (2026-12-02 review). Any
+        # connection's later write counts, including the sender's own from an earlier push or another of its
+        # agents: only the revision number shows which version the delete was based on.
+        revision = _latest_seq(connection, table.name, key)
+        if (base if base is not None else 0) != revision:
+            connection.execute(
+                "INSERT INTO server_conflicts (at, tbl, key, connection_id, outcome, incoming, kept) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (now, table.name, key, connection_id, "existing",
+                 json.dumps({"op": "delete", "base": base}), json.dumps(existing, ensure_ascii=False)),
+            )
+            return {"result": "kept_newer", "row": existing, "seq": revision}
+        delete_row(connection, table, key)
         return {"result": "applied"}
     if operation.get("op") != "upsert":
         raise SyncError("op must be upsert or delete")

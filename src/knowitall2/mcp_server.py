@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import math
 import sqlite3
 import sys
@@ -85,7 +86,8 @@ TOOLS: list[dict[str, Any]] = [
             "service, look up the specific fact or the site's existing deployment, including for plans. "
             "Each result shows its source, date, and whether it is verified; treat unverified "
             "memories as leads to check. A memory ID is a direct lookup. If a search is partial or empty, "
-            "retry with fewer keywords; use the related project's project_path or scope 'everywhere' for its procedures."
+            "retry with fewer keywords. A related-project pointer is a lead: look up its ID with scope 'everywhere' "
+            "and check its project and date before using it. Use project_path when the other project is known."
         ),
         "inputSchema": {
             "type": "object",
@@ -101,7 +103,7 @@ TOOLS: list[dict[str, Any]] = [
                 "scope": {
                     "type": "string", "enum": list(RECALL_SCOPES),
                     "description": (
-                        "'all' (default) searches global memories and this project; 'everywhere' also "
+                        "'all' (default) searches global memories and this project, with related-project pointers when applicable; 'everywhere' also "
                         "includes other projects; 'project' and 'global' narrow the search."
                     ),
                 },
@@ -161,7 +163,8 @@ TOOLS: list[dict[str, Any]] = [
                 "replaces": {
                     "type": "string",
                     "description": (
-                        "Id of a memory this one corrects or updates. Weaker evidence never replaces a stronger "
+                        "ID of a memory this one corrects or updates. Verify that the correction applies to the "
+                        "same device, project or setting and preserve the other valid details. Weaker evidence never replaces a stronger "
                         "memory, and only the user's own words replace the user's statements: otherwise both are "
                         "kept and the user is asked which is right."
                     ),
@@ -398,7 +401,7 @@ class McpServer:
             memory = self._get_memory()
             text = handler(memory, arguments, self._cwd)
             if name in NEWS_TOOLS:
-                text = self._with_news(memory, text)
+                text = self._with_news(memory, text, recall=name == "recall")
             return _text_result(text)
         except MemoryInputError as exc:
             return _text_result(str(exc), is_error=True)
@@ -406,14 +409,16 @@ class McpServer:
             journal.problem(self._problem_source(), f"{name} failed: {exc}")
             return _text_result(f"KnowItAll2 memory is unavailable right now ({exc}). Continue without it.", is_error=True)
 
-    def _with_news(self, memory: Memory, text: str) -> str:
+    def _with_news(self, memory: Memory, text: str, *, recall: bool = False) -> str:
         """The answer, followed by memories added since the chat's briefing that it has not seen, if any."""
 
         from .chats import RECORD_ID
         from .hooks import tool_news
 
         try:
-            news = tool_news(memory, cwd=self._cwd, agent=self._agent, shown=RECORD_ID.findall(text))
+            # A pointer or recheck reference gives no body and must not consume later news for that record.
+            shown = re.findall(r"^\d+\. \[(k-[0-9a-f]{10})\]", text, re.MULTILINE) if recall else RECORD_ID.findall(text)
+            news = tool_news(memory, cwd=self._cwd, agent=self._agent, shown=shown)
         except Exception as exc:
             journal.problem(self._problem_source(), f"what is new could not be added: {type(exc).__name__}: {exc}")
             return text
@@ -477,6 +482,10 @@ def _remember(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
         text, kind=kind, subjects=_string_list(arguments, "subjects"), tags=tags, scope=scope, source=source,
         replaces=replaces, project_path=project_path,
     )
+    from .learning.maintenance import record_review_dispositions
+
+    outcome = "saved with a question" if result.kept is not None else result.status
+    record_review_dispositions(memory, [(result.record, outcome)], source="direct remember")
     return result.describe() + told
 
 

@@ -359,11 +359,67 @@ class ExchangeTests(TemporaryFolder):
             {"op_id": "x-3", "table": "secrets", "key": "k", "op": "upsert", "row": {}},
             {"op_id": "x-4", "table": "reviews", "key": "f-1", "op": "upsert",
              "row": {"scope_key": "global", "reviewed_at": NOW, "outcome": "reviewed", "failures": 0}},
-            {"op_id": "x-5", "table": "reviews", "key": "f-1", "op": "delete"},
         ], now=NOW)
-        self.assertEqual([answer["result"] for answer in answers],
-                         ["rejected", "rejected", "rejected", "applied", "applied"])
+        self.assertEqual([answer["result"] for answer in answers], ["rejected", "rejected", "rejected", "applied"])
+        deleted = exchange.apply_operations(self.server, "c-a", [
+            {"op_id": "x-5", "table": "reviews", "key": "f-1", "op": "delete", "base": answers[3]["seq"]},
+        ], now=NOW)
+        self.assertEqual("applied", deleted[0]["result"])
+        self.assertIsNone(sync.read_row(self.server.connection, sync.table_for("reviews"), "f-1"))
         self.assertIsNotNone(sync.read_row(self.server.connection, sync.table_for("records"), record_id))
+
+    def test_a_review_delete_applies_only_to_the_revision_its_sender_saw(self) -> None:
+        reviews = sync.table_for("reviews")
+
+        def upsert(connection_id, op_id, reviewed_at):
+            row = {"scope_key": "member:global", "reviewed_at": reviewed_at, "outcome": "reviewed", "failures": 0}
+            [answer] = exchange.apply_operations(self.server, connection_id, [
+                {"op_id": op_id, "table": "reviews", "key": "member:k-1:v", "op": "upsert", "row": row}], now=NOW)
+            return answer["seq"]
+
+        def delete(op_id, base, connection_id="c-a"):
+            operation = {"op_id": op_id, "table": "reviews", "key": "member:k-1:v", "op": "delete"}
+            if base is not None:
+                operation["base"] = base
+            return exchange.apply_operations(self.server, connection_id, [operation], now=NOW)[0]
+
+        seen_by_a = upsert("c-a", "u-1", "2025-01-01T00:00:00Z")
+        refreshed = upsert("c-b", "u-2", "2026-10-01T12:00:00Z")
+        exchange.tidy(self.server, now=NOW)  # compaction drops the older change and its authorship
+        for op_id, base in (("d-1", seen_by_a), ("d-2", None)):
+            with self.subTest(base=base):
+                answer = delete(op_id, base)
+                self.assertEqual(("kept_newer", refreshed), (answer["result"], answer["seq"]))
+                self.assertEqual("2026-10-01T12:00:00Z", answer["row"]["reviewed_at"])
+        own = upsert("c-a", "u-3", "2026-10-01T12:00:01Z")  # the sender's own later write counts too
+        self.assertEqual("kept_newer", delete("d-3", refreshed)["result"])
+        self.assertEqual("applied", delete("d-4", own)["result"])
+        self.assertIsNone(sync.read_row(self.server.connection, reviews, "member:k-1:v"))
+        self.assertEqual("applied", delete("d-5", None, "c-b")["result"])  # already gone
+        conflicts = self.server.connection.execute(
+            "SELECT COUNT(*) FROM server_conflicts WHERE tbl = 'reviews' "
+            "AND json_extract(incoming, '$.op') = 'delete'").fetchone()[0]
+        self.assertEqual(3, conflicts)
+
+    def test_a_computer_behind_gets_the_newer_receipt_back_instead_of_deleting_it(self) -> None:
+        self.a.record_review("member:k-1:v", scope_key="member:global", outcome="reviewed",
+                             now="2025-01-01T00:00:00Z")
+        self.send(self.a, "c-a")
+        exchange.apply_operations(self.server, "c-b", [
+            {"op_id": "b-1", "table": "reviews", "key": "member:k-1:v", "op": "upsert",
+             "row": {"scope_key": "member:global", "reviewed_at": "2026-10-01T12:00:00Z", "outcome": "reviewed",
+                     "failures": 0}}], now=NOW)
+        with self.a.transaction():
+            self.a.delete_review("member:k-1:v")  # an old prune on a computer that has not pulled the refresh
+        [answer] = self.send(self.a, "c-a")
+        self.assertEqual("kept_newer", answer["result"])
+        self.assertEqual("2026-10-01T12:00:00Z", answer["row"]["reviewed_at"])
+        self.assertIsNotNone(sync.read_row(self.server.connection, sync.table_for("reviews"), "member:k-1:v"))
+        # As every client since 0.12.2 does with a kept_newer answer (connected.push): take the server's row.
+        with self.a.transaction():
+            sync.apply_pulled(self.a, [{"table": "reviews", "key": "member:k-1:v", "op": "upsert",
+                                        "row": answer["row"], "seq": answer["seq"]}])
+        self.assertEqual("2026-10-01T12:00:00Z", self.a.review("member:k-1:v")["reviewed_at"])
 
     def test_a_whole_computer_can_start_an_empty_server(self) -> None:
         for number in range(3):

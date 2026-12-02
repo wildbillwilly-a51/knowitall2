@@ -40,6 +40,8 @@ from .state import chargeable
 
 CATALOG_AGENT = "catalog"
 FILE_BATCH = 25
+ATTACHED_FILE_WAIT_SECONDS = 30 * 60
+ATTACHED_FILE_SINCE = "catalog.attached_file_since"
 PROFILE_BATCH = 5
 QUESTION_BATCH = 4
 TEXT_CHARACTERS = 500
@@ -221,13 +223,15 @@ class CatalogReport:
 
 
 def run_catalog(*, memory: Memory, engine: Any, budget: int, state: Any = None,
-                run: str | None = None, origin: str = "catalog") -> CatalogReport:
+                run: str | None = None, origin: str = "catalog", coalesce_filing: bool = False,
+                file_only: bool = False) -> CatalogReport:
     """File, describe, and review, within ``budget`` model calls; ``state`` counts them, as from ``origin``."""
 
     report = CatalogReport()
     report.queue_before = _queue_quietly(memory)
     try:
-        return _run(memory, engine, budget, run, report, state, origin)
+        return _run(memory, engine, budget, run, report, state, origin,
+                    coalesce_filing=coalesce_filing, file_only=file_only)
     finally:
         report.queue_after = _queue_quietly(memory)
         if state is not None:
@@ -260,11 +264,21 @@ def _age(created: str, now: str) -> int | None:
     return max(0, int((at - then).total_seconds()))
 
 
+def due_attached_filing(memory: Memory) -> str | None:
+    pending = memory.store.get_meta(ATTACHED_FILE_SINCE)
+    if not pending:
+        return None
+    backend, _, since = pending.partition("|")
+    now = memory.now()
+    elapsed = _age(since, now)
+    return backend if elapsed is None or since > now or elapsed >= ATTACHED_FILE_WAIT_SECONDS else None
+
+
 _STEP_PURPOSE = {"_review_step": "catalog-review", "_file_step": "catalog-file", "_profile_step": "catalog-profile"}
 
 
 def _run(memory: Memory, engine: Any, budget: int, run: str | None, report: CatalogReport, state: Any,
-         origin: str) -> CatalogReport:
+         origin: str, *, coalesce_filing: bool, file_only: bool) -> CatalogReport:
     def counted(outcome: str) -> None:
         if state is not None:
             state.record_call(at=datetime.now(timezone.utc), session="catalog", outcome=outcome, origin=origin,
@@ -272,22 +286,30 @@ def _run(memory: Memory, engine: Any, budget: int, run: str | None, report: Cata
 
     # A question whose memories changed is closed first, so no step below hands it on (2026-11-15: six of the
     # seven questions waiting for the user were like that).
-    report.questions.update(review.reconcile(memory))
-    report.questions.update({name: count for name, count in review.expire_tasks(memory).items() if count})
-    unanswered = review.expire_unanswered(memory)
-    if unanswered:
-        report.questions["closed unanswered"] += unanswered
+    if not file_only:
+        report.questions.update(review.reconcile(memory))
+        report.questions.update({name: count for name, count in review.expire_tasks(memory).items() if count})
+        unanswered = review.expire_unanswered(memory)
+        if unanswered:
+            report.questions["closed unanswered"] += unanswered
     # One batch of questions goes first: filing and describing have work after nearly every session, so a review
     # left to the end of the budget never ran (2026-09-28 to 10-08) and every question reached the user unreviewed.
     # That first look never takes the run's last call: with one call a run it took every one (2026-10-11).
-    for step, first in ((_review_step, True), (_file_step, False), (_profile_step, False), (_review_step, False)):
+    steps = ((_file_step, False),) if file_only else (
+        (_review_step, True), (_file_step, False), (_profile_step, False), (_review_step, False))
+    for step, first in steps:
         taken = 0
         while not report.blocked and not (first and taken):
-            if not step(memory, report, peek=True):
-                break
             if report.calls >= budget - (1 if first else 0):
-                if not first:
+                if not first and step(memory, report, peek=True):
                     report.deferred += 1
+                break
+            options = {"coalesce": coalesce_filing, "engine": engine} if step is _file_step else {}
+            available = step(memory, report, peek=True, **options)
+            if available is None:
+                report.deferred += 1
+                return report  # save the attached allowance instead of spending it on profiling
+            if not available:
                 break
             report.attempt, report.latencies = {}, []
             purpose = _STEP_PURPOSE.get(step.__name__, "catalog")
@@ -306,6 +328,8 @@ def _run(memory: Memory, engine: Any, budget: int, run: str | None, report: Cata
                 report.calls += 1
                 report.failed += 1
                 counted("failed")
+                if step is _file_step and memory.store.get_meta(ATTACHED_FILE_SINCE):
+                    memory.store.set_meta(ATTACHED_FILE_SINCE, "")
                 sent = len(report.attempt)
                 _refused(memory, report)
                 latencies = sorted(report.latencies)
@@ -321,6 +345,8 @@ def _run(memory: Memory, engine: Any, budget: int, run: str | None, report: Cata
             taken += 1
             if calls:
                 counted("ok")
+                if step is _file_step and memory.store.get_meta(ATTACHED_FILE_SINCE):
+                    memory.store.set_meta(ATTACHED_FILE_SINCE, "")
                 latencies = sorted(report.latencies)
                 with ledger.context(purpose=purpose, origin=origin, run=run):
                     ledger.result(getattr(engine, "last_attempt", None), input=len(report.attempt),
@@ -348,13 +374,21 @@ def plan(memory: Memory) -> dict[str, int]:
 
 
 def _file_step(memory: Memory, report: CatalogReport, *, peek: bool = False, engine: Any = None,
-               run: str | None = None) -> int:
-    """With ``peek``, whether there is work; otherwise one batch, returning the model calls made."""
+               run: str | None = None, coalesce: bool = False) -> int | None:
+    """With ``peek``, check for work, or return None to wait for an undersized attached batch."""
 
     skips = _skips(memory)
     waiting = [record for record in memory.store.unnoted_records(limit=FILE_BATCH + len(report.left_out) + len(skips))
                if record.id not in report.left_out]
     batch = _fresh_first(waiting, skips, lambda record: record.id, FILE_BATCH)
+    if peek and not batch and memory.store.get_meta(ATTACHED_FILE_SINCE):
+        if not memory.store.count_unnoted():
+            memory.store.set_meta(ATTACHED_FILE_SINCE, "")
+    if peek and coalesce and 0 < len(batch) < FILE_BATCH:
+        if not memory.store.get_meta(ATTACHED_FILE_SINCE):
+            memory.store.set_meta(ATTACHED_FILE_SINCE, f"{getattr(engine, 'name', None) or 'default'}|{memory.now()}")
+        if not due_attached_filing(memory):
+            return None
     if peek or not batch:
         return int(bool(batch))
     now = memory.now()

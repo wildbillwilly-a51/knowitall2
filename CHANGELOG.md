@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.12.14 (2026-12-02)
+
+- **Maintenance reviews each memory version exactly.** New and changed
+  memories are reviewed first, several to a call and each beside its closest
+  related memory, with a small weekly sample of older ones. Each version gets
+  its own review receipt, so a reshuffle no longer makes everything due again.
+  Status notes that will expire on their own are left to expire.
+- **A memory counts as reviewed only when its review is settled.** If the
+  reviewer reports a problem that cannot be applied as given, or names a
+  record it was not shown, the memories involved are reviewed again instead
+  of being marked done. A malformed answer is refused without stopping the run.
+- **Maintenance leaves a correction that would drop details for a checked
+  fix.** It replaces an older memory with a newer one on its own only when the
+  newer one changes a single detail and keeps the rest word for word.
+- **Your agents tell you when KnowItAll2 needs attention.** The next active
+  Codex or Claude chat can pass on a warning when maintenance is blocked or
+  falling behind, sync keeps failing, or a chat has waited 36 hours to be
+  learned, with what it means and what can be checked. Each problem is told
+  once, and its recovery is reported to the same chat only after a review has
+  actually worked again.
+- **The longest-waiting chats are learned first,** and a chat you reopen keeps
+  its place. Small filing batches after work can wait up to 30 minutes to be
+  sent together.
+- **Recall points to related projects.** When a search matches a device or
+  system that another project also knows, recall lists up to two pointers to
+  check, and it shows when a memory has an open recheck.
+- **`knowitall2 doctor` shows the maintenance queue:** what is ready, waiting,
+  held by a question, and left to expire, with intake and calls. An optional
+  catch-up allowance (`maintain --reserve`, off by default) can be enabled for
+  one designated computer.
+- **Shared memory keeps newer review receipts.** The server no longer accepts
+  a delete from a computer that has not seen the latest version of a review
+  record; it sends that version back instead. Maintenance also waits for a
+  successful sync before it starts.
+
 ## 0.12.13 (2026-11-16)
 
 - **Questions that no longer apply are closed.** When one of the memories a

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import sys
 import time
 from contextlib import contextmanager
@@ -27,9 +28,13 @@ CLAUDE_MODEL = "sonnet"
 # (``LearnerSettings.model_chosen``).
 FORMER_CLAUDE_MODELS = ("haiku",)
 MAX_FAILURES = 3
+FINAL_WAITING_SINCE = "final_waiting_since"
 # Not "lock", which earlier versions created and deleted: during an update, runs of the two never mix.
 LOCK_FILE = "run.lock"
 CALL_HISTORY_DAYS = 7  # never discard calls inside an active 24-hour budget window by count
+MAINTENANCE_RESERVE = "maintenance-reserve"
+# A queue count made without the maintenance lease: shown by doctor, never part of the lease holder's trend.
+OBSERVATION_ONLY = "observation"
 FINGERPRINTS_KEPT = 5000
 # A log missing this long after its entry last changed is forgotten (its sessions were deleted).
 FORGET_MISSING_LOGS_DAYS = 90
@@ -51,6 +56,9 @@ class LearnerSettings:
     # Background upkeep's own calls a day, apart from the daily limit, which learning from the user's work can use
     # up: maintenance made no call for 13 days while it did (2026-10-11).
     maintenance_calls_per_day: int = 8
+    maintenance_reserve_owner: str = ""
+    maintenance_reserve_calls_per_day: int = 0
+    maintenance_reserve_calls_per_week: int = 0
     catalog_calls_per_day: int = 2
     command_calls_per_day: int = 2
     # Learning on the engine that did the work (``engines``; plan step 2, 2026-11-13), on by default: no engine may
@@ -66,7 +74,8 @@ class LearnerSettings:
 
 
 # Settings checked by type, whatever the file says: a hand-edited "false" must not turn routing on.
-STRICT_SETTINGS = ("route_by_source", "claude_model", "codex_model", "codex_effort", "codex_qualified")
+STRICT_SETTINGS = ("route_by_source", "claude_model", "codex_model", "codex_effort", "codex_qualified",
+                   "maintenance_reserve_owner")
 
 
 # Where a model call came from: learning from the user's work and its filing ("work"), background learning, the
@@ -80,6 +89,16 @@ UPKEEP_ORIGINS = ("maintenance", "catalog", "commands")
 def upkeep_allowance(settings: LearnerSettings, origin: str) -> int:
     return {"maintenance": settings.maintenance_calls_per_day, "catalog": settings.catalog_calls_per_day,
             "commands": settings.command_calls_per_day}[origin]
+
+
+def maintenance_reserve_left(settings: LearnerSettings, state: LearnerState, now: datetime) -> int:
+    if (settings.maintenance_calls_per_day <= 0 or not settings.maintenance_reserve_owner
+            or settings.maintenance_reserve_owner.casefold() != socket.gethostname().casefold()):
+        return 0
+    daily = state.calls_since(now - timedelta(days=1), origins=(MAINTENANCE_RESERVE,))
+    weekly = state.calls_since(now - timedelta(days=7), origins=(MAINTENANCE_RESERVE,))
+    return max(0, min(settings.maintenance_reserve_calls_per_day - daily,
+                      settings.maintenance_reserve_calls_per_week - weekly))
 
 
 def call_origin(call: dict[str, Any]) -> str:
@@ -153,6 +172,11 @@ def source_held(entry: dict[str, Any]) -> bool:
     return bool(entry.get("history_hold") or entry.get("identity_conflicts"))
 
 
+def final_waiting_since(entry: dict[str, Any], quiet_since: float) -> float:
+    observed = entry.get(FINAL_WAITING_SINCE)
+    return min(observed, quiet_since) if type(observed) in (int, float) and observed > 0 else quiet_since
+
+
 class LearnerState:
     """Progress for each session log, plus recent model calls for the daily budget."""
 
@@ -167,6 +191,8 @@ class LearnerState:
         self.fingerprints: list[str] = data.get("fingerprints", []) if isinstance(data, dict) else []
         self.review_resets: list[dict] = data.get("review_resets", []) if isinstance(data, dict) else []
         self.log_aliases: dict[str, str] = data.get("log_aliases", {}) if isinstance(data, dict) else {}
+        observation = data.get("maintenance_observation") if isinstance(data, dict) else None
+        self.maintenance_observation: dict[str, Any] | None = observation if isinstance(observation, dict) else None
         self._file_ids: dict[str, tuple | None] = {}
         self._seen = set(self.fingerprints)
 
@@ -273,7 +299,7 @@ class LearnerState:
                 entries.setdefault(key, self.logs[name])
         return entries
 
-    def backlog(self, *, quiet_before: float) -> dict[str, Any]:
+    def backlog(self, *, quiet_before: float, remember_waiting: bool = False) -> dict[str, Any]:
         """The user's chats not yet learned: ``waiting`` (quiet since before ``quiet_before``, a POSIX time), when
         the longest-waiting of them went quiet (``oldest``), ``set_aside``, those the learner set aside unlearned,
         and ``held``, transcripts held for a history repair (learning waits for the repair, not for budget).
@@ -283,13 +309,16 @@ class LearnerState:
         the learner's own set-aside moves it to the end without reading (review 2026-11-12), so those are counted
         apart until ``learn --catch-up`` takes them. A skip the user chose (``--start-from-now``) is not counted.
         Runs other programs started (Codex ``exec``, headless Claude Code) are not the user's chats. Logs held for a
-        checkpoint conflict are reported by doctor's progress check.
+        checkpoint conflict are reported by doctor's progress check. A sweep holding the learner lock may
+        remember eligibility so reopening a chat does not reset the age of unfinished final work.
         """
         from . import codex_store
         from .catchup import is_skipped
         from .learner import SET_ASIDE_AT
         from .transcripts import session_activity, session_folder
         waiting, oldest, set_aside, held, unreadable = 0, None, 0, 0, 0
+        resumed_oldest = None
+        changed = False
         decodable = None
         for name, entry in self._canonical_entries().items():
             if entry.get("identity_conflicts"):
@@ -315,7 +344,18 @@ class LearnerState:
                 continue
             settled = int(entry.get("settled", entry.get("offset", 0)) or 0)
             pending = bool(entry.get("recovery_ranges"))
-            if (status.st_size <= settled and not pending) or status.st_mtime >= quiet_before:
+            if status.st_size <= settled and not pending:
+                if remember_waiting and entry.pop(FINAL_WAITING_SINCE, None) is not None:
+                    changed = True
+                continue
+            if status.st_mtime >= quiet_before:
+                quiet_since = status.st_mtime
+            else:
+                quiet_since = session_activity(path, modified=status.st_mtime)  # Windows delays an open log's mtime
+            if quiet_since >= quiet_before:
+                age_from = final_waiting_since(entry, quiet_since)
+                if age_from < quiet_since:
+                    resumed_oldest = age_from if resumed_oldest is None else min(resumed_oldest, age_from)
                 continue
             if status.compressed:
                 decodable = codex_store.decoder() is not None if decodable is None else decodable
@@ -324,12 +364,18 @@ class LearnerState:
                     continue
             if not interactive():
                 continue
-            quiet_since = session_activity(path, modified=status.st_mtime)  # Windows delays an open log's mtime
-            if quiet_since >= quiet_before:
-                continue
             waiting += 1
-            oldest = quiet_since if oldest is None else min(oldest, quiet_since)
-        return {"waiting": waiting, "oldest": oldest, "set_aside": set_aside, "held": held, "unreadable": unreadable}
+            age_from = final_waiting_since(entry, quiet_since)
+            if remember_waiting and entry.get(FINAL_WAITING_SINCE) != age_from:
+                entry[FINAL_WAITING_SINCE] = age_from
+                changed = True
+            oldest = age_from if oldest is None else min(oldest, age_from)
+        if changed:
+            self.save()
+        snapshot = {"waiting": waiting, "oldest": oldest, "set_aside": set_aside, "held": held, "unreadable": unreadable}
+        if remember_waiting:
+            snapshot["resumed_oldest"] = resumed_oldest
+        return snapshot
 
     def progress(self) -> dict[str, int]:
         """Quick completion and pending final work are independent phases."""
@@ -346,13 +392,15 @@ class LearnerState:
         }
 
     def record_call(self, *, at: datetime, session: str, outcome: str, origin: str | None = None,
-                    attempt: str | None = None) -> None:
+                    attempt: str | None = None, review_class: str | None = None) -> None:
         """Charge one model call to the budgets; ``attempt`` names it in the call ledger (``ledger``)."""
         if at.tzinfo is None:
             at = at.replace(tzinfo=timezone.utc)
         call = {"at": at.isoformat(), "session": session, "outcome": outcome}
         if origin:
             call["origin"] = origin
+        if review_class is not None:
+            call["review_class"] = review_class
         if isinstance(attempt, str) and attempt:   # a ledger id; anything else (an engine stand-in's) is left out
             call["attempt"] = attempt
             from . import ledger
@@ -400,6 +448,8 @@ class LearnerState:
             del self.logs[key]
         document = {"schema_version": 1, "logs": self.logs, "calls": self.calls, "fingerprints": self.fingerprints,
                     "review_resets": self.review_resets, "log_aliases": self.log_aliases}
+        if self.maintenance_observation is not None:
+            document["maintenance_observation"] = self.maintenance_observation
         write_text_atomic(self.path, json.dumps(document, indent=2) + "\n")
 
 

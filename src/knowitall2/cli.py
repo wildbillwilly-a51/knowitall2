@@ -192,6 +192,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     maintain.add_argument("--dry-run", action="store_true", help="show the groups and which would be reviewed")
     maintain.add_argument("--model", help="model used for the review (default: the learning model)")
+    maintain.add_argument("--backend", choices=("claude-cli", "codex-cli"),
+                          help="engine for this maintenance run when selecting it explicitly")
+    maintenance_budget = maintain.add_mutually_exclusive_group()
+    maintenance_budget.add_argument("--within-daily-limit", action="store_true",
+                                    help="use the same rolling allowance as background maintenance")
+    maintenance_budget.add_argument("--reserve", action="store_true",
+                                    help="use the designated computer's configured catch-up reserve for ready reviews")
     maintain.add_argument("--max-calls", type=int, metavar="CALLS",
                           help="at most CALLS model calls, one for each group reviewed (default: 10, as a run)")
 

@@ -711,6 +711,10 @@ class UpkeepShareTests(CommandTestCase):
         def step(name):
             def run(*args, **options):
                 seen[name] = options["budget"]
+                if name == "maintenance":
+                    from knowitall2.learning.maintenance import MaintenanceReport
+
+                    return MaintenanceReport(calls=options["budget"])
                 return SimpleNamespace(calls=options["budget"], blocked=None, describe=lambda **_: name)
             return run
 
@@ -732,6 +736,129 @@ class UpkeepShareTests(CommandTestCase):
 
 
 class BackgroundTests(CommandTestCase):
+    def test_deferred_work_filing_can_finish_without_the_maintenance_lease(self) -> None:
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+
+        from knowitall2.learning import command
+        from knowitall2.learning.state import LearnerSettings
+
+        @contextmanager
+        def elsewhere():
+            yield False
+
+        self.store.set_meta("catalog.attached_file_since", "claude-cli|2000-01-01T00:00:00Z")
+        primary = mock.Mock()
+        primary.name = "claude-cli"
+        settings = LearnerSettings(enabled=True)
+        catalog = mock.Mock(return_value=command.CatalogReport(calls=1))
+        with mock.patch.multiple(command, learn=mock.Mock(return_value=command.LearnReport()),
+                                 session_logs=lambda: [], maintenance_turn=elsewhere,
+                                 share_quietly=lambda store: None,
+                                 learn_requests=lambda *args, **kwargs: SimpleNamespace(blocked=None, saved=0),
+                                 run_catalog=catalog), \
+                mock.patch("sys.stdout"):
+            command._learn_once_now(settings, primary, sweep=True, override=False)
+        catalog.assert_called_once()
+        self.assertTrue(catalog.call_args.kwargs["file_only"])
+
+    def test_a_sweep_without_the_lease_leaves_health_and_the_trend_alone(self) -> None:
+        from contextlib import contextmanager
+        from datetime import timedelta
+        from types import SimpleNamespace
+
+        from knowitall2.learning import command, health, moments
+        from knowitall2.learning.state import LearnerSettings
+        from knowitall2.store import maintenance_pressure
+
+        @contextmanager
+        def elsewhere():
+            yield False
+
+        self.memory.remember("The NAS is nas01.", project_path=self.alpha)
+        self.memory.remember("The router is rtr01.", project_path=self.alpha)
+        health.observe_maintenance(now=datetime.now(timezone.utc), ready=9, budget_left=0, pressure=False,
+                                   blocked=True, worked=False)
+        path = moments.learner_dir() / "health" / "maintenance.json"
+        before = path.read_text(encoding="utf-8")
+        primary = mock.Mock()
+        primary.name = "claude-cli"
+        with mock.patch.multiple(command, learn=mock.Mock(return_value=command.LearnReport()),
+                                 session_logs=lambda: [], maintenance_turn=elsewhere,
+                                 share_quietly=lambda store: None,
+                                 learn_requests=lambda *args, **kwargs: SimpleNamespace(blocked=None, saved=0)), \
+                mock.patch("sys.stdout"):
+            command._learn_once_now(LearnerSettings(enabled=True), primary, sweep=True, override=False)
+        self.assertEqual(before, path.read_text(encoding="utf-8"))
+        origin = self.store.connection.execute(
+            "SELECT json_extract(details, '$.maintenance.origin') FROM events WHERE kind = 'learning' "
+            "ORDER BY seq DESC LIMIT 1").fetchone()[0]
+        self.assertEqual("observation", origin)
+        trend = maintenance_pressure(self.store.connection, datetime.now(timezone.utc) + timedelta(seconds=1))
+        self.assertEqual(0, trend["normal_days"])
+
+    def test_shared_upkeep_waits_for_a_good_sync_and_publishes_health_under_the_lease(self) -> None:
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+
+        from knowitall2.connected import SyncReport
+        from knowitall2.learning import command
+        from knowitall2.learning.maintenance import MaintenanceReport
+        from knowitall2.learning.state import LearnerSettings
+
+        held = []
+
+        @contextmanager
+        def turn():
+            held.append(True)
+            try:
+                yield True
+            finally:
+                held.append(False)
+
+        published = []
+        primary = mock.Mock()
+        primary.name = "claude-cli"
+        for sync, expected_turns in ((SyncReport(problem="the server cannot be reached"), 0), (None, 0),
+                                     (SyncReport(), 2)):
+            with self.subTest(sync=sync):
+                held.clear()
+                published.clear()
+                maintain = mock.Mock(return_value=MaintenanceReport())
+                with mock.patch.multiple(
+                        command, learn=mock.Mock(return_value=command.LearnReport()), session_logs=lambda: [],
+                        maintenance_turn=turn, renew_maintenance_turn=lambda: False, is_connected=lambda: True,
+                        share_quietly=lambda store, sync=sync: sync, maintain=maintain,
+                        _note_maintenance_pressure=lambda *a, **k: published.append(held[-1]),
+                        learn_requests=lambda *args, **kwargs: SimpleNamespace(blocked=None, saved=0)), \
+                        mock.patch("sys.stdout"):
+                    command._learn_once_now(LearnerSettings(enabled=True), primary, sweep=True, override=False)
+                self.assertEqual(expected_turns, len(held))
+                reviewed = [call for call in maintain.call_args_list if not call.kwargs.get("dry_run")]
+                self.assertEqual(1 if expected_turns else 0, len(reviewed))
+                self.assertEqual([True] if expected_turns else [], published)  # only while the lease is held
+
+    def test_due_attached_filing_uses_one_work_call_on_original_backend(self) -> None:
+        from knowitall2.learning import command
+
+        self.store.set_meta("catalog.attached_file_since", "codex-cli|2000-01-01T00:00:00Z")
+        state = LearnerState(self.home / "learner" / "state.json")
+        primary = mock.Mock(name="primary")
+        primary.name = "claude-cli"
+        codex = mock.Mock()
+        engines = mock.Mock()
+        engines.filing_on.return_value = None
+        with mock.patch.object(command, "run_catalog", return_value=command.CatalogReport(calls=1)) as catalog:
+            command._flush_attached_filing(self.store, primary, state, "r-wait", engines=engines)
+            catalog.assert_not_called()
+            engines.filing_on.return_value = codex
+            command._flush_attached_filing(self.store, primary, state, "r-flush", engines=engines)
+        self.assertEqual(2, engines.filing_on.call_count)
+        self.assertEqual(("codex-cli",), engines.filing_on.call_args.args)
+        options = catalog.call_args.kwargs
+        self.assertIs(codex, options["engine"])
+        self.assertEqual((1, "work", True), (options["budget"], options["origin"], options["file_only"]))
+
     def test_learning_runs_note_new_lessons_within_the_budget(self) -> None:
         from knowitall2.learning.command import tag_waiting_commands
 

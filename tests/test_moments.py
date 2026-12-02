@@ -15,7 +15,7 @@ from test_learning import SESSION, FakeExtractor, LogBuilder, text
 
 from knowitall2 import hooks
 from knowitall2.cli import main
-from knowitall2.learning import moments
+from knowitall2.learning import health, moments
 from knowitall2.learning.cataloguer import CatalogReport
 from knowitall2.learning.learner import LearnReport
 from knowitall2.learning.state import LearnerSettings, LearnerState, save_settings
@@ -300,6 +300,214 @@ class SilentAppTests(MomentTestCase):
         self.assertFalse(hooks.shows_hook_messages(json.loads(self.payload()), "claude-code"))
 
 
+class HealthNoticeTests(MomentTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.learning_on()
+        self.now = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=1)
+
+    def observe(self, *, ready=17, pressure=True, blocked=False, worked=True, at=None):
+        health.observe_maintenance(now=at or self.now, ready=ready, budget_left=0, pressure=pressure,
+                                   blocked=blocked, worked=worked, growing_at_cap=pressure)
+
+    def prompt(self, agent="codex", **extra):
+        raw = hooks.prompt_submit(self.payload(prompt="continue the task", **extra), agent=agent)
+        return json.loads(raw).get("hookSpecificOutput", {}).get("additionalContext", "") if raw else ""
+
+    def test_both_clients_get_action_context_without_repeating_an_incident(self) -> None:
+        for agent in ("codex", "claude-code"):
+            with self.subTest(agent=agent):
+                self.now += timedelta(seconds=1)
+                self.observe()
+                self.assertNotIn("maintenance is falling behind", json.dumps(self.stop()))
+                context = self.prompt(agent)
+                self.assertIn(hooks.HEALTH_RELAY, context)
+                self.assertIn("17 saved memories are ready for review", context)
+                self.assertIn("three daily checks", context)
+                self.assertIn("needs the user's approval", context)
+                self.observe(ready=34)
+                self.assertNotIn(hooks.HEALTH_RELAY, self.prompt(agent, session_id="different-chat"))
+                self.observe(ready=34, blocked=True)
+                blocked = self.prompt(agent)
+                self.assertIn("couldn't finish a review run", blocked)
+                self.assertIn("knowitall2 activity --problems", blocked)
+                self.assertNotIn(hooks.HEALTH_RELAY, self.prompt(agent))
+                self.now += timedelta(seconds=1)
+                self.observe(ready=0, pressure=False)
+                self.assertNotIn("cleared the earlier warning", self.prompt(agent, session_id="different-chat"))
+                self.assertIn("cleared the earlier warning", self.prompt(agent))
+                self.assertNotIn(hooks.HEALTH_RELAY, self.prompt(agent))
+
+    def test_learning_warning_is_deduplicated_and_resuming_does_not_clear_it(self) -> None:
+        old = (self.now - timedelta(hours=36)).timestamp()
+        health.observe_learning(now=self.now, waiting=2, oldest=old, resumed_oldest=None,
+                                budget_left=0, blocked=False)
+        context = self.prompt("codex")
+        self.assertIn("2 chats are waiting for final review", context)
+        self.assertIn("background learning allowance was full", context)
+        self.assertNotIn(hooks.HEALTH_RELAY, self.prompt("claude-code", session_id="different-chat"))
+        self.now += timedelta(seconds=1)
+        health.observe_learning(now=self.now, waiting=0, oldest=None, resumed_oldest=old,
+                                budget_left=1, blocked=False)
+        self.assertNotIn(hooks.HEALTH_RELAY, self.prompt("codex"))
+        self.now += timedelta(seconds=1)
+        health.observe_learning(now=self.now, waiting=0, oldest=None, resumed_oldest=None,
+                                budget_left=1, blocked=False)
+        self.assertNotIn(hooks.HEALTH_RELAY, self.prompt("claude-code", session_id="different-chat"))
+        self.assertIn("cleared the earlier final-review warning", self.prompt("codex"))
+        self.now += timedelta(seconds=1)
+        health.observe_learning(now=self.now, waiting=1, oldest=old, resumed_oldest=None,
+                                budget_left=0, blocked=False)
+        self.assertIn("one chat is waiting", self.prompt("claude-code", session_id="different-chat"))
+
+    def test_learning_notice_needs_a_recent_observation(self) -> None:
+        from knowitall2.learning.command import _note_learning_backlog
+
+        past = self.now - timedelta(days=2)
+        health.observe_learning(now=past, waiting=1, oldest=(past - timedelta(hours=48)).timestamp(),
+                                resumed_oldest=None, budget_left=0, blocked=False)
+        self.assertNotIn(hooks.HEALTH_RELAY, self.prompt("claude-code"))
+        state = LearnerState()
+        result = {"waiting": 1, "oldest": (self.now - timedelta(hours=37)).timestamp(),
+                  "held": 0, "unreadable": 0, "set_aside": 0, "resumed_oldest": None}
+        with mock.patch.object(state, "backlog", return_value=result) as backlog:
+            _note_learning_backlog(state, LearnerSettings(enabled=True), blocked=True)
+        self.assertTrue(backlog.call_args.kwargs["remember_waiting"])
+        self.assertIn("last learning sweep reported a problem", self.prompt("claude-code"))
+
+    def test_failed_hook_output_does_not_consume_an_alert(self) -> None:
+        self.observe()
+
+        class ClosedPipe(io.StringIO):
+            def write(self, text):
+                raise OSError("hook pipe is closed")
+
+        with mock.patch("sys.stdout", ClosedPipe()):
+            self.assertEqual(0, hooks.main(["codex", "prompt-submit"], stdin=self.payload()))
+        self.assertIn(hooks.HEALTH_RELAY, self.prompt())
+
+    def test_maintenance_publisher_relays_a_block_without_raw_model_output(self) -> None:
+        from contextlib import closing
+        from knowitall2.learning.command import _note_maintenance_pressure
+        from knowitall2.learning.maintenance import Group, MaintenanceReport
+
+        with closing(Store.open(database_path())) as store:
+            row = Memory(store).remember("AsterRecorder keeps its service log in the archive.", scope="global").record
+            group = Group("global", "AsterRecorder", [row], oldest_unreviewed_record=row.updated_at, review_class="first")
+            report = MaintenanceReport(plan=[(group, "review")], blocked="raw failure detail remains local")
+            _note_maintenance_pressure(store, report, ordinary_left=2)
+        notice = self.prompt()
+        self.assertIn("couldn't finish a review run", notice)
+        self.assertIn("1 saved memory is ready", notice)
+        self.assertNotIn(report.blocked, notice)
+
+    def test_a_run_with_no_calls_left_does_not_clear_a_blocked_warning(self) -> None:
+        from contextlib import closing
+        from knowitall2.learning.command import _note_maintenance_pressure
+        from knowitall2.learning.maintenance import Group, MaintenanceReport
+
+        with closing(Store.open(database_path())) as store:
+            row = Memory(store).remember("AsterRecorder keeps its service log in the archive.", scope="global").record
+            plan = [(Group("global", "AsterRecorder", [row], oldest_unreviewed_record=row.updated_at,
+                           review_class="first"), "review")]
+            _note_maintenance_pressure(store, MaintenanceReport(plan=plan, calls=2, failed=2), ordinary_left=0)
+            self.assertIn("couldn't finish a review run", self.prompt())
+            # No calls left, or calls whose answers settled nothing: the reviewer is not shown to work again.
+            _note_maintenance_pressure(store, MaintenanceReport(plan=plan), ordinary_left=0)
+            self.assertNotIn("cleared the earlier warning", self.prompt())
+            _note_maintenance_pressure(store, MaintenanceReport(plan=plan, calls=1), ordinary_left=7)
+            self.assertNotIn("cleared the earlier warning", self.prompt())
+            settled = MaintenanceReport(plan=plan, calls=1, completed_versions={"member:k-0000000001:v"})
+            _note_maintenance_pressure(store, settled, ordinary_left=6)
+        self.assertIn("cleared the earlier warning", self.prompt())
+
+    def test_pressure_follows_each_measurement_while_a_block_waits_for_work(self) -> None:
+        def later(**options):
+            self.now += timedelta(seconds=1)
+            self.observe(ready=17, **options)
+
+        later(pressure=True)
+        self.assertIn("falling behind", self.prompt())
+        later(pressure=False, worked=False)  # a fresh lease holder count with no call
+        self.assertIn("cleared the earlier warning", self.prompt())
+        later(pressure=True, blocked=True, worked=False)
+        self.assertIn("couldn't finish a review run", self.prompt())
+        saved = json.loads((moments.learner_dir() / "health" / "maintenance.json").read_text(encoding="utf-8"))
+        self.assertIsNotNone(saved["blocked_since"])
+        self.assertIsNotNone(saved["pressure_since"])
+        later(pressure=False, worked=False)
+        self.assertNotIn(hooks.HEALTH_RELAY, self.prompt())  # still blocked; pressure cleared underneath
+        later(pressure=False, worked=True)
+        self.assertIn("cleared the earlier warning", self.prompt())
+
+    def test_a_gap_in_the_daily_trend_leaves_pressure_open(self) -> None:
+        self.observe(ready=17, pressure=True)
+        self.assertIn("falling behind", self.prompt())
+        self.now += timedelta(seconds=1)
+        self.observe(ready=17, pressure=None, worked=False)
+        self.assertNotIn(hooks.HEALTH_RELAY, self.prompt())  # neither cleared nor repeated
+        saved = json.loads((moments.learner_dir() / "health" / "maintenance.json").read_text(encoding="utf-8"))
+        self.assertEqual("pressure", saved["issue"])
+        self.assertTrue(saved["growing_at_cap"])
+
+    def test_an_incident_written_by_the_earlier_format_stays_open(self) -> None:
+        folder = moments.learner_dir() / "health"
+        folder.mkdir(parents=True, exist_ok=True)
+        started = (self.now - timedelta(hours=2)).isoformat()
+        (folder / "maintenance.json").write_text(json.dumps({
+            "at": started, "ready": 9, "budget_left": 0, "issue": "blocked", "started": started,
+            "growing_at_cap": False}), encoding="utf-8")
+        self.observe(ready=9, pressure=False, worked=False)
+        saved = json.loads((folder / "maintenance.json").read_text(encoding="utf-8"))
+        self.assertEqual(("blocked", started), (saved["issue"], saved["started"]))
+
+    def test_concurrent_delivery_defers_and_does_not_consume_the_alert(self) -> None:
+        self.observe()
+        with health.delivery_lock():
+            self.assertNotIn(hooks.HEALTH_RELAY, self.prompt())
+        self.assertIn(hooks.HEALTH_RELAY, self.prompt())
+
+    def test_session_start_delivers_or_defers_for_compaction(self) -> None:
+        self.observe()
+        paused = hooks.session_start(self.payload(source="compact"), agent="codex", start_learner=lambda: None)
+        self.assertNotIn(hooks.HEALTH_RELAY, paused)
+        normal = json.loads(hooks.session_start(self.payload(source="startup"), agent="codex",
+                                                start_learner=lambda: None))
+        self.assertIn(hooks.HEALTH_RELAY, normal["hookSpecificOutput"]["additionalContext"])
+        self.assertNotIn(hooks.HEALTH_RELAY, self.prompt())
+
+    def test_old_heartbeat_requires_a_newer_completed_learner_start(self) -> None:
+        self.observe(ready=0, pressure=False, at=self.now-timedelta(days=4))
+        self.assertNotIn(hooks.HEALTH_RELAY, self.prompt())
+        marker = moments.learner_dir() / "last-start"
+        marker.write_text((self.now-timedelta(hours=1)).isoformat(), encoding="utf-8")
+        with mock.patch("knowitall2.learning.state.RunLock.busy", return_value=True):
+            self.assertNotIn(hooks.HEALTH_RELAY, self.prompt())
+        self.assertIn("current backlog is unknown", self.prompt())
+
+    def test_sync_notice_requires_recent_attempts_spanning_an_hour(self) -> None:
+        from knowitall2 import connected
+
+        server = connected.folder()
+        server.mkdir(parents=True)
+        (server / "connection.json").write_text("{}", encoding="utf-8")
+        status = {"problem": "payload should not be disclosed verbatim", "problem_kind": "refused",
+                  "failing_since": (self.now-timedelta(hours=2)).isoformat()}
+        (server / "status.json").write_text(json.dumps({**status, "last_attempt": status["failing_since"]}),
+                                            encoding="utf-8")
+        self.assertNotIn(hooks.HEALTH_RELAY, self.prompt())
+        (server / "status.json").write_text(json.dumps({"problem": status["problem"], "last_success": status["failing_since"],
+                                                       "last_attempt": self.now.isoformat()}), encoding="utf-8")
+        self.assertNotIn(hooks.HEALTH_RELAY, self.prompt())
+        (server / "status.json").write_text(json.dumps({**status, "last_attempt": self.now.isoformat()}), encoding="utf-8")
+        message = self.prompt("claude-code")
+        self.assertIn("server refused this computer's sync requests", message)
+        self.assertNotIn(status["problem"], message)
+        self.assertNotIn(hooks.HEALTH_RELAY, self.prompt("codex"))
+        (server / "status.json").write_text(json.dumps({"last_success": self.now.isoformat()}), encoding="utf-8")
+        self.assertIn("synced successfully again", self.prompt("claude-code"))
+
+
 class EncodingTests(MomentTestCase):
     """Hook output reaches the agent whatever characters memories hold (a memory with "≥" once broke briefings)."""
 
@@ -560,6 +768,7 @@ class RequestLearningTests(MomentTestCase):
                 mock.patch("knowitall2.learning.command.run_catalog", return_value=CatalogReport()) as filing:
             self.assertEqual(0, main(["learn", "--requests"]))
         self.assertEqual("work", filing.call_args.kwargs.get("origin"))
+        self.assertTrue(filing.call_args.kwargs["coalesce_filing"])
         self.assertEqual(["work"], [call.get("origin") for call in LearnerState().calls])
 
     def test_what_is_learned_is_filed_under_the_project_the_work_was_in(self) -> None:

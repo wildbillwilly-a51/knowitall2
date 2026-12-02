@@ -73,6 +73,35 @@ class CatalogTestCase(unittest.TestCase):
 
 
 class FilingTests(CatalogTestCase):
+    def test_small_attached_filing_waits_without_using_the_call_for_profiling(self) -> None:
+        record = self.save("The archive uses a separate inventory database.")
+        engine = FakeEngine(file=[{"notes": [note(record, "Archive inventory database")]}])
+        self.store.upsert_system(system_id="old", name="Existing system", area="Other", kind="other",
+                                 aliases=[], now=self.clock())
+        self.store.add_note(self.save("Existing system uses an hourly rotation.").id, headline="Rotation",
+                            system_id="old", facet="other", written_by="user", now=self.clock())
+        memory = Memory(self.store, agent="catalog", clock=self.clock)
+        report = cataloguer.run_catalog(memory=memory, engine=engine, budget=2, origin="work",
+                                        coalesce_filing=True)
+        self.assertEqual((0, 1, []), (report.calls, report.deferred, engine.inputs))
+        self.clock.value = "2026-09-28T12:29:59Z"
+        self.assertIsNone(cataloguer.due_attached_filing(memory))
+        self.clock.value = "2026-09-28T12:30:00Z"
+        self.assertEqual("default", cataloguer.due_attached_filing(memory))
+        report = cataloguer.run_catalog(memory=memory, engine=engine, budget=1, origin="work", file_only=True)
+        self.assertEqual((1, 1), (report.calls, report.filed))
+        self.assertEqual(["file"], [step for step, _ in engine.inputs])
+        self.assertIsNone(cataloguer.due_attached_filing(memory))
+
+    def test_full_attached_filing_batch_runs_immediately(self) -> None:
+        records = [self.save(f"Inventory fixture device {i:02d} has a separate service port.")
+                   for i in range(cataloguer.FILE_BATCH)]
+        engine = FakeEngine(file=[{"notes": [note(record, "Inventory device") for record in records]}])
+        report = cataloguer.run_catalog(memory=self.memory, engine=engine, budget=1, origin="work",
+                                        coalesce_filing=True)
+        self.assertEqual((1, cataloguer.FILE_BATCH), (report.calls, report.filed))
+        self.assertIsNone(self.store.get_meta(cataloguer.ATTACHED_FILE_SINCE))
+
     def test_memories_are_filed_under_systems_with_plain_headlines(self) -> None:
         address = self.save("vCenter vc01 is at 10.20.30.16 and manages two ESXi hosts.", source="observed")
         route = self.save("Use govc through jump01 for read-only vCenter inventory.")

@@ -183,7 +183,7 @@ class CodexReaderTests(CodexTestCase):
             self.log_path.with_name("rollout-2026-09-28T08-00-00-01a0e45f-3ee3-7951-b9e3-6691dd0f0a64.jsonl"))
         found = [(log, log.stat()) for log in (used_lately, newest, waited)]
         ordered = [log for log, _ in sorted(found, key=_priority(LearnerState(self.root / "state.json"), now))]
-        self.assertEqual([waited, newest, used_lately], ordered)
+        self.assertEqual([waited, used_lately, newest], ordered)
 
     def test_a_chat_with_neither_user_words_nor_a_handed_task_yields_no_dossier(self) -> None:
         log = RolloutBuilder(self.project).command("Get-ChildItem", "a.txt").agent("Listed the files.").write(self.log_path)

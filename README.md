@@ -5,7 +5,7 @@ learn about your projects, systems, and preferences, learns more as you work,
 and gives Codex, Claude Code, and other MCP-capable agents the right context
 when they need it, without you having to manage it.
 
-> **Status:** pre-release, version 0.12.13. Source-available: free to install
+> **Status:** pre-release, version 0.12.14. Source-available: free to install
 > and use on your own computers; see [`NOTICE`](NOTICE). Testers: start with [`docs/testing.md`](docs/testing.md).
 
 ## Installing
@@ -117,6 +117,10 @@ KnowItAll2 keeps working when the server is down.
     sees the related memories already known, so repeats are skipped and
     updates replace older memories. Weaker evidence never overwrites a stronger
     memory, and never your own statements: KnowItAll2 asks you instead.
+  - Background final review serves quiet chats with the oldest unfinished
+    work first. A chat can resume without losing its place when it next goes
+    quiet. When a recent sweep finds a chat waiting at least 36 hours, the
+    next active Codex or Claude chat can relay the warning and its next step.
 - Ranking that prefers recently confirmed memories; your own statements never
   fade.
 - Background maintenance after each learning run:
@@ -126,6 +130,23 @@ KnowItAll2 keeps working when the server is down.
   - never rewrites or deletes: `knowitall2 history` shows every removal and
     `knowitall2 restore <id>` brings one back;
   - `knowitall2 maintain --dry-run` shows what would be reviewed.
+  - `knowitall2 doctor` shows ready reviews, records waiting to batch, and
+    ordinary and reserve usage. Intake counts cover versions observed between
+    queue scans. The first scan establishes the baseline. The existing Problems
+    log warns when ready work ages or grows while ordinary capacity is full.
+  - The next active Codex or Claude chat can relay maintenance and sustained
+    sync warnings from its local KnowItAll2 profile. The notice explains the
+    impact and gives the agent a read-only diagnostic or an action to discuss.
+    Each incident is delivered once, with one update if maintenance becomes
+    blocked. A recovery goes back to the chat that received the latest notice.
+  - `knowitall2 maintain --reserve --max-calls 4` uses a separate rolling
+    catch-up allowance on the designated computer. To enable it, set
+    `maintenance_reserve_owner` (the computer's hostname),
+    `maintenance_reserve_calls_per_day`, and `maintenance_reserve_calls_per_week`
+    in the `learning` section of the local KnowItAll2 `config.json`. Both call
+    caps default to zero. Use `--backend codex-cli` or `--backend claude-cli`
+    to select a backend for one run. Reserve runs process ready first reviews
+    and targeted rechecks. Their charges leave the ordinary allowance available.
 - `knowitall2 learn --documents [PROJECT]` learns from what projects keep in
   writing: state files, summaries, handoffs, and Claude Code's own notes, the
   most useful first, about two or three calls a project; unchanged
@@ -142,6 +163,10 @@ KnowItAll2 keeps working when the server is down.
   - it learns that session right away, with no daily limit (the limit holds
     back only background learning), and files what it learns under the
     project the work was in, which may not be the chat's folder;
+  - Small batches of system filing after work can wait up to 30 minutes
+    before becoming due. A full batch can go immediately. An eligible
+    background sweep can flush an overdue batch when no more work arrives.
+    Direct recall can find the saved memories while filing waits.
   - it learns even while the session is still active, in a
     separate process, so the agent never waits;
   - the user is told in the session itself (a message the agent does not

@@ -9,6 +9,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
@@ -447,24 +448,125 @@ _MAINTENANCE_CALLED = (
 )
 
 
+def _maintenance_queue(part: dict) -> dict | None:
+    queue = part.get("queue")
+    if not isinstance(queue, dict):
+        return None
+    for name in ("fresh_groups", "periodic_groups", "waiting_groups", "gave_up_groups", "completed_groups"):
+        if type(queue.get(name)) is not int or queue[name] < 0:
+            return None
+    versions = ("fresh_versions", "periodic_versions", "waiting_versions", "gave_up_versions",
+                "completed_versions", "held_versions")
+    if any(name in queue for name in versions) and any(
+            type(queue.get(name)) is not int or queue[name] < 0 for name in versions):
+        return None
+    for name in ("requested_versions", "alone_versions", "missing_evidence_versions", "actionable_priority_versions",
+                 "unreviewed_versions", "unresolved_corrections", "expiring_versions", "expiring_unreviewed_versions",
+                 "ready_versions", "first_completed", "requested_completed"):
+        if name in queue and (type(queue[name]) is not int or queue[name] < 0):
+            return None
+    interval = queue.get("sample_interval_days")
+    if interval is not None and (type(interval) is not int or interval <= 0):
+        return None
+    return queue
+
+
+def maintenance_pressure(connection: sqlite3.Connection, now: datetime, *,
+                         latest: tuple[int, int, int] | None = None) -> dict[str, Any]:
+    """Summarize the local journal's comparable week of queue observations and charges."""
+    from .learning.state import MAINTENANCE_RESERVE, OBSERVATION_ONLY
+
+    cutoff = (now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rows = connection.execute(
+        "SELECT at, CASE WHEN kind='learning' THEN json_extract(details, '$.maintenance') ELSE details END "
+        "FROM events WHERE at BETWEEN ? AND ? AND json_valid(details) AND (kind='maintenance' OR "
+        "(kind='learning' AND json_type(details, '$.maintenance')='object')) "
+        "ORDER BY at, seq", (cutoff, now.strftime("%Y-%m-%dT%H:%M:%SZ")),
+    )
+    counts = {"normal": 0, "reserve": 0, "manual": 0, "observed": 0, "normal_completed": 0, "reserve_completed": 0,
+              "manual_completed": 0, "observed_completed": 0, "expired": 0, "intake": 0, "observations": 0}
+    # A queue count made without the lease still adds its intake and expiries, never a daily trend sample.
+    buckets = {"maintenance": "normal", MAINTENANCE_RESERVE: "reserve", "user": "manual", OBSERVATION_ONLY: "observed"}
+    daily = {}
+    for at, raw in rows:
+        part = json.loads(raw) if raw is not None else None
+        queue = _maintenance_queue(part) if isinstance(part, dict) else None
+        origin = part.get("origin") if isinstance(part, dict) else None
+        if not queue or "ready_versions" not in queue or not isinstance(origin, str) or origin not in buckets:
+            continue
+        bucket = buckets[origin]
+        calls = part.get("calls")
+        if type(calls) is int and calls >= 0:
+            counts[bucket] += calls
+        counts[f"{bucket}_completed"] += queue.get("first_completed", 0) + queue.get("requested_completed", 0)
+        expired = part.get("statuses_expired")
+        if type(expired) is int and expired >= 0:
+            counts["expired"] += expired
+        intake, since = part.get("observed_intake"), part.get("observed_since")
+        if type(intake) is int and intake >= 0 and isinstance(since, str) and cutoff <= since <= at:
+            counts["intake"] += intake
+            counts["observations"] += 1
+        if (bucket == "normal" and type(part.get("budget_left")) is int
+                and "actionable_priority_versions" in queue):
+            daily[at[:10]] = (queue["ready_versions"], part["budget_left"], queue["actionable_priority_versions"])
+    if latest is not None:  # the lease holder's sample from the run being published, newest of today
+        daily[now.strftime("%Y-%m-%d")] = latest
+    days = [(now - timedelta(days=offset)).strftime("%Y-%m-%d") for offset in (2, 1, 0)]
+    recent = [daily.get(day) for day in days]
+    # Growth at the cap is judged only from three consecutive daily samples; a gap leaves it unknown.
+    counts["trend_known"] = all(day is not None for day in recent)
+    counts["growing_at_cap"] = (all(day is not None and day[0] > 0 and day[1] == 0 for day in recent)
+                                and recent[0][2] < recent[-1][2])
+    counts["normal_days"] = len(daily)
+    return counts
+
+
 def maintenance_record(connection: sqlite3.Connection) -> dict[str, Any]:
-    """From the journal: when maintenance last made a model call, how many groups waited for it at its newest
-    run, and when the oldest learning run still in the journal was."""
+    """Read the most recent maintenance result and comparable week-old debt from the journal."""
 
     last_call = connection.execute(f"SELECT MAX(at) FROM events WHERE {_MAINTENANCE_CALLED}").fetchone()[0]
     newest = connection.execute(
-        "SELECT kind, details FROM events WHERE json_valid(details) AND ((kind = 'learning' "
+        "SELECT at, CASE WHEN kind = 'learning' THEN json_extract(details, '$.maintenance') ELSE details END "
+        "FROM events WHERE json_valid(details) AND ((kind = 'learning' "
         "AND json_type(details, '$.maintenance') = 'object') OR kind = 'maintenance') ORDER BY seq DESC LIMIT 1"
     ).fetchone()
     waiting = 0
+    queue = earlier = None
     if newest is not None:
-        details = json.loads(newest[1])
-        part = details.get("maintenance") if newest[0] == "learning" else details
+        at, raw = newest
+        part = json.loads(raw)
         groups = part.get("groups") if isinstance(part, dict) else None
         count = groups.get("review") if isinstance(groups, dict) else None
-        waiting = count if isinstance(count, int) and not isinstance(count, bool) else 0
+        waiting = count if type(count) is int else 0
+        queue = _maintenance_queue(part) if isinstance(part, dict) else None
+        if queue is not None:
+            try:
+                measured = datetime.fromisoformat(at)
+            except ValueError:
+                queue = None
+            else:
+                bounds = tuple((measured - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                               for days in (8, 6))
+                rows = connection.execute(
+                    "SELECT at, CASE WHEN kind = 'learning' THEN json_extract(details, '$.maintenance') "
+                    "ELSE details END FROM events WHERE at BETWEEN ? AND ? AND json_valid(details) "
+                    "AND ((kind = 'learning' AND json_type(details, '$.maintenance.queue') = 'object') "
+                    "OR (kind = 'maintenance' AND json_type(details, '$.queue') = 'object')) "
+                    "ORDER BY at DESC, seq DESC LIMIT 20", bounds
+                )
+                for old_at, raw in rows:
+                    history = _maintenance_queue(json.loads(raw))
+                    units = "versions" if "fresh_versions" in queue else "groups"
+                    fresh = "unreviewed_versions" if "unreviewed_versions" in queue else f"fresh_{units}"
+                    periodic = f"periodic_{units}"
+                    if history is not None and fresh in history and (
+                            ("fresh_versions" in history) == ("fresh_versions" in queue)) and (
+                            history.get("sample_interval_days") == queue.get("sample_interval_days")):
+                        earlier = {"at": old_at, fresh: history[fresh], periodic: history[periodic]}
+                        break
     first_run = connection.execute("SELECT MIN(at) FROM events WHERE kind = 'learning'").fetchone()[0]
-    return {"last_call": last_call, "waiting": waiting, "first_run": first_run}
+    return {"last_call": last_call, "waiting": waiting, "first_run": first_run, "queue": queue,
+            "queue_at": newest[0] if queue is not None else None, "earlier_queue": earlier}
 
 
 def inspect_maintenance(path: Path) -> dict[str, Any]:
@@ -913,11 +1015,14 @@ class Store:
         return cursor.rowcount == 1
 
     def search(
-        self, match: str, *, project_id: str | None, scope: str, limit: int,
+        self, match: str, *, project_id: str | None, scope: str, limit: int, other_projects: bool = False,
     ) -> list[tuple[RecordRow, float]]:
         """Full-text search; returns rows with their bm25 rank (lower is better)."""
 
-        where, parameters = _scope_filter(scope, project_id)
+        if other_projects:
+            where, parameters = ("r.scope = 'project' AND r.project_id <> ?", (project_id,))
+        else:
+            where, parameters = _scope_filter(scope, project_id)
         if where is None:
             return []
         sql = (
@@ -1570,32 +1675,49 @@ class Store:
             "AND (scope_key = 'global' OR scope_key LIKE 'project:%')"
         ).fetchone()[0]
 
-    def reviewed(self, fingerprints: Sequence[str]) -> dict[str, str]:
-        """When each of ``fingerprints`` was last reviewed successfully, for those that were."""
+    def review_states(self, fingerprints: Sequence[str]) -> dict[str, dict]:
+        """The receipts for these exact fingerprints, queried in bounded chunks."""
 
-        found: dict[str, str] = {}
+        found: dict[str, dict] = {}
         keys = list(dict.fromkeys(fingerprints))
         for start in range(0, len(keys), 500):
             chunk = keys[start:start + 500]
             rows = self._connection.execute(
-                f"SELECT fingerprint, reviewed_at FROM reviews WHERE outcome = 'reviewed' AND fingerprint IN "
+                f"SELECT fingerprint, scope_key, reviewed_at, outcome, failures FROM reviews WHERE fingerprint IN "
                 f"({', '.join('?' for _ in chunk)})", chunk,
-            ).fetchall()
-            found.update((row["fingerprint"], row["reviewed_at"]) for row in rows)
+            )
+            found.update((row["fingerprint"], dict(row)) for row in rows)
         return found
+
+    def reviewed(self, fingerprints: Sequence[str]) -> dict[str, str]:
+        """When each of these fingerprints was last reviewed successfully."""
+
+        return {key: row["reviewed_at"] for key, row in self.review_states(fingerprints).items()
+                if row["outcome"] == "reviewed"}
 
     def record_review(self, fingerprint: str, *, scope_key: str, outcome: str, now: str) -> None:
         """Remember a group's review; a failure counts toward giving up on that exact group."""
 
         self._connection.execute(
             "INSERT INTO reviews (fingerprint, scope_key, reviewed_at, outcome, failures) "
-            "VALUES (?, ?, ?, ?, ?) ON CONFLICT (fingerprint) DO UPDATE SET reviewed_at = excluded.reviewed_at, "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT (fingerprint) DO UPDATE SET scope_key = excluded.scope_key, "
+            "reviewed_at = excluded.reviewed_at, "
             "outcome = excluded.outcome, failures = reviews.failures + excluded.failures",
             (fingerprint, scope_key, now, outcome, 1 if outcome == "failed" else 0),
         )
 
-    def prune_reviews(self, *, before: str) -> None:
-        self._connection.execute("DELETE FROM reviews WHERE reviewed_at < ?", (before,))
+    def delete_review(self, fingerprint: str) -> None:
+        self._connection.execute("DELETE FROM reviews WHERE fingerprint = ?", (fingerprint,))
+
+    def prune_reviews(self, *, before: str, keep: set[str] | None = None) -> None:
+        if not keep:
+            self._connection.execute("DELETE FROM reviews WHERE reviewed_at < ?", (before,))
+            return
+        expired = self._connection.execute("SELECT fingerprint FROM reviews WHERE reviewed_at < ?", (before,)).fetchall()
+        # The age check repeats in the delete: a receipt refreshed after the select (a sync, another writer)
+        # is no longer expired and stays.
+        self._connection.executemany("DELETE FROM reviews WHERE fingerprint = ? AND reviewed_at < ?",
+                                     ((row[0], before) for row in expired if row[0] not in keep))
 
     def count_changed_by(self, reason_prefix: str, *, since: str) -> int:
         """Memories retired or superseded since ``since`` with a reason starting with ``reason_prefix``."""

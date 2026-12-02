@@ -407,10 +407,13 @@ def _apply_all(memory: Memory, items: list[_Item], kept: list[_Item], decisions:
     from .learner import preference_match, publish_with_ids, result_text
 
     standing: dict[int, str | None] = {}   # each kept candidate's memory that stands for it, once decided
+    dispositions: dict[str, str] = {}
 
     def note(outcome: str, item: _Item, ids: list[str]) -> None:
         report.outcomes[outcome] += 1
         report.results.append({"outcome": outcome, "ids": ids, "text": result_text(outcome, item.candidate)})
+        if ids:
+            dispositions[ids[0]] = outcome
 
     def retire(item: _Item) -> bool:
         outcome = _retire(memory, item, run)
@@ -589,6 +592,12 @@ def _apply_all(memory: Memory, items: list[_Item], kept: list[_Item], decisions:
         checked = {result["ids"][0] for result in report.results
                    if result["ids"] and result["outcome"] in ("confirmed", "corrected", "saved", "updated")}
         mark_reviewed(memory, [record for record in map(memory.store.get, sorted(checked)) if record])
+    from .maintenance import record_review_dispositions
+
+    records = [(record, outcome) for record_id, outcome in dispositions.items()
+               if (record := memory.store.get(record_id)) is not None]
+    record_review_dispositions(memory, records, source="final learning", run=run,
+                               session=parts[0].session_id if parts else None)
 
 
 def _standing(memory: Memory, record_id: str | None) -> str | None:
@@ -637,7 +646,7 @@ def _dossier_for(candidate: dict[str, Any], item: _Item, parts: list[Dossier]) -
     return preferred[0] if preferred else parts[0]
 
 
-def _confirm(memory: Memory, record: RecordRow) -> None:
+def _confirm(memory: Memory, record: RecordRow, *, unchecked_promotion: bool = False) -> None:
     with memory.store.transaction():
         current = memory.store.get(record.id)
         if current is None or PROVISIONAL_TAG not in current.tags:
@@ -645,6 +654,11 @@ def _confirm(memory: Memory, record: RecordRow) -> None:
         memory.store.set_tags(record.id, [tag for tag in current.tags if tag != PROVISIONAL_TAG], now=memory.now())
         from .provenance import release
         release(memory.store, record.id)
+        if unchecked_promotion:
+            from .maintenance import record_review_dispositions
+
+            record_review_dispositions(memory, [(current, "promoted without final review")],
+                                       source="provisional promotion", session=current.source_session)
 
 
 def _repeat_preserves(candidate: dict[str, Any], target: RecordRow | None, record: RecordRow | None = None,
@@ -799,7 +813,7 @@ def confirm_session(memory: Memory, session_id: str | None) -> int:
     state = LearnerState()
     ready = [record for record in records if not held(memory.store, record, state=state)]
     for record in ready:
-        _confirm(memory, record)
+        _confirm(memory, record, unchecked_promotion=True)
     return len(ready)
 
 
@@ -820,5 +834,5 @@ def confirm_stale(memory: Memory, *, now: datetime, mine_only: bool = False,
              and (not mine_only or record.source_computer in (None, "", here))
              and not held(memory.store, record, state=state)]
     for record in stale:
-        _confirm(memory, record)
+        _confirm(memory, record, unchecked_promotion=True)
     return len(stale)

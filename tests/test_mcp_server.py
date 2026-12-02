@@ -4,6 +4,7 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from _support import Clock, make_repository
 
@@ -53,11 +54,61 @@ class McpServerTests(unittest.TestCase):
         )
         self.assertTrue(all(tool["inputSchema"]["type"] == "object" for tool in tools))
 
+    def test_both_agents_get_dated_project_pointers_and_can_open_them(self) -> None:
+        other = make_repository(Path(self.temporary.name) / "lab", "https://gitlab.example.com/team/lab.git")
+        memory = Memory(self.store, agent="codex", clock=Clock())
+        setup = memory.remember("OrchidSensorQ27 was configured at 192.0.2.27 in the lab.",
+                                source="observed", scope="project", project_path=other).record
+        site = memory.remember("OrchidSensorQ27 is queued for deployment at this site.",
+                               scope="project", project_path=self.project).record
+        for client in ("codex-mcp-client", "claude-code"):
+            with self.subTest(client=client):
+                self.initialize(client)
+                with mock.patch("knowitall2.hooks.tool_news", return_value="") as news:
+                    result = self.call("recall", query="OrchidSensorQ27", limit=1)["content"][0]["text"]
+                self.assertEqual([site.id], news.call_args.kwargs["shown"])
+                self.assertIn(site.id, result)
+                self.assertIn(f"[{setup.id}] project lab | observed", result)
+                self.assertNotIn("192.0.2.27", result)
+                self.assertLess(result.index(site.id), result.index(setup.id))
+                direct = self.call("recall", query=setup.id, scope="everywhere")["content"][0]["text"]
+                self.assertIn("192.0.2.27", direct)
+                scoped = self.call("recall", query="OrchidSensorQ27", scope="project")["content"][0]["text"]
+                self.assertNotIn(setup.id, scoped)
+        rows = self.store.connection.execute(
+            "SELECT result_ids FROM usage WHERE operation='recall' AND query='OrchidSensorQ27'"
+        ).fetchall()
+        self.assertTrue(rows)
+        self.assertTrue(all(json.loads(row[0]) == [site.id] for row in rows))
+
+    def test_explicit_evidence_replaces_only_the_identified_old_fact(self) -> None:
+        memory = Memory(self.store, clock=Clock())
+        old = memory.remember("CedarRunner uses a 240-second Codex peer timeout.", source="observed",
+                              scope="global").record
+        claude = memory.remember("CedarRunner uses a 240-second Claude peer timeout.", source="observed",
+                                 scope="global").record
+        self.initialize("claude-code")
+        result = self.call("remember", text="CedarRunner uses a 600-second Codex peer timeout.",
+                           source="observed", scope="global", replaces=old.id)
+        self.assertFalse(result["isError"])
+        lookup = self.call("recall", query="CedarRunner peer timeout")["content"][0]["text"]
+        self.assertIn("600-second Codex peer timeout", lookup)
+        self.assertIn(claude.id, lookup)
+        self.assertNotIn(old.id, lookup)
+        self.assertEqual("superseded", self.store.get(old.id).status)
+        self.assertIn("240-second Codex peer timeout", self.store.get(old.id).text)
+
     def test_round_trip_records_which_agent_saved_it(self) -> None:
         self.initialize("codex-mcp-client")
         saved = self.call("remember", text="The NAS is nas01.", subjects=["NAS"])
         self.assertFalse(saved["isError"])
         record_id = re.search(r"\[(k-[0-9a-f]+)\]", saved["content"][0]["text"]).group(1)
+        from knowitall2.learning.maintenance import member_key
+
+        [disposition] = self.store.events(kinds=["review_disposition"], record_id=record_id)
+        self.assertEqual("saved", disposition["outcome"])
+        self.assertEqual({"source": "direct remember", "version": member_key(self.store.get(record_id)),
+                          "has_receipt": False}, disposition["details"])
         found = self.call("recall", query="nas", limit="5")["content"][0]["text"]
         self.assertIn(record_id, found)
         self.assertIn("via codex", found)

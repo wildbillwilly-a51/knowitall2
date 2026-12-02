@@ -66,7 +66,148 @@ class MaintenanceTestCase(unittest.TestCase):
         return self.store.get(record_id).status
 
 
+class CapacityTests(MaintenanceTestCase):
+    def test_observation_keeps_waiting_distinct_and_counts_versions_seen_only_once(self) -> None:
+        from knowitall2.learning.maintenance import Group, MaintenanceReport, member_key
+
+        ready = self.save("AsterRecorder has a newly requested check.")
+        waiting = self.save("AsterRecorder has a second recorded detail.")
+        request_at = "2026-09-28T12:00:00Z"
+        report = MaintenanceReport(plan=[
+            (Group("global", "ready", [ready], review_class="requested", requested_dates={ready.id: request_at}),
+             "review"),
+            (Group("global", "waiting", [waiting], oldest_unreviewed_record=waiting.updated_at, review_class="first"),
+             "waiting"),
+        ])
+        report.observe(self.state, request_at)
+        self.assertIsNone(report.observed_intake)
+        self.assertEqual(1, report.queue_details()["ready_versions"])
+        self.assertEqual(1, report.queue_details()["waiting_versions"])
+        self.assertEqual(request_at, report.queue_details()["oldest_ready_record"])
+        added = self.save("AsterRecorder exports on a separate data port.")
+        report.plan[1][0].members.append(added)
+        report.completed_versions.add(member_key(added))
+        report.observe(self.state, "2026-09-28T13:00:00Z")
+        self.assertEqual(1, report.observed_intake)
+        self.assertEqual(request_at, report.observed_since)
+        self.assertNotIn(member_key(added), self.state.maintenance_observation["versions"])
+
+    def test_reserve_does_not_sample_previously_reviewed_records(self) -> None:
+        from knowitall2.learning.state import MAINTENANCE_RESERVE
+
+        self.save("AsterRecorder sends events to the recording service.")
+        self.save("AsterRecorder stores files in its archive folder.")
+        self.assertGreater(self.run_maintenance(FakeReviewer([[]])).calls, 0)
+        self.clock.value = "2026-11-27T12:00:00Z"
+        no_calls = FakeReviewer([])
+        result = maintain(memory=self.memory, reviewer=no_calls, state=self.state, budget=4,
+                          dry_run=False, origin=MAINTENANCE_RESERVE)
+        self.assertGreater(result.queue_details()["periodic_versions"], 0)
+        self.assertEqual(0, result.calls)
+        self.assertFalse(no_calls.texts)
+
+    def test_released_hold_is_not_new_intake_and_starts_its_ready_wait_at_release(self) -> None:
+        from knowitall2.learning.maintenance import Group, MaintenanceReport, pressure_issues
+
+        row = self.save("AsterRecorder has a newly released review.")
+        group = Group("global", "request", [row], review_class="requested")
+        first = MaintenanceReport(plan=[(group, "held")])
+        first.observe(self.state, "2026-10-01T10:00:00Z")
+        released = MaintenanceReport(plan=[(group, "review")])
+        released.observe(self.state, "2026-10-10T10:00:00Z")
+        self.assertEqual(0, released.observed_intake)
+        self.assertEqual("2026-10-10T10:00:00Z", released.oldest_observed_ready)
+        trend = {"growing_at_cap": False}
+        self.assertEqual([], pressure_issues(released.queue_details(), trend,
+                                             datetime(2026, 10, 11, tzinfo=timezone.utc)))
+        still_waiting = MaintenanceReport(plan=[(group, "review")])
+        still_waiting.observe(self.state, "2026-10-14T10:00:00Z")
+        self.assertTrue(pressure_issues(still_waiting.queue_details(), trend,
+                                        datetime(2026, 10, 14, 10, tzinfo=timezone.utc)))
+
+
 class StatusTests(MaintenanceTestCase):
+    def catalog_status(self, text, *, written_at=None):
+        record = self.save(text, scope="project", source="observed")
+        self.store.set_note(record.id, headline="Temporary status", system_id=None, facet="status",
+                            written_by="catalog", now=written_at or self.clock())
+        return record
+
+    def test_routine_review_leaves_status_searchable_until_it_expires(self) -> None:
+        from knowitall2.learning.maintenance import member_key, retire_old_status
+
+        status = self.catalog_status("The alpha nightly build is currently red after a compiler crash.")
+        self.save("The alpha releases run in a separate pipeline.", scope="project")
+        reviewer = FakeReviewer([[]])
+        report = self.run_maintenance(reviewer)
+        self.assertEqual(1, report.queue_details()["expiring_versions"])
+        self.assertEqual(1, report.queue_details()["expiring_unreviewed_versions"])
+        self.assertEqual(1, report.queue_details()["first_completed"])
+        self.assertNotIn(f"[{status.id}] for review", reviewer.texts[0])
+        self.assertIsNone(self.store.review(member_key(status)))
+        self.assertIn(status.id, self.memory.recall("alpha nightly build compiler crash", project_path=self.project))
+
+        self.clock.value = "2026-10-05T12:00:00Z"
+        self.assertEqual(1, retire_old_status(self.memory))
+        self.assertNotIn(status.id, self.memory.recall("alpha nightly build compiler crash", project_path=self.project))
+
+    def test_reconfirmed_reclassified_and_overdue_statuses_return_to_review(self) -> None:
+        overdue = self.catalog_status("The alpha nightly build is temporarily red.")
+        self.clock.value = "2026-10-02T12:00:00Z"
+        reconfirmed = self.catalog_status("The alpha import currently has a backlog.")
+        reclassified = self.catalog_status("The alpha maintenance window is active.")
+        stale = self.catalog_status("The alpha queue has a stuck export job.", written_at="2026-10-01T12:00:00Z")
+        self.clock.value = "2026-10-06T12:00:00Z"
+        self.assertEqual(reconfirmed.id, self.save(reconfirmed.text, scope="project", source="observed").id)
+        self.store.set_note(reclassified.id, headline="Maintenance window", system_id=None, facet="procedure",
+                            written_by="catalog", now=self.clock())
+
+        planned = {record.id: status for group, status in plan(self.memory) for record in group.members}
+        self.assertEqual({record.id: "review" for record in (overdue, reconfirmed, reclassified, stale)}, planned)
+
+    def test_status_deferral_uses_fresh_labels_after_provisional_promotion(self) -> None:
+        from knowitall2.commands import COMMAND_TAG
+        from knowitall2.learning.settle import _confirm
+        from knowitall2.memory import DISPUTED_TAG, PROVISIONAL_TAG
+
+        promoted = self.catalog_status("The alpha inventory is disabled today.")
+        disputed = self.catalog_status("The alpha parity check currently returns two alerts.")
+        command = self.catalog_status("The alpha smoke check currently exits early from its console.")
+        self.store.set_tags(promoted.id, [PROVISIONAL_TAG], now=self.clock())
+        self.clock.value = "2026-09-28T12:00:00Z"
+        _confirm(self.memory, self.store.get(promoted.id))
+        self.store.set_tags(disputed.id, [DISPUTED_TAG], now=self.clock())
+        self.store.set_tags(command.id, [COMMAND_TAG + "git status"], now=self.clock())
+        for record in (promoted, disputed, command):
+            self.store.set_note(record.id, headline="Temporary status", system_id=None, facet="status",
+                                written_by="catalog", now=self.clock())
+
+        planned = {record.id: status for group, status in plan(self.memory) for record in group.members}
+        self.assertEqual({promoted.id: "expiring", disputed.id: "review", command.id: "review"}, planned)
+
+    def test_explicit_recheck_and_receipt_retention_survive_status_deferral(self) -> None:
+        from knowitall2.learning.maintenance import _protect_record, member_key, queue_recheck
+
+        requested = self.catalog_status("The alpha copy uses the legacy SFTP service today.")
+        protected = self.catalog_status("The alpha copy currently goes through the route on SFTP.")
+        expiring = self.catalog_status("The alpha status monitor is returning unusual timeouts.")
+        evidence = self.save("The alpha file delivery method moved to an object store.", scope="project",
+                             source="observed")
+        self.assertTrue(queue_recheck(self.memory, requested, evidence, evidence_only=True))
+        _protect_record(self.memory, protected)
+        old_receipt = member_key(expiring)
+        self.store.record_review(old_receipt, scope_key="maintenance:members", outcome="reviewed",
+                                 now="2025-09-25T12:00:00Z")
+
+        reviewer = FakeReviewer([[]])
+        report = self.run_maintenance(reviewer, budget=1)
+        self.assertEqual(1, report.queue_details()["expiring_versions"])
+        self.assertEqual(1, report.queue_details()["requested_completed"])
+        self.assertIn(f"[{requested.id}] for review", reviewer.texts[0])
+        self.assertIn(f"[{protected.id}] for review", reviewer.texts[0])
+        self.assertNotIn(f"[{expiring.id}] for review", reviewer.texts[0])
+        self.assertEqual("2025-09-25T12:00:00Z", self.store.review(old_receipt)["reviewed_at"])
+
     def test_a_status_lasts_a_week_unless_it_is_confirmed(self) -> None:
         # What the catalog files as a status (a current state that will change) goes out of date: the 2026-10-12
         # review found one in six new memories was status. It is kept out of briefings, and goes after a week.
@@ -216,7 +357,7 @@ class GateTests(MaintenanceTestCase):
             ([first.id, observed.id], "The NAS nas01 shares media over SMB on port 445.", "verified differently"),
             ([first.id, said.id], "The NAS nas01 shares media over SMB and is never exposed to the internet.",
              "the user's own words"),
-            ([first.id, second.id], "", "missing or too long"),
+            ([first.id, second.id], "nas01 SMB.", "missing or too long"),
         ]
         for ids, text, why in cases:
             with self.subTest(why=why):
@@ -225,6 +366,12 @@ class GateTests(MaintenanceTestCase):
                 self.assertTrue(any(why in item for item in report.left_alone), report.left_alone)
                 self.assertTrue(all(self.status(item) == "active" for item in ids))
                 self.store.connection.execute("DELETE FROM reviews")
+        # No text at all is no usable combination: refused before applying, and it settles neither record.
+        self.store.connection.execute("DELETE FROM reviews")
+        finding = {"kind": "combine", "keep_id": "", "ids": [first.id, second.id], "text": "", "reason": ""}
+        report = self.run_maintenance(FakeReviewer([[finding]]))
+        self.assertEqual(1, report.changes["rejected (combined text missing)"])
+        self.assertTrue(all(self.status(item) == "active" for item in (first.id, second.id)))
 
     def test_a_combination_keeps_the_words_that_carry_meaning(self) -> None:
         # Candidate review, C-M8: "nightly", "encrypted", "restic", "offsite" could vanish.
@@ -322,7 +469,7 @@ class GateTests(MaintenanceTestCase):
         tag_again = self.save("Always tag releases, before deploying them.", kind="rule", source="user")
         old_host = self.save("Deploy from the build01 host.", kind="rule", source="user")
         self.clock.value = "2026-09-27T13:00:00Z"
-        new_host = self.save("Deploy from the build02 host from now on.", kind="rule", source="user")
+        new_host = self.save("Deploy from the build02 host.", kind="rule", source="user")
         signed_tags = self.save("Sign every tag, with GPG", kind="rule", source="user")
         noted = self.save("Sign every tag with GPG.", kind="note", source="user")  # the same words, but a note
         sign = self.save("Sign every commit with GPG.", kind="rule", source="user")
@@ -470,7 +617,7 @@ class GateTests(MaintenanceTestCase):
             {"kind": "snapshot", "keep_id": "", "ids": [], "reason": ""},
             {"kind": "duplicate", "keep_id": first.id, "ids": [pending.id], "reason": ""},
         ]]))
-        self.assertEqual({"rejected (kind)": 1, "rejected (ids)": 4, "skipped (open question)": 1}, dict(report.changes))
+        self.assertEqual({"rejected (kind)": 1, "rejected (ids)": 5}, dict(report.changes))
         self.assertTrue(all(self.status(item.id) == "active" for item in (first, second, third, pending, other)))
 
 
@@ -483,7 +630,7 @@ class ScheduleTests(MaintenanceTestCase):
         self.assertEqual(1, self.run_maintenance(FakeReviewer([[duplicate]])).calls)
         self.assertEqual(0, self.run_maintenance(FakeReviewer([])).calls)
         self.save("The printer is prn01.")
-        self.assertEqual(["waiting"], [status for _, status in plan(self.memory)])
+        self.assertEqual(["waiting", "unchanged"], [status for _, status in plan(self.memory)])
         self.clock.value = "2026-09-27T19:00:00Z"
         reviewer = FakeReviewer([[]])
         self.assertEqual(1, self.run_maintenance(reviewer).calls)
@@ -551,24 +698,45 @@ class ScheduleTests(MaintenanceTestCase):
         self.clock.value = (datetime(2026, 9, 27, 12, tzinfo=timezone.utc) + timedelta(days=SWEEP_DAYS + 1)
                             ).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.assertEqual(["review"], [status for _, status in plan(self.memory)])
+        report = self.run_maintenance(FakeReviewer([]), budget=0)
+        self.assertEqual(0, report.queue_details()["fresh_groups"])
+        self.assertEqual(1, report.queue_details()["periodic_groups"])
 
-    def test_failures_retry_then_give_up_and_backend_problems_stop_the_run(self) -> None:
-        for text in ("The NAS is nas01.", "The router is rtr01."):
-            self.save(text)
+    def test_batch_failures_isolate_targets_and_blocked_engines_charge_nothing(self) -> None:
+        from knowitall2.learning.maintenance import member_key
+
+        poison = self.save("The NAS is nas01.")
+        stable = self.save("The router is rtr01.")
         blocked = self.run_maintenance(FakeReviewer([ExtractionError("Not logged in", blocking=True)]))
         self.assertIn("Not logged in", blocked.blocked)
         self.assertEqual(0, blocked.calls)
-        self.assertEqual(["review"], [status for _, status in plan(self.memory)])
-        for _ in range(3):
-            self.assertEqual(1, self.run_maintenance(FakeReviewer([ExtractionError("bad answer")])).failed)
-        self.assertEqual(["gave up"], [status for _, status in plan(self.memory)])
-        self.assertEqual(3, self.state.calls_since(self._long_ago()))
+
+        self.assertEqual(1, self.run_maintenance(FakeReviewer([ExtractionError("bad answer")])).failed)
+        isolated = [group for group, status in plan(self.memory) if status == "review"]
+        self.assertEqual([[item.id] for item in sorted((poison, stable), key=lambda r: r.id)],
+                         [[record.id for record in group.members] for group in isolated])
+
+        class Reviewer:
+            def review(self, text):
+                if f"[{poison.id}] for review" in text:
+                    raise ExtractionError("bad answer")
+                return []
+
+        self.assertEqual(1, self.run_maintenance(Reviewer()).failed)
+        self.assertEqual(1, self.run_maintenance(Reviewer()).failed)
+        self.assertEqual({"gave up", "unchanged"}, {status for _, status in plan(self.memory)})
+        self.assertIn(member_key(stable), self.store.reviewed([member_key(stable)]))
+        self.assertEqual(4, self.state.calls_since(self._long_ago()))
 
     def test_the_budget_defers_groups(self) -> None:
         for text in ("The NAS is nas01.", "The router is rtr01."):
             self.save(text)
         report = self.run_maintenance(FakeReviewer([]), budget=0)
         self.assertEqual((0, 1), (report.calls, report.deferred))
+        self.assertEqual(1, report.queue_details()["fresh_groups"])
+        completed = self.run_maintenance(FakeReviewer([[]]), budget=1).queue_details()
+        self.assertEqual(0, completed["fresh_groups"])
+        self.assertEqual(1, completed["completed_groups"])
 
     def test_dry_run_calls_nothing(self) -> None:
         for text in ("The NAS is nas01.", "The router is rtr01."):
@@ -577,6 +745,260 @@ class ScheduleTests(MaintenanceTestCase):
         described = report.describe(dry_run=True)
         self.assertIn("- global: 2 memories, review", described)
         self.assertIn("no model calls", described)
+
+    def test_evidence_is_same_scope_and_preserves_an_existing_receipt(self) -> None:
+        from knowitall2.learning.maintenance import mark_reviewed, member_key
+
+        old = self.save("The project NAS serves media over SMB on nas01.", scope="project")
+        outside = self.save("The project NAS serves media using SMB on nas01 in another network.", scope="global")
+        mark_reviewed(self.memory, [old, outside])
+        stored = self.store.reviewed([member_key(old)])[member_key(old)]
+        self.clock.value = "2026-09-29T12:00:00Z"
+        target = self.save("Users of project NAS nas01 should connect to the media share with SMB.", scope="project")
+        reviewer = FakeReviewer([[{"kind": "snapshot", "ids": [old.id], "reason": "Not a target"}]])
+        report = self.run_maintenance(reviewer)
+        self.assertIn(f"[{target.id}] for review", reviewer.texts[0])
+        self.assertIn(f"[{old.id}] evidence", reviewer.texts[0])
+        self.assertNotIn(outside.id, reviewer.texts[0])
+        self.assertEqual(stored, self.store.reviewed([member_key(old)])[member_key(old)])
+        self.assertEqual({member_key(target)}, report.completed_versions)
+        self.assertEqual({"rejected (evidence only)": 1}, dict(report.changes))
+
+    def test_changed_evidence_invalidates_the_result_before_applying(self) -> None:
+        from knowitall2.learning.maintenance import mark_reviewed, member_key
+
+        old = self.save("The NAS is nas01 and serves media over SMB.")
+        mark_reviewed(self.memory, [old])
+        target = self.save("For the NAS nas01 media share, use SMB.")
+
+        class Reviewer:
+            def review(reviewer, text):
+                self.assertIn(f"[{old.id}] evidence", text)
+                self.store.set_verification(old.id, "observed", now=self.clock())
+                return [{"kind": "duplicate", "keep_id": old.id, "ids": [target.id], "reason": "Same"}]
+
+        report = self.run_maintenance(Reviewer())
+        self.assertEqual({"skipped (review input changed)": 1}, dict(report.changes))
+        self.assertEqual(set(), report.completed_versions)
+        self.assertEqual("active", self.status(target.id))
+        self.assertEqual({}, self.store.reviewed([member_key(target), member_key(self.store.get(old.id))]))
+
+    def test_opening_a_question_does_not_complete_held_targets(self) -> None:
+        from knowitall2.learning.maintenance import member_key
+
+        old = self.save("The NAS nas01 SMB listener uses port 1445.")
+        new = self.save("The NAS nas01 SMB listener now uses port 445.")
+        finding = {"kind": "conflict", "ids": [old.id, new.id], "reason": "Ports disagree"}
+        report = self.run_maintenance(FakeReviewer([[finding]]))
+        self.assertEqual({old.id, new.id}, self.store.open_question_record_ids())
+        self.assertEqual(set(), report.completed_versions)
+        self.assertEqual({}, self.store.reviewed([member_key(old), member_key(new)]))
+        fresh_plan = self.run_maintenance(FakeReviewer([]), budget=0).queue_details()
+        self.assertEqual(2, fresh_plan["held_versions"])
+
+    def test_outdated_evidence_gets_its_own_target_before_replacement(self) -> None:
+        from knowitall2.learning.maintenance import mark_reviewed, member_key
+
+        old = self.save("The project NAS nas01 SMB listener uses port 1445.", source="observed")
+        mark_reviewed(self.memory, [old])
+        self.clock.value = "2026-09-29T12:00:00Z"
+        new = self.save("The project NAS nas01 SMB listener uses port 445.", source="observed")
+        finding = {"kind": "outdated", "keep_id": new.id, "ids": [old.id], "reason": "New configured port"}
+        first = self.run_maintenance(FakeReviewer([[finding]]))
+        self.assertEqual({"queued (evidence needs review)": 1}, dict(first.changes))
+        self.assertEqual("active", self.status(old.id))
+        reviewer = FakeReviewer([[finding]])
+        second = self.run_maintenance(reviewer)
+        self.assertIn(f"[{old.id}] for review", reviewer.texts[0])
+        self.assertIn(f"[{new.id}] evidence", reviewer.texts[0])
+        self.assertEqual({"replaced outdated": 1}, dict(second.changes))
+        self.assertEqual("superseded", self.status(old.id))
+        self.assertEqual({member_key(old)}, second.completed_versions)
+
+    def test_full_batches_preserve_each_requested_comparator_and_defer_the_tail(self) -> None:
+        from knowitall2.learning.maintenance import MAX_PROMPT_ROWS, _requested_key, mark_reviewed, queue_recheck
+
+        tail = " Use the approved listener when validating the production service." * 14
+        old = [self.save(f"Service {n} uses port 8080.{tail}") for n in range(19)]
+        self.clock.value = "2026-09-29T12:00:00Z"
+        keepers = [self.save(f"Service {n} uses port 8081.{tail}") for n in range(19)]
+        mark_reviewed(self.memory, old + keepers)
+        for target, keeper in zip(old, keepers):
+            self.assertTrue(queue_recheck(self.memory, target, keeper))
+        self.memory.forget(keepers[-1].id, reason="missing comparator")
+
+        reviewer = FakeReviewer([[], []])
+        report = self.run_maintenance(reviewer, budget=2)
+        self.assertEqual(2, report.calls)
+        self.assertEqual(18, report.queue_details()["requested_completed"])
+        self.assertEqual(18, report.queue_details()["targets_with_comparator"])
+        self.assertEqual(1, report.queue_details()["missing_evidence_versions"])
+        for target, keeper in zip(old[:-1], keepers[:-1]):
+            prompt, = (text for text in reviewer.texts if f"[{target.id}] for review" in text)
+            self.assertIn(f"compare with [{keeper.id}]", prompt)
+            self.assertIn(f"[{keeper.id}] evidence", prompt)
+            self.assertLessEqual(sum(line.startswith("- [") for line in prompt.splitlines()), MAX_PROMPT_ROWS)
+        self.assertIsNotNone(self.store.review(_requested_key(old[-1])))
+
+    def test_current_review_receipts_survive_pruning_and_a_failed_rotation(self) -> None:
+        from knowitall2.learning.maintenance import member_key, mark_reviewed
+
+        rows = [self.save(text) for text in ("The NAS is nas01.", "The router is rtr01.")]
+        mark_reviewed(self.memory, rows)
+        receipts = self.store.reviewed([member_key(record) for record in rows])
+        self.clock.value = "2027-11-02T12:00:00Z"
+        failed = self.run_maintenance(FakeReviewer([ExtractionError("bad answer")]), budget=1)
+        self.assertEqual(1, failed.failed)
+        self.assertEqual(receipts, self.store.reviewed(list(receipts)))
+        self.assertEqual({"periodic"}, {group.review_class for group, status in plan(self.memory) if status == "review"})
+
+    def test_sampling_uses_one_call_per_week_with_a_continuous_fresh_queue(self) -> None:
+        from knowitall2.learning.maintenance import mark_reviewed
+
+        old = [self.save(text) for text in ("The NAS uses SMB.", "The router uses DHCP.")]
+        old += [self.save(text, scope="project") for text in ("The app uses Redis.", "The app uses TLS.")]
+        mark_reviewed(self.memory, old)
+        kinds = []
+        for day in range(8):
+            self.clock.value = f"2026-11-{day + 1:02}T12:00:00Z"
+            self.save(f"The project wiki has a migration instruction for edition {day + 1}.")
+            self.state = LearnerState(self.state.path)
+            report = self.run_maintenance(FakeReviewer([[]]), budget=1)
+            self.assertEqual(1, report.calls)
+            kinds.append(self.state.calls[-1]["review_class"])
+        self.assertEqual(["periodic"] + ["first"] * 6 + ["periodic"], kinds)
+
+    def test_same_scope_refill_preserves_the_other_scopes_and_the_oldest_target(self) -> None:
+        from collections import deque
+        from knowitall2.learning.maintenance import Group, _admit_batch
+
+        a, b, c = [self.save(f"Global service {n} uses port 3000.") for n in range(3)]
+        other = self.save("The alpha web service uses port 4144.", scope="project")
+        head = Group("global", "global", [a], review_class="first", target_limit=2)
+        middle = Group(f"project:{other.project_id}", "project alpha", [other], review_class="first", target_limit=2)
+        last = Group("global", "global", [b, c], review_class="first", target_limit=2)
+        ready = deque([head, middle, last])
+        packed = _admit_batch(self.memory, ready, set())
+        self.assertEqual([a.id, b.id], [row.id for row in packed.targets])
+        self.assertEqual([[other.id], [c.id]], [[row.id for row in batch.members] for batch in ready])
+
+    def test_evidence_trigger_checks_the_exact_version_without_auto_editing_the_target(self) -> None:
+        from knowitall2.learning.maintenance import queue_recheck
+
+        old = self.save("The repository's standard deployment uses port 1445. Its recovery page is /status.")
+        self.clock.value = "2026-09-29T12:00:00Z"
+        newer = self.save("The repository's standard deployment uses port 445.", source="observed")
+        self.assertTrue(queue_recheck(self.memory, old, newer, evidence_only=True))
+        self.store.set_verification(newer.id, "unverified", now=self.clock())
+        self.assertEqual(1, self.run_maintenance(FakeReviewer([]), budget=0).queue_details()["missing_evidence_versions"])
+        refreshed = self.store.get(newer.id)
+        self.assertTrue(queue_recheck(self.memory, old, refreshed, evidence_only=True))
+        finding = {"kind": "outdated", "keep_id": newer.id, "ids": [old.id], "reason": "Port changed"}
+        reviewed = self.run_maintenance(FakeReviewer([[finding]]), budget=1)
+        self.assertEqual({"left for a checked correction": 1}, dict(reviewed.changes))
+        self.assertEqual("active", self.status(old.id))
+        self.assertFalse(queue_recheck(self.memory, old, refreshed, evidence_only=True))
+        self.assertEqual(1, self.run_maintenance(FakeReviewer([]), budget=0).queue_details()["unresolved_corrections"])
+        self.clock.value = "2027-02-01T12:00:00Z"
+        follow_up = self.run_maintenance(FakeReviewer([[finding]]), budget=1)
+        self.assertEqual({"left for a checked correction": 1}, dict(follow_up.changes))
+        self.assertEqual("active", self.status(old.id))
+
+    def test_a_recheck_created_during_an_ordinary_call_cannot_be_cleared_or_overwrite_the_record(self) -> None:
+        from knowitall2.learning.maintenance import queue_recheck
+
+        old = self.save("The NAS uses port 1445. Recovery uses the console at /status.")
+        self.clock.value = "2026-09-29T12:00:00Z"
+        newer = self.save("The NAS uses port 445.", source="observed")
+
+        class DuringCall:
+            def review(reviewer, text):
+                self.assertTrue(queue_recheck(self.memory, old, newer, evidence_only=True))
+                return [{"kind": "outdated", "ids": [old.id], "keep_id": newer.id, "reason": "Changed port"}]
+
+        report = self.run_maintenance(DuringCall(), budget=1)
+        self.assertEqual({"left for a checked correction": 1}, dict(report.changes))
+        self.assertEqual("active", self.status(old.id))
+        self.assertEqual(1, self.run_maintenance(FakeReviewer([]), budget=0).queue_details()["requested_versions"])
+
+    def test_an_ordinary_outdated_finding_cannot_replace_a_compound_record(self) -> None:
+        old = self.save("The NAS listens on port 1445. Recovery requires the serial console at /status.", source="observed")
+        self.clock.value = "2026-09-29T12:00:00Z"
+        newer = self.save("The NAS listens on port 445.", source="observed")
+        finding = {"kind": "outdated", "keep_id": newer.id, "ids": [old.id], "reason": "New port"}
+        report = self.run_maintenance(FakeReviewer([[finding]]), budget=1)
+        self.assertEqual("active", self.status(old.id))
+        self.assertEqual(old.text, self.store.get(old.id).text)
+        self.assertEqual({"left for a checked correction": 1}, dict(report.changes))
+        self.assertEqual(1, report.queue_details()["unresolved_corrections"])
+
+    def test_a_requested_call_can_also_finish_fresh_work_without_mixing_receipts(self) -> None:
+        from knowitall2.learning.maintenance import mark_reviewed, queue_recheck
+
+        old = self.save("The NAS port is 1445.")
+        self.clock.value = "2026-09-29T12:00:00Z"
+        keeper = self.save("The NAS port is 445.", source="observed")
+        pending = self.save("The network switch is mounted in rack 8.")
+        mark_reviewed(self.memory, [old, keeper])
+        self.assertTrue(queue_recheck(self.memory, old, keeper, evidence_only=True))
+        review = FakeReviewer([[]])
+        report = self.run_maintenance(review, budget=1)
+        self.assertIn(f"[{pending.id}] for review", review.texts[0])
+        self.assertEqual((1, 1, 1), (report.calls, report.queue_details()["first_completed"],
+                                    report.queue_details()["requested_completed"]))
+
+    def test_short_scopes_share_a_call_and_cross_scope_findings_are_rejected(self) -> None:
+        from knowitall2.learning.maintenance import member_key
+
+        global_port = self.save("The gateway listens on port 443.")
+        router = self.save("The router serves DHCP on VLAN 1.")
+        project_port = self.save("The project gateway listens on port 8443.", scope="project")
+        app = self.save("The project app has four background workers.", scope="project")
+        finding = {"kind": "outdated", "ids": [global_port.id], "keep_id": project_port.id, "reason": "Port changed"}
+        reviewer = FakeReviewer([[finding]])
+        report = self.run_maintenance(reviewer, budget=1)
+        self.assertEqual(1, report.calls)
+        self.assertIn("Memories in scope global", reviewer.texts[0])
+        self.assertIn("Memories in scope project alpha", reviewer.texts[0])
+        self.assertEqual({"rejected (cross-scope finding)": 1}, dict(report.changes))
+        self.assertEqual({member_key(router), member_key(app)}, report.completed_versions)
+        self.assertEqual("active", self.status(global_port.id))
+
+    def test_a_rejected_cross_scope_finding_holds_receipts_without_blocking_valid_findings(self) -> None:
+        from knowitall2.learning.maintenance import OMITTED_SCOPE, _failed_key, member_key
+
+        global_port = self.save("The gateway listens on port 443.")
+        router = self.save("The router serves DHCP on VLAN 1.")
+        project_port = self.save("The project gateway listens on port 8443.", scope="project")
+        app = self.save("The project app has four background workers.", scope="project")
+        report = self.run_maintenance(FakeReviewer([[
+            {"kind": "outdated", "ids": [global_port.id], "keep_id": project_port.id, "reason": "Port changed"},
+            {"kind": "conflict", "ids": [global_port.id, router.id], "keep_id": "", "reason": "Disagree"},
+        ]]), budget=1)
+        self.assertEqual(1, report.changes["rejected (cross-scope finding)"])
+        self.assertEqual(1, report.changes["question"])  # the valid finding still applied to global_port
+        [question] = self.store.open_questions(limit=5)
+        self.assertEqual({global_port.id, router.id}, set(question["record_ids"]))
+        self.assertEqual({member_key(app)}, report.completed_versions)
+        for record in (global_port, project_port):
+            self.assertEqual(OMITTED_SCOPE, self.store.review(_failed_key(record))["scope_key"])
+        self.assertEqual({member_key(app)}, set(self.store.reviewed(
+            [member_key(row) for row in (global_port, router, project_port, app)])))
+
+    def test_refilling_a_call_leaves_an_older_retry_queued_for_the_next_call(self) -> None:
+        from collections import deque
+        from knowitall2.learning.maintenance import Group, _admit_batch, _fill_call
+
+        fresh = self.save("The global gateway uses port 444.")
+        retry = self.save("The global NAS uses port 445.")
+        spare = self.save("The project gateway uses port 8443.", scope="project")
+        scope = f"project:{spare.project_id}"
+        draft = _admit_batch(self.memory, deque([Group("global", "global", [fresh], review_class="first")]), set())
+        pending = deque([Group("global", "global", [retry], review_class="first", retry=True),
+                         Group(scope, "project alpha", [spare], review_class="first")])
+        sections = _fill_call(self.memory, draft, pending, set())
+        self.assertEqual([[fresh.id], [spare.id]], [[row.id for row in section.targets] for section in sections])
+        self.assertEqual([[retry.id]], [[row.id for row in group.members] for group in pending])
 
     @staticmethod
     def _long_ago():
@@ -602,22 +1024,287 @@ class RestoreTests(MaintenanceTestCase):
             empty.close()
 
 
-class ReviewerTests(unittest.TestCase):
+class ReviewerTests(MaintenanceTestCase):
     def test_the_review_is_one_sealed_call_with_its_own_schema(self) -> None:
         calls = []
+        text = "- [k-0000000001] for review, group text"
 
         def runner(command, **options):
             calls.append((command, options))
-            answer = {"structured_output": {"findings": [{"kind": "snapshot", "keep_id": "", "ids": [], "reason": ""}]}}
+            answer = {"structured_output": {"reviewed_ids": ["k-0000000001"], "findings": [
+                {"kind": "snapshot", "keep_id": "", "ids": [], "reason": ""}]}}
             return subprocess.CompletedProcess(command, 0, json.dumps(answer).encode(), b"")
 
         reviewer = ClaudeCliReviewer(ClaudeCliExtractor(Path("claude.exe"), runner=runner))
-        self.assertEqual(1, len(reviewer.review("group text")))
+        self.assertEqual(1, len(reviewer.review(text).findings))
         command, options = calls[0]
         self.assertIn('"findings"', command[command.index("--json-schema") + 1])
         self.assertEqual(REVIEW_PROMPT, command[command.index("--system-prompt") + 1])
-        self.assertEqual(b"group text", options["input"])
+        self.assertEqual(text.encode(), options["input"])
         self.assertIn("--safe-mode", command)
+
+    def test_a_partial_answer_credits_only_named_targets_and_retries_the_rest(self) -> None:
+        from knowitall2.learning.maintenance import member_key
+
+        records = [self.save(text) for text in ("The NAS is nas01.", "The router is rtr01.")]
+
+        class PartialEngine:
+            def run(self, text, *, schema, system_prompt):
+                return {"reviewed_ids": [records[0].id],
+                        "findings": [{"kind": "snapshot", "ids": [records[1].id], "reason": "Temporary"}]}
+
+        report = self.run_maintenance(ClaudeCliReviewer(PartialEngine()))
+        self.assertEqual((0, 1), (report.failed, report.partial))
+        self.assertEqual({member_key(records[0])}, report.completed_versions)
+        self.assertNotIn(member_key(records[1]), self.store.reviewed([member_key(records[1])]))
+        self.assertEqual("active", self.status(records[1].id))
+        self.assertEqual([[records[1].id]], [[record.id for record in batch.members]
+                                           for batch, status in plan(self.memory) if status == "review"])
+
+    def test_a_response_naming_an_unknown_target_gives_no_credit(self) -> None:
+        records = [self.save(text) for text in ("The NAS is nas01.", "The router is rtr01.")]
+
+        class InvalidEngine:
+            def run(self, text, *, schema, system_prompt):
+                return {"reviewed_ids": [records[0].id, "k-0000000000"], "findings": []}
+
+        report = self.run_maintenance(ClaudeCliReviewer(InvalidEngine()))
+        self.assertEqual(1, report.failed)
+        self.assertEqual(set(), report.completed_versions)
+
+    def test_a_finding_dropped_with_an_unchecked_target_gives_its_partner_no_receipt(self) -> None:
+        from knowitall2.learning.maintenance import OMITTED_SCOPE, _failed_key, member_key
+
+        old = self.save("The NAS address is 10.0.0.5.")
+        new = self.save("The NAS address is 10.0.0.6.")
+        other = self.save("The router uses DHCP.")
+
+        class LinkedEngine:
+            def run(self, text, *, schema, system_prompt):
+                # Checks old and other but not new, then links old to the unchecked new record.
+                return {"reviewed_ids": [old.id, other.id],
+                        "findings": [{"kind": "outdated", "ids": [old.id], "keep_id": new.id, "reason": "Moved"}]}
+
+        report = self.run_maintenance(ClaudeCliReviewer(LinkedEngine()))
+        self.assertEqual(1, report.partial)
+        self.assertEqual({member_key(other)}, report.completed_versions)
+        self.assertEqual({}, self.store.reviewed([member_key(old), member_key(new)]))
+        self.assertEqual("active", self.status(old.id))
+        for record in (old, new):
+            self.assertEqual(OMITTED_SCOPE, self.store.review(_failed_key(record))["scope_key"])
+
+    def test_a_finding_naming_an_unknown_record_gives_its_target_no_receipt(self) -> None:
+        from knowitall2.learning.maintenance import member_key
+
+        named = self.save("The NAS is nas01.")
+        other = self.save("The router is rtr01.")
+
+        class UnknownKeeper:
+            def run(self, text, *, schema, system_prompt):
+                return {"reviewed_ids": [named.id, other.id],
+                        "findings": [{"kind": "duplicate", "ids": [named.id], "keep_id": "k-0000000000",
+                                      "reason": "Same"}]}
+
+        report = self.run_maintenance(ClaudeCliReviewer(UnknownKeeper()))
+        self.assertEqual({member_key(other)}, report.completed_versions)
+        self.assertNotIn(member_key(named), self.store.reviewed([member_key(named)]))
+
+    def test_a_finding_skipped_after_an_earlier_change_withholds_its_surviving_target(self) -> None:
+        from knowitall2.learning.maintenance import OMITTED_SCOPE, _failed_key, member_key
+
+        kept = self.save("The NAS is nas01 in rack 2.")
+        temporary = self.save("The NAS sync job is running right now.")
+        other = self.save("The router is rtr01.")
+        report = self.run_maintenance(FakeReviewer([[
+            {"kind": "snapshot", "keep_id": "", "ids": [temporary.id], "reason": "Temporary"},
+            {"kind": "duplicate", "keep_id": temporary.id, "ids": [kept.id], "reason": "Same"},
+        ]]))
+        self.assertEqual({"retired snapshot": 1, "skipped (already changed)": 1}, dict(report.changes))
+        self.assertEqual({member_key(temporary), member_key(other)}, report.completed_versions)
+        self.assertEqual({member_key(other)}, set(self.store.reviewed([member_key(kept), member_key(other)])))
+        self.assertEqual(OMITTED_SCOPE, self.store.review(_failed_key(kept))["scope_key"])
+        self.assertEqual(1, report.partial)
+
+    def test_a_malformed_finding_withholds_only_the_target_it_names(self) -> None:
+        from knowitall2.learning.maintenance import member_key
+
+        named = self.save("The NAS is nas01.")
+        other = self.save("The router is rtr01.")
+        report = self.run_maintenance(FakeReviewer([[
+            {"kind": "gossip", "keep_id": "", "ids": [named.id], "reason": "?"}]]))
+        self.assertEqual({member_key(other)}, report.completed_versions)
+        self.assertEqual({member_key(other)}, set(self.store.reviewed([member_key(named), member_key(other)])))
+
+    def test_a_finding_that_names_nothing_shown_settles_no_target(self) -> None:
+        records = [self.save(text) for text in ("The NAS is nas01.", "The router is rtr01.")]
+        for finding in ({"kind": "snapshot", "keep_id": "", "ids": [], "reason": ""},
+                        {"kind": "conflict", "keep_id": "", "ids": ["k-0000000000", "k-0000000009"], "reason": ""}):
+            with self.subTest(finding=finding):
+                report = self.run_maintenance(FakeReviewer([[finding]]))
+                self.assertEqual(set(), report.completed_versions)
+                self.assertEqual(1, report.partial)
+
+    def test_an_unreadable_findings_list_settles_no_target(self) -> None:
+        records = [self.save(text) for text in ("The NAS is nas01.", "The router is rtr01.")]
+
+        class Garbled:
+            def run(self, text, *, schema, system_prompt):
+                return {"reviewed_ids": [record.id for record in records], "findings": ["the NAS is a duplicate"]}
+
+        report = self.run_maintenance(ClaudeCliReviewer(Garbled()))
+        self.assertEqual(set(), report.completed_versions)
+        self.assertEqual(1, report.changes["rejected (unreadable findings)"])
+
+    def test_outdated_evidence_settles_its_target_only_when_a_recheck_covers_it(self) -> None:
+        from knowitall2.learning.maintenance import mark_reviewed, member_key
+
+        old = self.save("The project NAS nas01 SMB listener uses port 1445.", source="observed")
+        mark_reviewed(self.memory, [old])
+        self.clock.value = "2026-09-29T12:00:00Z"
+        new = self.save("The project NAS nas01 SMB listener uses port 445.", source="observed")
+        finding = {"kind": "outdated", "keep_id": new.id, "ids": [old.id], "reason": "New configured port"}
+        with mock.patch("knowitall2.learning.maintenance.queue_recheck", return_value=False):
+            refused = self.run_maintenance(FakeReviewer([[finding]]))
+        self.assertEqual({"not queued (evidence could not be rechecked)": 1}, dict(refused.changes))
+        self.assertNotIn(member_key(new), self.store.reviewed([member_key(new)]))
+        queued = self.run_maintenance(FakeReviewer([[finding]]))
+        self.assertEqual({"queued (evidence needs review)": 1}, dict(queued.changes))
+        self.assertIn(member_key(new), self.store.reviewed([member_key(new)]))
+
+    def test_a_restored_request_for_a_finished_pair_asks_for_no_review(self) -> None:
+        from knowitall2.learning.maintenance import (
+            REQUESTED_SCOPE, _requested_key, mark_reviewed, member_key, queue_recheck, recall_rechecks,
+        )
+
+        old = self.save("The NAS listener uses port 1445.", source="observed")
+        mark_reviewed(self.memory, [old])
+        self.clock.value = "2026-09-29T12:00:00Z"
+        new = self.save("The NAS listener uses port 445 since the change.", source="observed")
+        mark_reviewed(self.memory, [new])
+        self.assertTrue(queue_recheck(self.memory, old, new))
+        request = dict(self.store.review(_requested_key(old)))
+        finished = self.run_maintenance(FakeReviewer([[]]))
+        self.assertEqual({member_key(old)}, finished.completed_versions)
+        self.assertIsNone(self.store.review(_requested_key(old)))
+        # A computer that was behind gets the request row back from the server (a refused delete).
+        self.store.record_review(_requested_key(old), scope_key=request["scope_key"], outcome="reviewed",
+                                 now=request["reviewed_at"])
+        self.assertTrue(request["scope_key"].startswith(REQUESTED_SCOPE))
+        self.assertEqual([], [group for group, status in plan(self.memory) if group.review_class == "requested"])
+        self.assertEqual([], recall_rechecks(self.memory, [self.store.get(old.id)]))
+
+    def test_malformed_finding_fields_are_refused_without_crashing_and_settle_nothing_they_name(self) -> None:
+        from knowitall2.learning.maintenance import member_key
+
+        first = self.save("The NAS is nas01.")
+        second = self.save("The NAS hostname is nas01.")
+        other = self.save("The router is rtr01.")
+        unplaceable = self.run_maintenance(FakeReviewer([[{"kind": "snapshot", "ids": 1, "keep_id": "", "reason": ""}]]))
+        self.assertEqual(1, unplaceable.changes["rejected (ids)"])
+        self.assertEqual(set(), unplaceable.completed_versions)
+        self.clock.value = "2026-09-28T12:00:00Z"
+        empty_combine = self.run_maintenance(FakeReviewer([[
+            {"kind": "combine", "ids": [first.id, second.id], "keep_id": "", "text": " ", "reason": "Same"}]]))
+        self.assertEqual({member_key(other)}, empty_combine.completed_versions)
+        self.assertEqual(["active", "active"], [self.status(first.id), self.status(second.id)])
+
+    def test_a_restored_finished_request_does_not_block_or_cover_a_new_comparator(self) -> None:
+        from knowitall2.learning.maintenance import _hand_off, _requested_key, mark_reviewed, queue_recheck
+
+        target = self.save("The NAS listener uses port 1445.", source="observed")
+        self.clock.value = "2026-09-28T12:00:00Z"
+        middle = self.save("The NAS listener uses port 2445 for now.", source="observed")
+        self.clock.value = "2026-09-29T12:00:00Z"
+        newest = self.save("The NAS listener uses port 445 since the change.", source="observed")
+        mark_reviewed(self.memory, [target, middle, newest])
+        self.assertTrue(queue_recheck(self.memory, target, newest))
+        request = dict(self.store.review(_requested_key(target)))
+        self.run_maintenance(FakeReviewer([[]]))
+        self.store.record_review(_requested_key(target), scope_key=request["scope_key"], outcome="reviewed",
+                                 now=request["reviewed_at"])  # restored by sync after the pair finished
+        # The stale request against the newer record neither refuses nor stands in for this one.
+        self.assertTrue(_hand_off(self.memory, target, middle))
+        self.assertIn(middle.id, self.store.review(_requested_key(target))["scope_key"])
+
+    def test_an_exhausted_request_covers_no_new_finding(self) -> None:
+        from knowitall2.learning.maintenance import (
+            OMITTED_SCOPE, _failed_key, _hand_off, _requested_key, mark_reviewed, queue_recheck,
+        )
+
+        target = self.save("The NAS listener uses port 1445.", source="observed")
+        self.clock.value = "2026-09-28T12:00:00Z"
+        middle = self.save("The NAS listener uses port 2445 for now.", source="observed")
+        self.clock.value = "2026-09-29T12:00:00Z"
+        newest = self.save("The NAS listener uses port 445 since the change.", source="observed")
+        mark_reviewed(self.memory, [target, middle, newest])
+        self.assertTrue(queue_recheck(self.memory, target, newest))
+        scope = self.store.review(_requested_key(target))["scope_key"]
+        self.assertTrue(_hand_off(self.memory, target, middle))  # covered by the newer pending request
+        for _ in range(3):
+            self.store.record_review(_failed_key(target, scope), scope_key=OMITTED_SCOPE, outcome="failed",
+                                     now=self.clock())
+        self.assertFalse(_hand_off(self.memory, target, middle))
+        self.assertEqual({"gave up"}, {status for group, status in plan(self.memory)
+                                       if group.review_class == "requested"})
+
+    def test_a_stray_keeper_on_a_kind_without_one_is_ignored(self) -> None:
+        from knowitall2.learning.maintenance import parse_finding
+
+        finding, named, _ = parse_finding({"kind": "conflict", "ids": ["k-0000000001", "k-0000000002"],
+                                           "keep_id": "k-0000000003", "reason": ""})
+        self.assertEqual("", finding["keep_id"])
+        self.assertEqual({"k-0000000001", "k-0000000002"}, named)
+
+    def test_an_old_failure_count_does_not_end_a_new_recheck(self) -> None:
+        from knowitall2.learning.maintenance import (
+            OMITTED_SCOPE, _failed_key, mark_reviewed, member_key, queue_recheck,
+        )
+
+        target = self.save("The NAS listener uses port 1445.", source="observed")
+        self.clock.value = "2026-09-29T12:00:00Z"
+        newer = self.save("The NAS listener uses port 445 since the change.", source="observed")
+        mark_reviewed(self.memory, [target, newer])
+        self.assertTrue(queue_recheck(self.memory, target, newer))
+        for _ in range(3):  # an exhausted first-review count, as a stale copy from another computer
+            self.store.record_review(_failed_key(target), scope_key=OMITTED_SCOPE, outcome="failed",
+                                     now=self.clock())
+        statuses = {status for group, status in plan(self.memory) if group.review_class == "requested"}
+        self.assertEqual({"review"}, statuses)
+        self.assertEqual({member_key(target)}, self.run_maintenance(FakeReviewer([[]])).completed_versions)
+
+    def test_pruning_keeps_a_receipt_refreshed_after_it_was_selected(self) -> None:
+        self.store.record_review("member:k-0000000001:old", scope_key="member:global", outcome="reviewed",
+                                 now="2025-01-01T00:00:00Z")
+        connection = self.store._connection
+
+        class RefreshAfterSelect:
+            def execute(self, sql, *arguments):
+                result = connection.execute(sql, *arguments)
+                if sql.startswith("SELECT fingerprint FROM reviews"):
+                    rows = result.fetchall()
+                    connection.execute("UPDATE reviews SET reviewed_at = '2026-09-27T12:00:00Z'")
+                    return mock.Mock(fetchall=lambda: rows)
+                return result
+
+            def __getattr__(self, name):
+                return getattr(connection, name)
+
+        with mock.patch.object(self.store, "_connection", RefreshAfterSelect()):
+            self.store.prune_reviews(before="2026-01-01T00:00:00Z", keep={"unrelated"})
+        self.assertIsNotNone(self.store.review("member:k-0000000001:old"))
+
+    def test_an_omitted_target_retries_normally_once_then_isolated(self) -> None:
+        from knowitall2.learning.maintenance import OMITTED_SCOPE, _failed_key
+
+        missing = self.save("The NAS uses SMB.")
+        other = self.save("The router uses DHCP.")
+        for step in (1, 2):
+            self.store.record_review(_failed_key(missing), scope_key=OMITTED_SCOPE,
+                                     outcome="failed", now=self.clock())
+            [batch] = [group for group, status in plan(self.memory) if status == "review"
+                       and any(row.id == missing.id for row in group.members)]
+            expected = {missing.id, other.id} if step == 1 else {missing.id}
+            self.assertEqual(expected, {row.id for row in batch.members})
 
 
 class CommandTests(unittest.TestCase):
@@ -755,6 +1442,23 @@ class CommandTests(unittest.TestCase):
         output = self.run_with_reviewer("learn", reviewer=FakeReviewer([]))
         self.assertIn("Review calls: 0; groups deferred by the budget: 1.", output)
 
+    def test_zero_maintenance_allowance_skips_background_writes_and_still_catalogs(self) -> None:
+        from knowitall2.learning import command
+        from knowitall2.learning.cataloguer import CatalogReport
+        from knowitall2.learning.state import load_settings, save_settings
+
+        self.enable_learning()
+        settings = load_settings()
+        settings.maintenance_calls_per_day = 0
+        save_settings(settings)
+        with mock.patch.object(command, "maintain") as maintain_step, \
+                mock.patch.object(command, "retire_old_status") as expiry, \
+                mock.patch.object(command, "run_catalog", return_value=CatalogReport(blocked="fixture")) as catalog:
+            self.run_with_reviewer("learn", reviewer=FakeReviewer([]))
+        maintain_step.assert_not_called()
+        expiry.assert_not_called()
+        catalog.assert_called_once()
+
     def test_maintain_is_not_held_back_by_the_day_and_leaves_the_background_allowance(self) -> None:
         self.enable_learning()
         self.calls_made(60, "work")
@@ -779,6 +1483,38 @@ class CommandTests(unittest.TestCase):
             self.run_with_reviewer("maintain", "--max-calls", "40", reviewer=FakeReviewer([]))
             self.run_with_reviewer("maintain", reviewer=FakeReviewer([]))
         self.assertEqual([40, 10], budgets)
+
+    def test_manual_maintenance_can_use_the_background_allowance(self) -> None:
+        self.enable_learning()
+        self.calls_made(7, "maintenance")
+        output = self.run_with_reviewer("maintain", "--within-daily-limit", "--max-calls", "4",
+                                        reviewer=FakeReviewer([[]]))
+        self.assertIn("Review calls: 1.", output)
+        self.assertEqual("maintenance", LearnerState().calls[-1].get("origin"))
+        output = self.run_with_reviewer("maintain", "--within-daily-limit", reviewer=FakeReviewer([]))
+        self.assertIn("No review calls were started.", output)
+
+    def test_reserve_is_opt_in_host_bound_and_separate_from_ordinary_calls(self) -> None:
+        import socket
+        from dataclasses import replace
+        from knowitall2.learning.state import MAINTENANCE_RESERVE, load_settings, save_settings
+
+        self.enable_learning()
+        self.calls_made(8, "maintenance")
+        no_calls = FakeReviewer([])
+        self.assertIn("No maintenance reserve", self.run_with_reviewer("maintain", "--reserve", reviewer=no_calls))
+        settings = replace(load_settings(), maintenance_reserve_owner="other-computer",
+                           maintenance_reserve_calls_per_day=3, maintenance_reserve_calls_per_week=1)
+        save_settings(settings)
+        self.assertIn("No maintenance reserve", self.run_with_reviewer("maintain", "--reserve", reviewer=no_calls))
+        save_settings(replace(settings, maintenance_reserve_owner=socket.gethostname().upper()))
+        output = self.run_with_reviewer("maintain", "--reserve", reviewer=FakeReviewer([[]]))
+        self.assertIn("Review calls: 1.", output)
+        origins = [call.get("origin") for call in LearnerState().calls]
+        self.assertEqual(8, origins.count("maintenance"))
+        self.assertEqual(1, origins.count(MAINTENANCE_RESERVE))
+        self.assertIn("No maintenance reserve", self.run_with_reviewer("maintain", "--reserve", reviewer=no_calls))
+        self.assertFalse(no_calls.texts)
 
     def test_a_finding_the_gates_leave_alone_is_kept_in_the_journal(self) -> None:
         from knowitall2.paths import database_path

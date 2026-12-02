@@ -39,12 +39,13 @@ from typing import Any, Callable, Sequence
 
 from . import journal
 from .learning import moments
-from .learning.state import LearnerState, RunLock, load_settings
+from .learning.state import LearnerState, LockBusy, RunLock, load_settings
 from .paths import HOME_ENVIRONMENT_VARIABLE, data_home, database_path
 
 HOOK_AGENTS = ("claude-code", "codex")
 # While ``main`` runs a hook: what to note (news shown, news passed on) once its output is really written.
 _deferred: list[Callable[[], None]] | None = None
+_after_hook: list[Callable[[], None]] | None = None
 HOOK_EVENTS = ("session-start", "stop", "session-end", "prompt-submit")
 _ENTRYPOINT = re.compile(rb'"entrypoint"\s*:\s*"([^"]+)"')
 # Hosts that show hook messages only where the user easily misses them (collapsed).
@@ -53,6 +54,13 @@ RELAY = (
     "KnowItAll2 news for the user. This app shows KnowItAll2's own messages only in a collapsed notice, so pass "
     "it on: at the start of your reply, tell the user in one or two short lines what KnowItAll2 learned or could "
     "not do, then continue with their request. It needs no action from you."
+)
+HEALTH_RELAY = (
+    "KnowItAll2 health notice for the user. Briefly explain the observed problem and its practical effect, then "
+    "continue their request. A useful read-only check can proceed when relevant. If the check points to a specific "
+    "change that needs the user's approval, ask one concise question about that action. Use existing authorization "
+    "when it covers the action. A notice alone does not authorize catch-up calls, settings or credential changes, "
+    "or deployment. Report a recovery as a short update."
 )
 BACKGROUND = "KnowItAll2 background for you (no need to mention it to the user):"
 NEW_HEADER = "New in KnowItAll2 since this chat started (recall with a few of these words for the details):"
@@ -72,11 +80,12 @@ def main(argv: Sequence[str] | None = None, *, stdin: str | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     if len(arguments) < 2 or arguments[0] not in HOOK_AGENTS or arguments[1] not in HOOK_EVENTS:
         return 0
-    global _deferred
+    global _deferred, _after_hook
     source = f"{arguments[1]} hook ({arguments[0]})"
     handler = {"session-start": session_start, "stop": stop, "session-end": session_end,
                "prompt-submit": prompt_submit}[arguments[1]]
     _deferred = []
+    _after_hook = []
     try:
         try:
             # Agents send UTF-8, but on Windows text stdin is in the ANSI code page, which
@@ -94,13 +103,19 @@ def main(argv: Sequence[str] | None = None, *, stdin: str | None = None) -> int:
             except (OSError, ValueError, UnicodeError) as exc:
                 journal.problem(source, f"its output could not be written: {exc}")
                 return 0  # the news was not delivered, so it stays unshown
-        for note in _deferred:
+        for note in _deferred if output else ():
             try:
                 note()
             except Exception as exc:
                 journal.problem(source, f"the news it showed could not be marked as shown: {exc}")
     finally:
         _deferred = None
+        for cleanup in _after_hook:
+            try:
+                cleanup()
+            except Exception:
+                journal.problem(source, "A health notice delivery lock could not be released.")
+        _after_hook = None
         try:
             # When connected to a server: fetch what other computers learned, and send what this one saved.
             # Looked up first (as ``connected.is_connected`` does), so a computer that is not connected never
@@ -153,6 +168,10 @@ def session_start(
                 message = "\n\n".join(text for _, text in news)
     except Exception as exc:
         journal.problem(f"session start ({agent})", f"learning news could not be shown: {exc}")
+    if _text(payload, "source") != "compact":
+        health = _health_context(payload, agent)
+        if health:
+            context = "\n\n".join(part for part in (context, health) if part)
     try:
         (start_learner or maybe_start_learner)()
     except Exception as exc:
@@ -277,6 +296,8 @@ def prompt_submit(stdin_text: str, *, agent: str = "claude-code") -> str:
         relay, notice = _passed_on(payload, agent, news, transcript=transcript)
         if relay:
             blocks.append(RELAY + "\n\n" + "\n\n".join(relay))
+    if health := _health_context(payload, agent, transcript=transcript):
+        blocks.append(health)
     output: dict[str, Any] = {}
     if notice:
         output["systemMessage"] = "\n\n".join(notice)
@@ -613,6 +634,39 @@ def maybe_start_learner(
 
 def _news_message(payload: dict[str, Any], agent: str, *, transcript: str | None = None) -> str:
     return "\n\n".join(text for _, text in _news_items(payload, agent, transcript=transcript))
+
+
+def _health_context(payload: dict[str, Any], agent: str, *, transcript: str | None = None) -> str:
+    from . import chats
+    from .learning import health
+
+    chat = chats.chat_key(_text(payload, "session_id"), transcript or _transcript(payload, agent))
+    if not chat:
+        return ""
+    lock = None
+    release_after_hook = False
+    try:
+        settings = load_settings()
+        if not health.unseen(settings, chat):
+            return ""
+        lock = health.delivery_lock()
+        lock.__enter__()
+        notices = health.unseen(settings, chat)
+        if not notices:
+            return ""
+        _after_output(lambda: health.mark_delivered(notices, chat))
+        if _after_hook is not None:
+            _after_hook.append(lock.__exit__)
+            release_after_hook = True
+        return "\n\n".join((HEALTH_RELAY, *(notice.text for notice in notices)))
+    except LockBusy:
+        return ""  # Another chat is delivering a notice. A failed delivery leaves it eligible next turn.
+    except Exception:
+        journal.problem(f"health notice ({agent})", "A KnowItAll2 health notice could not be delivered.")
+        return ""
+    finally:
+        if lock is not None and not release_after_hook:
+            lock.__exit__()
 
 
 def _news_items(payload: dict[str, Any], agent: str, *, transcript: str | None = None) -> list[tuple[str, str]]:
