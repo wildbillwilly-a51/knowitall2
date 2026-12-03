@@ -13,6 +13,10 @@ The server has the final word on what it accepts:
   ``server_conflicts``. A version's time counts for no later than a few
   minutes after the server got it, so a computer whose clock runs ahead
   cannot win every later disagreement.
+- A deletable row's delete is a boundary between its versions: a change
+  based on a version from before the row's last delete loses to it, whether
+  the row is gone or was made again since (``kept_newer``, with the row as
+  it is, or ``deleted``). Each key's last delete outlives the daily tidy.
 - An operation sent twice gets its first answer again. An applied one says
   the row's change number on the server (``seq``), so the sender's next
   change of it is based on that version, whichever agent's key sends it.
@@ -163,6 +167,14 @@ def _latest_seq(connection: sqlite3.Connection, name: str, key: str) -> int:
                                   (name, key)).fetchone()[0])
 
 
+def _last_delete(connection: sqlite3.Connection, name: str, key: str) -> int:
+    """The change number of the row's last delete (kept through ``tidy``), or 0. Deletes kept from before 0.12.16
+    are those that were still a row's newest change; older ones were tidied away and are unknown."""
+
+    return int(connection.execute("SELECT COALESCE(MAX(seq), 0) FROM changes WHERE tbl = ? AND key = ? "
+                                  "AND op = 'delete'", (name, key)).fetchone()[0])
+
+
 def _current(connection: sqlite3.Connection, operation: dict[str, Any]) -> tuple[dict[str, Any], int] | None:
     """The server's own version of the row an operation names, and its newest change number, if it has one."""
 
@@ -226,6 +238,22 @@ def _apply_change(store: Store, connection_id: str, operation: dict[str, Any], n
         return {"result": "applied"}
     if operation.get("op") != "upsert":
         raise SyncError("op must be upsert or delete")
+    if table.deletable:
+        # A version made before the row's last delete belongs to the generation that delete ended: a computer
+        # that had not seen the delete would bring it back, such as a failure count after the review that
+        # cleared it completed (Codex design review, 2026-12-02). Its sender learns of the delete instead.
+        deleted = _last_delete(connection, table.name, key)
+        if deleted and (base if base is not None else 0) < deleted:
+            connection.execute(
+                "INSERT INTO server_conflicts (at, tbl, key, connection_id, outcome, incoming, kept) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (now, table.name, key, connection_id, "existing",
+                 json.dumps({"op": "upsert", "base": base, "deleted": deleted}),
+                 json.dumps(existing if existing is not None else {"deleted": deleted}, ensure_ascii=False)),
+            )
+            if existing is not None:
+                return {"result": "kept_newer", "row": existing, "seq": _latest_seq(connection, table.name, key)}
+            return {"result": "kept_newer", "deleted": True, "seq": deleted}
     row = check_row(table, key, operation.get("row"), existing=existing)
     # Only new or changed text is screened: retiring or replacing a memory kept
     # since before the screening knew its shape must never be refused.
@@ -320,6 +348,8 @@ def _apply_change(store: Store, connection_id: str, operation: dict[str, Any], n
         incoming = _no_later_than(stamp(table, merged), now)
         current = _no_later_than(stamp(table, existing), _arrived(connection, table, key) or now)
         newer = incoming is not None and (current is None or incoming > current)
+        if table.name == "records":
+            newer = _confirmation_over_expiry(existing, merged, newer)
         connection.execute(
             "INSERT INTO server_conflicts (at, tbl, key, connection_id, outcome, incoming, kept) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -333,6 +363,32 @@ def _apply_change(store: Store, connection_id: str, operation: dict[str, Any], n
             return {"result": "kept_newer", "row": current[0], "seq": current[1]}
     write_row(connection, table, row)
     return {"result": "applied"}
+
+
+# What a status retired by expiry says (``learning.maintenance.STATUS_EXPIRY_REASON``), from every version.
+STATUS_EXPIRY = "maintenance: temporary status"
+
+
+def _confirmation_over_expiry(existing: dict[str, Any], incoming: dict[str, Any], newer: bool) -> bool:
+    """Whether ``incoming`` wins, when one version is a status retired by expiry and the other the same memory
+    still active and confirmed later than the expiry's version was: the confirmation wins, in either order.
+
+    An expiry keeps the confirmation time it saw but gets a new change time, so by time alone it beat a
+    confirmation another computer made meanwhile, which the user or an agent had just given (Codex design
+    review, 2026-12-02). Everything else is decided by time, as before.
+    """
+
+    def expired(row: dict[str, Any]) -> bool:
+        return row.get("status") != "active" and str(row.get("retired_reason") or "").startswith(STATUS_EXPIRY)
+
+    def confirmed(row: dict[str, Any]) -> str:
+        return str(row.get("confirmed_at") or row.get("created_at") or "")
+
+    if expired(incoming) and existing.get("status") == "active" and confirmed(existing) > confirmed(incoming):
+        return False
+    if expired(existing) and incoming.get("status") == "active" and confirmed(incoming) > confirmed(existing):
+        return True
+    return newer
 
 
 def _same_memory(first: dict[str, Any], second: dict[str, Any]) -> bool:
@@ -439,35 +495,68 @@ def add_usage(store: Store, connection_id: str, rows: Sequence[object], *, now: 
     return added
 
 
-def take_lease(store: Store, name: object, connection_id: str, *, seconds: object, now: str) -> dict[str, Any]:
-    """Hold a named job (such as maintenance) for a while, unless another agent holds it."""
+def take_lease(store: Store, name: object, connection_id: str, *, seconds: object, now: str,
+               grant: object = None, want_grant: bool = False) -> dict[str, Any]:
+    """Hold a named job (such as maintenance) for a while, unless another agent holds it.
+
+    A computer that asks for a grant (``want_grant``) gets a token naming this turn (``grant``); renewing with it
+    (``grant``) holds the same turn longer, and fails once the turn ended: let go, or taken by someone else after
+    it ran out. Without one, a renewal could quietly start a new turn after another computer's whole turn, on
+    a copy of the memory that never saw that turn's changes (Codex design review, 2026-12-02). Another process
+    with the same key cannot take a turn that has a grant. Requests without a token are those of computers from
+    before grants, and their turns have none.
+    """
 
     if not isinstance(name, str) or not name or len(name) > 40:
         raise SyncError("a lease needs a short name")
     if isinstance(seconds, bool) or not isinstance(seconds, int):
         raise SyncError("seconds must be a whole number")
+    if grant is not None and (not isinstance(grant, str) or not grant or len(grant) > 80):
+        raise SyncError("a grant is the token a lease was given")
     seconds = min(max(seconds, LEASE_SECONDS[0]), LEASE_SECONDS[1])
     connection = store.connection
     with store.transaction():
         row = connection.execute(
-            "SELECT l.connection_id, l.until, c.name FROM server_leases l "
+            "SELECT l.connection_id, l.until, l.grant_id, c.name FROM server_leases l "
             "LEFT JOIN server_connections c ON c.id = l.connection_id WHERE l.name = ?", (name,),
         ).fetchone()
-        if row is not None and row["until"] > now and row["connection_id"] != connection_id:
-            return {"granted": False, "holder": row["name"], "until": row["until"]}
         until = later(now, seconds=seconds)
+        if grant is not None:
+            # The same turn, if it is still this one: nobody can have held it since, even if it ran out.
+            if row is None or row["grant_id"] != grant or row["connection_id"] != connection_id:
+                return {"granted": False, "holder": row["name"] if row is not None else None,
+                        "until": row["until"] if row is not None else None}
+            connection.execute("UPDATE server_leases SET until = ? WHERE name = ?", (until, name))
+            return {"granted": True, "until": until, "grant": grant}
+        if row is not None and row["until"] > now and (row["connection_id"] != connection_id
+                                                       or row["grant_id"] is not None):
+            return {"granted": False, "holder": row["name"], "until": row["until"]}
+        token = "g-" + uuid.uuid4().hex if want_grant else None
         connection.execute(
-            "INSERT INTO server_leases (name, connection_id, until) VALUES (?, ?, ?) "
-            "ON CONFLICT (name) DO UPDATE SET connection_id = excluded.connection_id, until = excluded.until",
-            (name, connection_id, until),
+            "INSERT INTO server_leases (name, connection_id, until, grant_id) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT (name) DO UPDATE SET connection_id = excluded.connection_id, until = excluded.until, "
+            "grant_id = excluded.grant_id",
+            (name, connection_id, until, token),
         )
-    return {"granted": True, "until": until}
+    answer: dict[str, Any] = {"granted": True, "until": until}
+    if token is not None:
+        answer["grant"] = token
+    return answer
 
 
-def release_lease(store: Store, name: object, connection_id: str) -> bool:
-    cursor = store.connection.execute(
-        "DELETE FROM server_leases WHERE name = ? AND connection_id = ?", (name, connection_id),
-    )
+def release_lease(store: Store, name: object, connection_id: str, grant: object = None) -> bool:
+    """Let go of a turn: the one ``grant`` names, or, without one, a turn taken without a grant."""
+
+    if grant is not None:
+        cursor = store.connection.execute(
+            "DELETE FROM server_leases WHERE name = ? AND connection_id = ? AND grant_id = ?",
+            (name, connection_id, grant),
+        )
+    else:
+        cursor = store.connection.execute(
+            "DELETE FROM server_leases WHERE name = ? AND connection_id = ? AND grant_id IS NULL",
+            (name, connection_id),
+        )
     return cursor.rowcount == 1
 
 
@@ -491,6 +580,10 @@ def make_copy(source: Path, target: Path) -> int:
         copy.execute("BEGIN")
         for name in tables:
             copy.execute(f"DROP TABLE {name}")
+        # What each row's next change is based on, deletes included: a computer starting from this copy knows
+        # which version it has, and that a deleted row's next version comes after its delete.
+        copy.execute("DELETE FROM sync_seen")
+        copy.execute("INSERT INTO sync_seen (tbl, key, seq) SELECT tbl, key, MAX(seq) FROM changes GROUP BY tbl, key")
         # The uses are the server's bookkeeping: older ones live on as totals (``Store.roll_up_usage``).
         for name in ("changes", "events", "usage", "usage_totals", "project_paths"):
             copy.execute(f"DELETE FROM {name}")
@@ -504,17 +597,21 @@ def make_copy(source: Path, target: Path) -> int:
 
 
 def tidy(store: Store, *, now: str) -> None:
-    """Daily housekeeping: keep only each row's newest change, and drop old bookkeeping.
+    """Daily housekeeping: keep only each row's newest change and its last delete, and drop old bookkeeping.
 
-    Any computer still gets every row changed after the number it asks from,
-    so dropping a row's older changes loses nothing.
+    Any computer still gets every row changed after the number it asks from
+    (``sync.changes_since`` sends each row's newest change only), so dropping
+    a row's older changes loses nothing. The last delete stays as the
+    boundary a stale version cannot cross (``_apply_change``).
     """
 
     connection = store.connection
     with store.transaction():
         connection.execute(
             "DELETE FROM changes WHERE seq < (SELECT MAX(d.seq) FROM changes d "
-            "WHERE d.tbl = changes.tbl AND d.key = changes.key)",
+            "WHERE d.tbl = changes.tbl AND d.key = changes.key) "
+            "AND NOT (op = 'delete' AND seq = (SELECT MAX(d.seq) FROM changes d "
+            "WHERE d.tbl = changes.tbl AND d.key = changes.key AND d.op = 'delete'))",
         )
         connection.execute("DELETE FROM server_applied WHERE at < ?", (later(now, seconds=-30 * 86400),))
         connection.execute("DELETE FROM server_conflicts WHERE at < ?", (later(now, seconds=-90 * 86400),))

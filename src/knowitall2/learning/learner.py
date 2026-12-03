@@ -711,7 +711,8 @@ def learn(
 def _engine_blocked(engines: Any, engine: Any, error: ExtractionError, report: LearnReport) -> bool:
     """Whether the run goes on without ``engine``, now unusable: True while another engine can still learn."""
 
-    if engines is None:
+    if engines is None or error.category == "budget":
+        # The calls of every engine are counted in the same place: another engine cannot be counted either.
         return False
     name = getattr(engine, "name", "engine")
     engines.block(name, str(error))

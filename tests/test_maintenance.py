@@ -25,6 +25,7 @@ from knowitall2.learning.maintenance import (
     render_group,
 )
 from knowitall2.learning.state import LearnerState, RunLock
+from knowitall2.learning.maintenance import ReviewResult
 from knowitall2.memory import Memory, MemoryInputError
 from knowitall2.store import Store
 
@@ -231,6 +232,58 @@ class StatusTests(MaintenanceTestCase):
         self.assertEqual(["retired", "active", "active", "active"],
                          [self.store.get(record.id).status for record in (old, said, fresh, renewed)])
         self.assertIn("status", self.store.get(old.id).retired_reason)
+
+
+class TurnTests(StatusTests):
+    """Codex design review, 2026-12-02: maintenance works only while the maintenance turn is this computer's."""
+
+    def test_a_run_whose_turn_ends_applies_nothing_more_and_marks_nothing_failed(self) -> None:
+        from knowitall2.learning.maintenance import _failed_key, member_key
+
+        first = self.save("The alpha build server is build01.", scope="project")
+        second = self.save("The alpha deploy target is web02.", scope="project")
+        answers = iter([True, False])   # before the call, and no longer once it answered
+        reviewer = FakeReviewer([ReviewResult([], {first.id, second.id})])
+        report = maintain(memory=self.memory, reviewer=reviewer, state=self.state, budget=10, dry_run=False,
+                          still_ours=lambda: next(answers, False))
+        self.assertTrue(report.turn_lost)
+        self.assertEqual(1, report.calls)                 # the call that ran stays charged
+        self.assertEqual(1, len(self.state.calls))
+        for record in (first, second):                    # its answer is not applied, and nothing failed
+            self.assertIsNone(self.store.review(member_key(record)))
+            self.assertIsNone(self.store.review(_failed_key(record)))
+        self.assertIn("turn ended", report.describe(dry_run=False))
+
+    def test_a_run_without_its_turn_makes_no_call(self) -> None:
+        self.save("The alpha build server is build01.", scope="project")
+        reviewer = FakeReviewer([])
+        report = maintain(memory=self.memory, reviewer=reviewer, state=self.state, budget=10, dry_run=False,
+                          still_ours=lambda: False)
+        self.assertEqual((True, 0, []), (report.turn_lost, report.calls, reviewer.texts))
+
+    def test_expiry_reads_each_status_again_and_keeps_a_protected_or_newly_confirmed_one(self) -> None:
+        from knowitall2.learning.maintenance import _protect_record, retire_old_status
+
+        protected = self.catalog_status("The alpha nightly build is temporarily red.")
+        confirmed = self.catalog_status("The alpha import currently has a backlog.")
+        plain = self.catalog_status("The alpha queue has a stuck export job.")
+        _protect_record(self.memory, protected)
+        self.clock.value = "2026-10-05T12:00:00Z"
+        listed = self.store.with_facet("status")
+        # Confirmed (by a chat, through the MCP server) after the list was read.
+        self.store.confirm(confirmed.id, verification=confirmed.verification, now="2026-10-05T11:00:00Z")
+        with mock.patch.object(self.store, "with_facet", return_value=listed):
+            self.assertEqual(1, retire_old_status(self.memory))
+        self.assertEqual(("active", "active", "retired"),
+                         (self.status(protected.id), self.status(confirmed.id), self.status(plain.id)))
+
+    def test_expiry_stops_when_the_turn_ends(self) -> None:
+        from knowitall2.learning.maintenance import retire_old_status
+
+        first = self.catalog_status("The alpha nightly build is temporarily red.")
+        self.clock.value = "2026-10-05T12:00:00Z"
+        self.assertEqual(0, retire_old_status(self.memory, still_ours=lambda: False))
+        self.assertEqual("active", self.status(first.id))
 
 
 class StatusKindTests(MaintenanceTestCase):

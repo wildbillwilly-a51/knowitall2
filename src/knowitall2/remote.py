@@ -128,8 +128,14 @@ class RemoteClient:
     def usage(self, uses: Sequence[dict[str, Any]]) -> dict[str, Any]:
         return self._json("POST", "/api/v1/usage", {"uses": list(uses)})
 
-    def lease(self, name: str, *, seconds: int = 1800, release: bool = False) -> dict[str, Any]:
-        return self._json("POST", "/api/v1/lease", {"name": name, "seconds": seconds, "release": release})
+    def lease(self, name: str, *, seconds: int = 1800, release: bool = False, grant: str | None = None,
+              want_grant: bool = False) -> dict[str, Any]:
+        body: dict[str, Any] = {"name": name, "seconds": seconds, "release": release}
+        if grant is not None:
+            body["grant"] = grant
+        if want_grant:
+            body["want_grant"] = True   # a server from before grants ignores it, and gives a turn without one
+        return self._json("POST", "/api/v1/lease", body)
 
     def copy(self) -> tuple[bytes, int]:
         """A full copy of the shared memory, as SQLite file bytes, and the change number it is current to."""

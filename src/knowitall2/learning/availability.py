@@ -123,11 +123,16 @@ def guarded(call):
 
     The engine says how far a call got in ``launch``: None until it starts its process, "starting" just before,
     "confirmed" once the process ran (answered or timed out), "none" when it could not start.
+
+    A call made for a budget (its ledger ``origin``, other than the user's) is reserved before it starts
+    (``budget``) and settled when it ends, so a run stopped midway never loses what it spent. One that cannot be
+    reserved is not made.
     """
     @wraps(call)
     def invoke(extractor, *args, **kwargs):
-        from . import ledger
+        from . import budget, ledger
         from .extractor import ExtractionError, run_bounded
+        from .state import chargeable
         # Injected runners are isolated simulations, unless a test explicitly enables the gate.
         enabled = getattr(extractor, "check_availability", extractor._runner is run_bounded)
         # Nothing of an earlier call may be taken for this one's (a refused call reports no usage).
@@ -141,6 +146,15 @@ def guarded(call):
                                                          backend=extractor.name)
                 raise
             extractor.last_attempt = ledger.start(extractor)
+        origin = ledger.current().get("origin")
+        reserved = enabled and isinstance(origin, str) and bool(origin) and origin != "user"
+        if reserved:
+            try:
+                budget.reserve(extractor.last_attempt, origin)
+            except budget.ReservationFailed as failed:
+                ledger.end(extractor.last_attempt, extractor, outcome="blocked", category="budget", launch="none")
+                raise ExtractionError(f"the call could not be counted toward its budget, so it was not made: {failed}",
+                                      blocking=True, category="budget", attempted=False) from None
         started = datetime.now(timezone.utc)
         try:
             result = call(extractor, *args, **kwargs)
@@ -154,11 +168,16 @@ def guarded(call):
             if enabled:
                 ledger.end(extractor.last_attempt, extractor, outcome="blocked" if exc.blocking else "failed",
                            category=exc.category, launch=launch_state(extractor))
+            if reserved:
+                budget.settle(extractor.last_attempt, charged=chargeable(exc))
             raise
         except BaseException as exc:
             if enabled:
                 ledger.end(extractor.last_attempt, extractor, outcome="error", category=type(exc).__name__,
                            launch=launch_state(extractor))
+            if reserved and launch_state(extractor) == "none":
+                # Stopped before the engine started: nothing ran. Otherwise it may have, and stays counted.
+                budget.settle(extractor.last_attempt, charged=False)
             raise
         if enabled:
             try:
@@ -166,6 +185,8 @@ def guarded(call):
             except (OSError, LockBusy, ValueError, TypeError, KeyError):
                 pass  # a valid model result must survive bookkeeping contention
             ledger.end(extractor.last_attempt, extractor, outcome="ok", category="ok", launch=launch_state(extractor))
+        if reserved:
+            budget.settle(extractor.last_attempt, charged=True)
         return result
     return invoke
 

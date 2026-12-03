@@ -103,9 +103,11 @@ def ask_conflict(memory: Memory, older: RecordRow, newer: RecordRow) -> bool:
     """
 
     said = "You said" if older.verification == "user_stated" else f"KnowItAll2 has ({older.verification})"
+    # Each side in full: either answer retires one of them whole, so the user sees all of what goes (Codex
+    # design review, 2026-12-02).
     prompt = (
-        f'{said}: "{_short(older.text)}" [{older.id}]. A later session suggests: '
-        f'"{_short(newer.text)}" [{newer.id}]. Which is right now?'
+        f'{said}: "{_whole(older.text)}" [{older.id}]. A later session suggests: '
+        f'"{_whole(newer.text)}" [{newer.id}]. Which is right now?'
     )
     asked = _ask(memory, "conflict", prompt, [older.id, newer.id])
     if asked and not (is_users_choice(older) or is_users_choice(newer)):
@@ -428,6 +430,13 @@ def list_questions(memory: Memory, *, limit: int = LIST_LIMIT, how_to_answer: st
     lines = [f"KnowItAll2 has {len(questions)} question(s){about} for the user. {guidance}"]
     for question in questions[:limit]:
         lines.append(f"[{question['id']}] {question['plain']}")
+        if question["kind"] == "conflict":
+            # Either answer retires one of them whole: each is shown in full, not as its summary (Codex
+            # implementation review, 2026-12-02).
+            for label, record_id in zip(("Older", "Newer"), question["record_ids"]):
+                record = memory.store.get(record_id)
+                if record is not None:
+                    lines.append(f"   {label} [{record.id}]: {_whole(record.text)}")
         if question.get("context"):
             lines.append(f"   ({question['context']} Tell the user this, so they know what it is about.)")
         lines.extend(f"   Found: {finding}" for finding in question.get("findings") or [])
@@ -469,7 +478,8 @@ def answer(memory: Memory, question_id: str, choice: str) -> str:
     return f"Answered [{question['id']}]: {outcome}"
 
 
-def settle(memory: Memory, question: dict[str, Any], choice: str, *, by: str, evidence: str) -> str | None:
+def settle(memory: Memory, question: dict[str, Any], choice: str, *, by: str, evidence: str,
+           refusal: list[str] | None = None) -> str | None:
     """Apply a decision KnowItAll2 or an agent is sure of; None when only the user may make it.
 
     Conflicts are settled this way, and possible rules that need no one's answer: one that repeats or
@@ -477,6 +487,11 @@ def settle(memory: Memory, question: dict[str, Any], choice: str, *, by: str, ev
     something the user said, and never by making a rule. The question and its memories are read again once
     no one else can write, since what the caller saw may have changed: the user may have answered, or
     confirmed one of the memories, in the meantime. Everything settled can be undone with restore.
+
+    Either answer retires one memory whole, so it goes only when the one kept says all it says but the detail
+    they disagree on: the correction rule (``Memory.may_supersede_checked``) for "use the newer", and the same
+    rule with the roles swapped for "keep mine" (Codex design review, 2026-12-02). When a rule refuses,
+    ``refusal``, if given, gets why (``Memory.DROPS_DETAILS`` when the kept one would leave details out).
     """
 
     if question["kind"] == "confirm_rule" and choice in ("keep_note", "forget"):
@@ -509,9 +524,11 @@ def settle(memory: Memory, question: dict[str, Any], choice: str, *, by: str, ev
             # system, never the user's decisions, preferences or rules, the line forget and remember draw too
             # (review 2026-10-24, F-02).
             verification = "observed" if checked and newer.verification == "unverified" else newer.verification
-            allowed, _why = memory.may_supersede_checked(older, newer, actor=actor, operation="settle",
-                                                         verification=verification)
+            allowed, why = memory.may_supersede_checked(older, newer, actor=actor, operation="settle",
+                                                        verification=verification)
             if not allowed:
+                if refusal is not None:
+                    refusal.append(why)
                 return None
             if verification != newer.verification:
                 memory.store.set_verification(newer.id, verification, now=now)
@@ -519,9 +536,17 @@ def settle(memory: Memory, question: dict[str, Any], choice: str, *, by: str, ev
                 return None
             outcome = f"[{newer.id}] is right and replaces [{older.id}]."
         elif choice == "keep_mine":
+            verification = "observed" if checked and older.verification == "unverified" else older.verification
+            # The newer memory may hold claims the older lacks besides the one they disagree on: it is retired
+            # only when the older says everything else it says, as if the older corrected it.
+            allowed, why = memory.may_supersede_checked(newer, older, actor=actor, operation="settle",
+                                                        verification=verification)
+            if not allowed:
+                if refusal is not None:
+                    refusal.append(why)
+                return None
             if memory.retire_checked(newer.id, actor=actor, reason=note) != memory.ALLOWED:
                 return None
-            verification = "observed" if checked and older.verification == "unverified" else older.verification
             memory.store.confirm(older.id, verification=verification, now=now)
             outcome = f"[{older.id}] is still right; retired [{newer.id}]."
         else:
@@ -693,19 +718,21 @@ def settle_task(memory: Memory, task_id: str, *, choice: str, found: str, certai
     if live is None:
         return "Those memories already changed, so nothing was needed. Thanks."
     if certain and found:
-        outcome = settle(memory, question, choice, by=who, evidence=found)
+        refusal: list[str] = []
+        outcome = settle(memory, question, choice, by=who, evidence=found, refusal=refusal)
         if outcome:
             return f"Settled: {outcome}"
-        dropped = _drops_if_used(memory, question) if choice == "use_new" else None
-        if dropped:
-            # Not the user's to decide, even for what the user said about a system: the agent may correct it,
-            # with the whole statement (Codex review of this gate, 2026-12-02).
-            older, newer = dropped
+        if refusal == [memory.DROPS_DETAILS]:
+            # Not the user's to decide, even for what the user said about a system: the rules allowed the agent
+            # this change but for the details it leaves out, so it may correct it with the whole statement
+            # (Codex review of this gate, 2026-12-02).
+            older, newer = question["record_ids"]
+            kept, loser = (newer, older) if choice == "use_new" else (older, newer)
             if not leave_unresolved(memory, question["id"], finding=f"{who} checked: {found}"):
                 return "Those memories already changed, so nothing was needed. Thanks."
-            return (f"Thanks. [{newer}] does not replace [{older}]: [{older}] also says what [{newer}] leaves out, "
+            return (f"Thanks. [{kept}] does not replace [{loser}]: [{loser}] also says what [{kept}] leaves out, "
                     f"so both stay as they are, with your finding. If you know the whole correct statement, save it "
-                    f"with remember, replaces={older}, changing only what is wrong.")
+                    f"with remember, replaces={loser}, changing only what is wrong.")
         routed = _not_settled(memory, question, finding=f"{who} checked: {found}",
                               reason="Only you can change something you said yourself.")
         if routed == "escalated":
@@ -725,19 +752,6 @@ def settle_task(memory: Memory, task_id: str, *, choice: str, found: str, certai
             return "Those memories already changed, so nothing was needed. Thanks."
         memory.store.set_question_stage(question["id"], stage="checking", finding=unsure, now=memory.now())
     return "Thanks. Your note is kept; the check stays open for a session whose work shows the answer."
-
-
-def _drops_if_used(memory: Memory, question: dict[str, Any]) -> tuple[str, str] | None:
-    """(older, newer) ids when using the newer memory of a conflict was refused because it drops the older one's
-    other details (``Memory.DROPS_DETAILS``): the agent can then say the whole correct statement instead."""
-
-    records = [memory.store.get(record_id) for record_id in question["record_ids"]]
-    if len(records) != 2 or any(record is None or record.status != "active" for record in records):
-        return None
-    older, newer = records
-    checked = "observed" if newer.verification == "unverified" else newer.verification   # as ``settle`` counts it
-    _, why = memory.may_supersede_checked(older, newer, actor="agent", operation="settle", verification=checked)
-    return (older.id, newer.id) if why == memory.DROPS_DETAILS else None
 
 
 def offer_tasks(store: Store, *, project_id: str | None, record_ids: list[str] | tuple = (), limit: int = 1,
@@ -789,8 +803,12 @@ def expire_tasks(memory: Memory, *, now: datetime | None = None) -> dict[str, in
                     memory.store.update_task(task["id"], status="done", now=memory.now())
                 counts["no longer needed"] = counts.get("no longer needed", 0) + 1
                 continue
-            if _settled_by_evidence(memory, task["question_id"]):
+            settled = _settled_by_evidence(memory, task["question_id"])
+            if settled == "settled":
                 counts["settled by evidence"] = counts.get("settled by evidence", 0) + 1
+                continue
+            if settled == "unresolved":
+                counts["unresolved"] = counts.get("unresolved", 0) + 1
                 continue
             finding = (f"Shown to agents {task['offered']} times; none reported what settles it."
                        if task["offered"] else "No agent worked on it within a week.")
@@ -803,34 +821,41 @@ def expire_tasks(memory: Memory, *, now: datetime | None = None) -> dict[str, in
     return counts
 
 
-def _settled_by_evidence(memory: Memory, question_id: str) -> bool:
+def _settled_by_evidence(memory: Memory, question_id: str) -> str | None:
     """Settle a disagreement no agent's report settled where the evidence does, quietly: the better-verified
     memory, or, of two observations, the later one. Not two guesses, nor a pair an agent looked at and could not
     tell apart: choosing between those would be a coin toss called a check (Codex review 2026-11-15). Never the
-    user's own choice. Whether it was settled."""
+    user's own choice. "settled"; "unresolved" when the memory the evidence favours leaves out details of the
+    other, so both stay with that finding until someone says the whole statement; None otherwise."""
 
     question = memory.store.question(question_id)
     if question is None or question["status"] != "open" or question["kind"] != "conflict":
-        return False
+        return None
     records = [memory.store.get(record_id) for record_id in question["record_ids"]]
     if len(records) != 2 or any(record is None or record.status != "active" for record in records):
-        return False
+        return None
     older, newer = records
     if is_users_choice(older) or is_users_choice(newer):
-        return False
+        return None
     row = memory.store.question_stage(question_id) or {}
     if any(COULD_NOT_TELL in finding for finding in row.get("findings") or []):
-        return False   # an agent looked and could not tell: the ranking must not overrule what it saw
+        return None   # an agent looked and could not tell: the ranking must not overrule what it saw
     if older.verification == newer.verification == "unverified":
-        return False
+        return None
     choice = _evidence_choice(older, newer)
     why = ("no agent's report settled it within a week; the better-verified memory stands" if choice == "keep_mine"
            else "no agent's report settled it within a week; the newer memory, verified at least as well, stands")
-    done = settle(memory, question, choice, by="KnowItAll2", evidence=why)
+    refusal: list[str] = []
+    done = settle(memory, question, choice, by="KnowItAll2", evidence=why, refusal=refusal)
     if done is None:
-        return False
+        if refusal == [memory.DROPS_DETAILS] and leave_unresolved(
+                memory, question_id, finding="KnowItAll2 did not settle it by the evidence: the memory it favours "
+                                             "leaves out details the other has, so both stay until someone saves "
+                                             "the whole correct statement"):
+            return "unresolved"
+        return None
     _close_tasks(memory, question_id, "done")
-    return True
+    return "settled"
 
 
 def _found_out(memory: Memory, task: dict[str, Any], found: str, certain: bool) -> str:
@@ -953,6 +978,10 @@ def describe_record(record: RecordRow) -> str:
     where = f" in project {record.project_name}" if record.project_name else ""
     via = f" via {record.source_agent}" if record.source_agent else ""
     return f"{record.kind}, {_VERIFICATION_WORDS.get(record.verification, record.verification)}, saved {record.created_at[:10]}{via}{where}"
+
+
+def _whole(text: str) -> str:
+    return " ".join(text.split())
 
 
 def _short(text: str, limit: int = 220) -> str:

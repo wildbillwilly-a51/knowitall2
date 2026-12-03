@@ -421,6 +421,45 @@ class ExchangeTests(TemporaryFolder):
                                         "row": answer["row"], "seq": answer["seq"]}])
         self.assertEqual("2026-10-01T12:00:00Z", self.a.review("member:k-1:v")["reviewed_at"])
 
+    def test_a_version_from_before_a_delete_never_brings_the_row_back(self) -> None:
+        # Codex design review, 2026-12-02: a computer that had not seen a delete recreated the row with an old
+        # version, such as a failure count after the review that cleared it completed.
+        reviews = sync.table_for("reviews")
+        key = "maintenance-failed:member:k-1:v"
+
+        def send(connection_id, op_id, op, base, failures=1):
+            operation = {"op_id": op_id, "table": "reviews", "key": key, "op": op}
+            if op == "upsert":
+                operation["row"] = {"scope_key": "maintenance:failed", "reviewed_at": NOW, "outcome": "failed",
+                                    "failures": failures}
+            if base is not None:
+                operation["base"] = base
+            return exchange.apply_operations(self.server, connection_id, [operation], now=NOW)[0]
+
+        first = send("c-a", "u-1", "upsert", None)["seq"]
+        deleted = send("c-b", "d-1", "delete", first)
+        self.assertEqual("applied", deleted["result"])
+        for op_id, base in (("u-2", first), ("u-3", None)):
+            with self.subTest(base=base):
+                stale = send("c-a", op_id, "upsert", base, failures=2)
+                self.assertEqual(("kept_newer", True, deleted["seq"]),
+                                 (stale["result"], stale.get("deleted"), stale["seq"]))
+                self.assertIsNone(sync.read_row(self.server.connection, reviews, key))
+        # Made again by a computer that saw the delete: a new version, which the daily tidy keeps with the delete.
+        again = send("c-b", "u-4", "upsert", deleted["seq"])
+        self.assertEqual("applied", again["result"])
+        exchange.tidy(self.server, now=NOW)
+        self.assertEqual(["delete", "upsert"], [row[0] for row in self.server.connection.execute(
+            "SELECT op FROM changes WHERE tbl = 'reviews' AND key = ? ORDER BY seq", (key,))])
+        # A version from before the delete loses to the new one too, and gets it back.
+        stale = send("c-a", "u-5", "upsert", first, failures=3)
+        self.assertEqual(("kept_newer", again["seq"], 1), (stale["result"], stale["seq"], stale["row"]["failures"]))
+        self.assertEqual(1, sync.read_row(self.server.connection, reviews, key)["failures"])
+        refused = self.server.connection.execute(
+            "SELECT COUNT(*) FROM server_conflicts WHERE tbl = 'reviews' AND json_extract(incoming, '$.op') = 'upsert'"
+        ).fetchone()[0]
+        self.assertEqual(3, refused)
+
     def test_a_whole_computer_can_start_an_empty_server(self) -> None:
         for number in range(3):
             self.remember(self.a, f"Service number {number} listens on port 80{number}.")
@@ -452,6 +491,82 @@ class ExchangeTests(TemporaryFolder):
                                             now="2026-10-01T12:10:01Z")["granted"])
         self.assertFalse(exchange.release_lease(self.server, "maintenance", "c-a"))
         self.assertTrue(exchange.release_lease(self.server, "maintenance", "c-b"))
+
+    def test_a_full_copy_knows_each_rows_number_so_a_deleted_row_can_be_made_again(self) -> None:
+        # Codex implementation review, 2026-12-02: a computer starting from a copy recreates a row deleted before.
+        key = "maintenance-failed:member:k-1:v"
+        row = {"scope_key": "maintenance:failed", "reviewed_at": NOW, "outcome": "failed", "failures": 1}
+        [made] = exchange.apply_operations(self.server, "c-a", [
+            {"op_id": "u-1", "table": "reviews", "key": key, "op": "upsert", "row": row}], now=NOW)
+        [deleted] = exchange.apply_operations(self.server, "c-a", [
+            {"op_id": "d-1", "table": "reviews", "key": key, "op": "delete", "base": made["seq"]}], now=NOW)
+        exchange.make_copy(self.root / "server.db", self.root / "copy.db")
+        copy = Store.open(self.root / "copy.db")
+        try:
+            seen = copy.connection.execute("SELECT seq FROM sync_seen WHERE tbl = 'reviews' AND key = ?",
+                                           (key,)).fetchone()[0]
+        finally:
+            copy.close()
+        self.assertEqual(deleted["seq"], seen)
+        [again] = exchange.apply_operations(self.server, "c-b", [
+            {"op_id": "u-2", "table": "reviews", "key": key, "op": "upsert", "row": row, "base": seen}], now=NOW)
+        self.assertEqual("applied", again["result"])
+
+    def test_a_granted_turn_is_renewed_only_while_it_is_the_same_turn(self) -> None:
+        # Codex design review, 2026-12-02: a renewal quietly started a new turn after another computer's.
+        mine = exchange.take_lease(self.server, "maintenance", "c-a", seconds=600, now=NOW, want_grant=True)
+        grant = mine["grant"]
+        # Another process with the same key cannot take it, with or without asking for a grant.
+        for want in (True, False):
+            self.assertFalse(exchange.take_lease(self.server, "maintenance", "c-a", seconds=600, now=NOW,
+                                                 want_grant=want)["granted"])
+        self.assertTrue(exchange.take_lease(self.server, "maintenance", "c-a", seconds=600, now=NOW,
+                                            grant=grant)["granted"])
+        self.assertFalse(exchange.take_lease(self.server, "maintenance", "c-a", seconds=600, now=NOW,
+                                             grant="g-other")["granted"])
+        # Run out, then held and let go by another computer: the old grant no longer renews anything.
+        later_on = "2026-10-01T13:00:00Z"
+        theirs = exchange.take_lease(self.server, "maintenance", "c-b", seconds=600, now=later_on, want_grant=True)
+        self.assertTrue(theirs["granted"])
+        self.assertTrue(exchange.release_lease(self.server, "maintenance", "c-b", grant=theirs["grant"]))
+        self.assertFalse(exchange.take_lease(self.server, "maintenance", "c-a", seconds=600, now=later_on,
+                                             grant=grant)["granted"])
+        # Run out with nobody holding it since: still the same turn.
+        again = exchange.take_lease(self.server, "maintenance", "c-a", seconds=600, now=later_on, want_grant=True)
+        self.assertTrue(exchange.take_lease(self.server, "maintenance", "c-a", seconds=600,
+                                            now="2026-10-01T14:00:00Z", grant=again["grant"])["granted"])
+        # Release without the grant does not end a granted turn; with it, it does.
+        self.assertFalse(exchange.release_lease(self.server, "maintenance", "c-a"))
+        self.assertTrue(exchange.release_lease(self.server, "maintenance", "c-a", grant=again["grant"]))
+
+    def test_a_turn_without_a_grant_works_as_before(self) -> None:
+        first = exchange.take_lease(self.server, "maintenance", "c-a", seconds=600, now=NOW)
+        self.assertNotIn("grant", first)
+        self.assertTrue(exchange.take_lease(self.server, "maintenance", "c-a", seconds=600, now=NOW)["granted"])
+        self.assertTrue(exchange.release_lease(self.server, "maintenance", "c-a"))
+
+    def test_a_confirmation_wins_over_an_expiry_made_without_it_in_either_order(self) -> None:
+        from knowitall2.learning.maintenance import STATUS_EXPIRY_REASON
+
+        self.assertTrue(STATUS_EXPIRY_REASON.startswith(exchange.STATUS_EXPIRY))
+        records = sync.table_for("records")
+        for order in ("expiry last", "confirmation last"):
+            with self.subTest(order):
+                record_id = self.remember(self.a, f"The alpha nightly build is temporarily red ({order}).")
+                [sent] = self.send(self.a, "c-a")
+                row = sync.read_row(self.server.connection, records, record_id)
+                expired = {**row, "status": "retired", "retired_reason": STATUS_EXPIRY_REASON,
+                           "updated_at": "2026-10-08T12:00:00Z"}
+                confirmed = {**row, "confirmed_at": "2026-10-07T12:00:00Z", "updated_at": "2026-10-07T12:00:00Z"}
+                changes = [("c-b", confirmed), ("c-a", expired)]
+                if order == "confirmation last":
+                    changes.reverse()
+                for number, (connection_id, version) in enumerate(changes):
+                    exchange.apply_operations(self.server, connection_id, [
+                        {"op_id": f"{order}-{number}", "table": "records", "key": record_id, "op": "upsert",
+                         "row": version, "base": sent["seq"]}], now="2026-10-08T12:00:00Z")
+                kept = sync.read_row(self.server.connection, records, record_id)
+                self.assertEqual(("active", "2026-10-07T12:00:00Z"), (kept["status"], kept["confirmed_at"]))
 
     def test_a_full_copy_holds_the_memory_but_nothing_of_the_servers_own(self) -> None:
         self.remember(self.a, "The build server is build-1.")

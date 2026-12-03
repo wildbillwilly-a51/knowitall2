@@ -816,27 +816,78 @@ class BackgroundTests(CommandTestCase):
             finally:
                 held.append(False)
 
-        published = []
+        published, synced_under = [], []
         primary = mock.Mock()
         primary.name = "claude-cli"
-        for sync, expected_turns in ((SyncReport(problem="the server cannot be reached"), 0), (None, 0),
-                                     (SyncReport(), 2)):
+
+        def share(store, sync):
+            synced_under.append(bool(held) and held[-1])
+            return sync
+
+        # The turn comes first, then the sync (Codex design review, 2026-12-02): upkeep works only from a store
+        # synced while the turn is this computer's, and publishes health only then.
+        for sync, good in ((SyncReport(problem="the server cannot be reached"), False), (None, False),
+                           (SyncReport(skipped=True), False), (SyncReport(), True)):
             with self.subTest(sync=sync):
                 held.clear()
                 published.clear()
+                synced_under.clear()
                 maintain = mock.Mock(return_value=MaintenanceReport())
                 with mock.patch.multiple(
                         command, learn=mock.Mock(return_value=command.LearnReport()), session_logs=lambda: [],
                         maintenance_turn=turn, renew_maintenance_turn=lambda: False, is_connected=lambda: True,
-                        share_quietly=lambda store, sync=sync: sync, maintain=maintain,
+                        share_quietly=lambda store, sync=sync: share(store, sync), maintain=maintain,
                         _note_maintenance_pressure=lambda *a, **k: published.append(held[-1]),
+                        learn_requests=lambda *args, **kwargs: SimpleNamespace(blocked=None, saved=0)),                         mock.patch("sys.stdout"):
+                    command._learn_once_now(LearnerSettings(enabled=True), primary, sweep=True, override=False)
+                self.assertEqual([True, False], held)
+                self.assertIn(True, synced_under)   # a sync ran inside the turn, before anything was decided
+                reviewed = [call for call in maintain.call_args_list if not call.kwargs.get("dry_run")]
+                self.assertEqual(1 if good else 0, len(reviewed))
+                self.assertEqual([True] if good else [], published)  # only while the lease is held
+                if good:   # and what the turn changed was sent before it ended
+                    self.assertEqual(2, synced_under.count(True))
+
+    def test_a_turn_whose_changes_were_not_sent_is_kept_until_it_runs_out(self) -> None:
+        # Codex implementation review, 2026-12-02: let go before its changes reached the server, another computer
+        # could plan without them.
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+
+        from knowitall2.connected import SyncReport
+        from knowitall2.learning import command
+        from knowitall2.learning.maintenance import MaintenanceReport
+        from knowitall2.learning.state import LearnerSettings
+
+        for last, kept in ((SyncReport(), False), (SyncReport(problem="the server cannot be reached"), True),
+                           (SyncReport(skipped=True), True)):
+            with self.subTest(last=last):
+                turn = mock.Mock()
+                turn.__bool__ = lambda self: True
+                turn.still_ours.return_value = True
+
+                @contextmanager
+                def taken():
+                    yield turn
+
+                reviewed = []
+
+                def review(**kwargs):
+                    reviewed.append(1)
+                    return MaintenanceReport()
+
+                primary = mock.Mock()
+                primary.name = "claude-cli"
+                with mock.patch.multiple(
+                        command, learn=mock.Mock(return_value=command.LearnReport()), session_logs=lambda: [],
+                        maintenance_turn=taken, renew_maintenance_turn=lambda: False, is_connected=lambda: True,
+                        share_quietly=lambda store, last=last: last if reviewed else SyncReport(),
+                        maintain=mock.Mock(side_effect=review),
+                        _note_maintenance_pressure=lambda *a, **k: None,
                         learn_requests=lambda *args, **kwargs: SimpleNamespace(blocked=None, saved=0)), \
                         mock.patch("sys.stdout"):
                     command._learn_once_now(LearnerSettings(enabled=True), primary, sweep=True, override=False)
-                self.assertEqual(expected_turns, len(held))
-                reviewed = [call for call in maintain.call_args_list if not call.kwargs.get("dry_run")]
-                self.assertEqual(1 if expected_turns else 0, len(reviewed))
-                self.assertEqual([True] if expected_turns else [], published)  # only while the lease is held
+                self.assertEqual(([1], kept), (reviewed, turn.hold_until_it_runs_out.called))
 
     def test_due_attached_filing_uses_one_work_call_on_original_backend(self) -> None:
         from knowitall2.learning import command

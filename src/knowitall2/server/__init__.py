@@ -59,7 +59,8 @@ CREATE INDEX IF NOT EXISTS server_applied_by_time ON server_applied (at);
 CREATE TABLE IF NOT EXISTS server_leases (
     name TEXT PRIMARY KEY,
     connection_id TEXT NOT NULL,
-    until TEXT NOT NULL
+    until TEXT NOT NULL,
+    grant_id TEXT
 );
 CREATE TABLE IF NOT EXISTS server_admin (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -98,6 +99,10 @@ def open_store(path: Path) -> Store:
     store = Store.open(path)
     try:
         store.connection.executescript(_SERVER_SCHEMA)
+        # Leases from before grants (0.12.16) gain the column; their turns have no grant.
+        columns = {row[1] for row in store.connection.execute("PRAGMA table_info(server_leases)")}
+        if "grant_id" not in columns:
+            store.connection.execute("ALTER TABLE server_leases ADD COLUMN grant_id TEXT")
         if store.get_meta("changes.track") is None:
             set_tracking(store, True)
     except BaseException:

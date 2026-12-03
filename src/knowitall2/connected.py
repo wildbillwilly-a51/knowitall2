@@ -353,6 +353,13 @@ def push(store: Store, remote: RemoteClient, columns: dict[str, list[str]]) -> t
             if isinstance(result.get("row"), dict):
                 server_rows.append({"table": operation["table"], "key": operation["key"], "op": "upsert",
                                     "row": result["row"], "seq": result.get("seq")})
+            elif (outcome == "kept_newer" and result.get("deleted") is True and isinstance(result.get("seq"), int)
+                  and not isinstance(result["seq"], bool)):
+                # The server deleted the row after the version this change came from: the change belonged to
+                # that version, so the row goes here too (unless changed here again since; that change is
+                # refused the same way until the delete is applied).
+                server_rows.append({"table": operation["table"], "key": operation["key"], "op": "delete",
+                                    "seq": result["seq"]})
             elif outcome == "applied" and isinstance(result.get("seq"), int) and not isinstance(result["seq"], bool):
                 # The server's number for the version sent (older servers leave it out), so this row's next
                 # change is based on it even when another agent's key sends it.
@@ -560,29 +567,98 @@ def _has_changes(store: Store | None) -> bool:
         opened.close()
 
 
+class Turn:
+    """This computer's turn at tidying up the shared memory (``maintenance_turn``); true while it has one.
+
+    ``still_ours`` is asked before each step that calls a model or changes the memory: it renews the turn once
+    half of it has passed, and is false once the turn is gone, so a long tidy-up never goes on after another
+    computer may have taken over (Codex design review, 2026-12-02).
+    """
+
+    def __init__(self, granted: bool, *, remote: Any = None, grant: str | None = None, home: Path | None = None,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self.granted, self.remote, self.grant, self.home, self._clock = granted, remote, grant, home, clock
+        self.renewed_at = clock()
+        # Kept when the turn ends without its changes confirmed on the server (``working`` without
+        # ``published``, or ``hold_until_it_runs_out``), whatever ended it, an error included: the lease then
+        # runs out on its own, and this computer's ordinary syncs send them meanwhile, before another computer
+        # can plan (Codex implementation review, 2026-12-02).
+        self.keep = False
+        self.unpublished = False
+
+    def working(self) -> None:
+        """The turn may change the memory from now on: it is let go only once ``published``."""
+        self.unpublished = True
+
+    def published(self) -> None:
+        self.unpublished = False
+
+    def hold_until_it_runs_out(self) -> None:
+        self.keep = True
+
+    def __bool__(self) -> bool:
+        return self.granted
+
+    def renew(self) -> bool:
+        """Hold the same turn for another ``LEASE_SECONDS``; false (and the turn is over) when it cannot."""
+
+        if not self.granted:
+            return False
+        if self.remote is None:
+            return True   # not connected: the turn is this computer's alone
+        try:
+            answer = self.remote.lease(LEASE_NAME, seconds=LEASE_SECONDS, grant=self.grant)
+        except RemoteError:
+            answer = {}
+        self.granted = bool(answer.get("granted"))
+        if self.granted:
+            self.renewed_at = self._clock()
+        return self.granted
+
+    def still_ours(self) -> bool:
+        if not self.granted:
+            return False
+        if self.remote is None or self._clock() - self.renewed_at < LEASE_SECONDS / 2:
+            return True
+        return self.renew()
+
+
+_turns: list[Turn] = []   # the turns held now by this process, innermost last
+
+
 @contextmanager
-def maintenance_turn() -> Iterator[bool]:
+def maintenance_turn() -> Iterator[Turn]:
     """Whether this computer may tidy up the memory now: always when not connected; when connected,
     only while it holds the server's maintenance lease (and not at all when the server cannot be reached,
     so two computers working offline never both tidy up)."""
 
     connection = load()
     if connection is None:
-        yield True
+        turn = Turn(True, home=folder())
+        _turns.append(turn)
+        try:
+            yield turn
+        finally:
+            _turns.remove(turn)
         return
     remote = client_for(connection, None)
-    granted = False
+    answer: dict[str, Any] = {}
     if remote is not None:
         try:
-            granted = bool(remote.lease(LEASE_NAME, seconds=LEASE_SECONDS).get("granted"))
+            answer = remote.lease(LEASE_NAME, seconds=LEASE_SECONDS, want_grant=True)
         except RemoteError:
-            granted = False
+            answer = {}
+    grant = answer.get("grant") if isinstance(answer.get("grant"), str) else None
+    turn = Turn(bool(answer.get("granted")), remote=remote, grant=grant, home=folder())
+    taken = turn.granted
+    _turns.append(turn)
     try:
-        yield granted
+        yield turn
     finally:
-        if granted and remote is not None:
+        _turns.remove(turn)
+        if taken and remote is not None and not (turn.keep or turn.unpublished):
             try:
-                remote.lease(LEASE_NAME, release=True)
+                remote.lease(LEASE_NAME, release=True, grant=grant)
             except RemoteError:
                 pass
 
@@ -590,10 +666,13 @@ def maintenance_turn() -> Iterator[bool]:
 def renew_maintenance_turn() -> bool:
     """Hold the maintenance lease for another ``LEASE_SECONDS``, between the steps of a long tidy-up.
 
-    True while this computer still holds it (the server grants it again to its
-    holder), or when not connected.
+    True while this computer still holds the same turn (``Turn.renew``), or when not connected.
     """
 
+    home = folder()
+    turn = next((turn for turn in reversed(_turns) if turn.home == home), None)
+    if turn is not None:
+        return turn.renew()
     connection = load()
     if connection is None:
         return True

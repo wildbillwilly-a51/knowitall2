@@ -102,7 +102,7 @@ class EvidenceTests(ReviewTestCase):
         self.assertIn(f"replaces={older.id}", reply)
         self.assertEqual(("active", "active"), (self.store.get(older.id).status, self.store.get(newer.id).status))
         # Nor does a week without an answer settle it for the newer one.
-        self.assertFalse(review._settled_by_evidence(self.memory, question["id"]))
+        self.assertNotEqual("settled", review._settled_by_evidence(self.memory, question["id"]))
         self.assertEqual("active", self.store.get(older.id).status)
 
     def test_a_week_without_an_answer_never_drops_what_only_the_older_memory_says(self) -> None:
@@ -136,6 +136,57 @@ class EvidenceTests(ReviewTestCase):
         whole = agent.remember("The NAS SMB service listens on port 445 and its recovery page is /status.",
                                source="observed", replaces=older.id, project_path=self.project)
         self.assertEqual(older.id, whole.replaced.id)
+
+    def test_keeping_the_older_memory_never_drops_what_only_the_newer_says(self) -> None:
+        # Codex design review, 2026-12-02: "keep mine" retired the newer memory whole, with the claims only it had.
+        older = self.save("The NAS SMB service listens on port 1445.", source="observed")
+        newer = self.save("The NAS SMB service listens on port 445 and its recovery page is /status.",
+                          source="observed")
+        self.assertTrue(review.ask_conflict(self.memory, older, newer))
+        [question] = self.store.open_questions(limit=5)
+        self.assertIn("/status", question["prompt"])   # each side shown whole
+        task = review.start_check(self.memory, question, [older, newer], plain=None, labels=None, reason=None)
+        agent = Memory(self.store, agent="codex", clock=self.clock)
+        reply = review.settle_task(agent, task, choice="keep_mine", found="smbstatus shows port 1445", certain=True)
+        self.assertIn(f"[{newer.id}] also says what [{older.id}] leaves out", reply)
+        self.assertIn(f"replaces={newer.id}", reply)
+        self.assertEqual(("active", "active"), (self.store.get(older.id).status, self.store.get(newer.id).status))
+        self.assertEqual("unresolved", self.store.question_stage(question["id"])["stage"])
+
+    def test_keeping_the_older_memory_retires_a_newer_one_that_says_nothing_more(self) -> None:
+        older = self.save("The NAS SMB service listens on port 1445 and its recovery page is /status.",
+                          source="observed")
+        newer = self.save("The NAS SMB service listens on port 445.", source="observed")
+        self.assertTrue(review.ask_conflict(self.memory, older, newer))
+        [question] = self.store.open_questions(limit=5)
+        task = review.start_check(self.memory, question, [older, newer], plain=None, labels=None, reason=None)
+        reply = review.settle_task(Memory(self.store, agent="codex", clock=self.clock), task, choice="keep_mine",
+                                   found="smbstatus shows port 1445", certain=True)
+        self.assertTrue(reply.startswith("Settled:"), reply)
+        self.assertEqual(("active", "retired"), (self.store.get(older.id).status, self.store.get(newer.id).status))
+
+    def test_a_week_without_an_answer_never_drops_what_only_the_newer_memory_says(self) -> None:
+        older = self.save("The service listens on port 1445.", source="user")
+        newer = self.save("The service listens on port 445 and encrypts backups.", source="observed")
+        self.assertTrue(review.ask_conflict(self.memory, older, newer))
+        [question] = self.store.open_questions(limit=5)
+        review.start_check(self.memory, question, [older, newer], plain=None, labels=None, reason=None)
+        self.clock.value = "2026-10-05T12:00:00Z"
+        counts = review.expire_tasks(self.memory)
+        self.assertNotIn("settled by evidence", counts)
+        self.assertEqual(1, counts.get("unresolved"))
+        self.assertEqual(("active", "active"), (self.store.get(older.id).status, self.store.get(newer.id).status))
+        self.assertIn("leaves out details", " ".join(self.store.question_stage(question["id"])["findings"]))
+
+    def test_keeping_the_older_memory_never_retires_what_the_user_said(self) -> None:
+        older = self.save("The NAS SMB service listens on port 1445 and its recovery page is /status.",
+                          source="observed")
+        newer = self.save("The NAS SMB service listens on port 445.", source="user")
+        self.assertTrue(review.ask_conflict(self.memory, older, newer))
+        [question] = self.store.open_questions(limit=5)
+        self.assertIsNone(review.settle(Memory(self.store, agent="codex", clock=self.clock), question, "keep_mine",
+                                        by="codex", evidence="smbstatus shows port 1445"))
+        self.assertEqual("active", self.store.get(newer.id).status)
 
     def test_a_dispute_ends_with_its_question_however_it_closes(self) -> None:
         # Candidate review, C-M3: a closed question left its memory "disputed" for good.
@@ -542,6 +593,20 @@ class NoticeTests(ReviewTestCase):
         self.assertIn("use_new: The newer one is right", review.list_questions(self.memory))   # the command line
         self.assertIn("no questions about this project's memories",
                       review.list_questions(self.memory, chat_project=None, in_chat=True))
+
+    def test_a_conflict_lists_both_memories_whole(self) -> None:
+        # Codex implementation review, 2026-12-02: the command line and the chat showed a short summary of each.
+        tail = " It also keeps 14 nightly snapshots, mirrors them to the offsite bucket, and alerts on failure."
+        stated = self.save("The build server is build01 and it builds every branch on push." + tail * 3,
+                           source="user")
+        newer = self.save("The build server is build02 and it builds every branch on push." + tail * 3,
+                          source="observed")
+        self.assertTrue(review.ask_conflict(self.memory, stated, newer))
+        for listed in (review.list_questions(self.memory),
+                       review.list_questions(self.memory, chat_project=self.memory.project_for(self.project).id,
+                                             in_chat=True)):
+            self.assertIn(f"Older [{stated.id}]: {' '.join(stated.text.split())}", listed)
+            self.assertIn(f"Newer [{newer.id}]: {' '.join(newer.text.split())}", listed)
 
     def test_a_question_no_one_answers_stays_open_and_changes_nothing(self) -> None:
         # 2026-11-15: a question no one answered was closed after 30 days as if answered, and lost its warning.

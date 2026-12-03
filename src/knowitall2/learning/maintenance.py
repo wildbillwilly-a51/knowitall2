@@ -16,7 +16,7 @@ from difflib import SequenceMatcher
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from itertools import islice
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 from .. import journal, review
 from ..secrets import redact
@@ -188,6 +188,8 @@ class MaintenanceReport:
     partial: int = 0
     changes: Counter = field(default_factory=Counter)
     blocked: str | None = None
+    # The maintenance turn ended during the run (``maintain``'s ``still_ours``): what came after was not applied.
+    turn_lost: bool = False
     usage: Counter = field(default_factory=Counter)
     left_alone: list[str] = field(default_factory=list)
     near_repeats: int = 0
@@ -354,6 +356,9 @@ class MaintenanceReport:
             lines.append(f"Partly reviewed: {self.partial} group(s). Unchecked versions will retry.")
         if self.blocked:
             lines.append(f"Maintenance stopped, and no group was marked as failed: {self.blocked}")
+        if self.turn_lost:
+            lines.append("Maintenance stopped: this computer's turn ended, so another may be tidying up. Nothing "
+                         "after that was applied, and no group was marked as failed.")
         if any(name in _UNDOABLE for name in self.changes):
             lines.append("Undo any change: `knowitall2 history`, then `knowitall2 restore <id>`.")
         return "\n".join(lines)
@@ -382,8 +387,20 @@ def maintain(
     dry_run: bool,
     run: str | None = None,
     origin: str = "maintenance",
+    still_ours: Callable[[], bool] | None = None,
 ) -> MaintenanceReport:
-    """Review the groups that need it; ``run`` labels the journal entries of this run, and ``origin`` its calls."""
+    """Review the groups that need it; ``run`` labels the journal entries of this run, and ``origin`` its calls.
+
+    ``still_ours`` (``connected.Turn.still_ours``) is asked before each call and before each change: once the
+    maintenance turn is no longer this computer's, the run stops. A call already made stays charged, and its
+    answer is not applied, its targets neither marked reviewed nor failed (Codex design review, 2026-12-02).
+    """
+
+    def ours() -> bool:
+        if still_ours is None or still_ours():
+            return True
+        report.turn_lost = True
+        return False
 
     store = memory.store
     last_sample = store.review(SAMPLE_ATTEMPT)
@@ -408,6 +425,8 @@ def maintain(
             kind = group.target_classes[targets[0].id]
             sections = [group] if group.retry else _fill_call(memory, group, priority, busy)
             targets = [target for section in sections for target in section.targets or ()]
+            if not ours():
+                break
             try:
                 with ledger.context(purpose="maintenance", origin=origin, run=run):
                     answer = reviewer.review("\n\n".join(map(render_group, sections)))
@@ -425,6 +444,8 @@ def maintain(
                 for section in sections:
                     report.record_prompt(section)
                 _record_call(state, "failed", origin, getattr(reviewer, "last_attempt", None), kind)
+                if not ours():
+                    break
                 with store.transaction():
                     if kind == "periodic":
                         sample_due = False
@@ -465,6 +486,8 @@ def maintain(
             withhold |= invalid
             _record_call(state, "partial" if unchecked or withhold else "ok", origin,
                          getattr(reviewer, "last_attempt", None), kind)
+            if not ours():
+                break
             pending = set(unchecked)
             with store.transaction():
                 if kind == "periodic":
@@ -477,7 +500,7 @@ def maintain(
         report.deferred = len(priority)
         # Imported and final-pass receipts keep their original date. Retain
         # active exact versions even when their rotation exceeds a year.
-        if origin != MAINTENANCE_RESERVE:
+        if origin != MAINTENANCE_RESERVE and not report.turn_lost and ours():
             cutoff = _parse_time(memory.now()) - timedelta(days=REVIEWS_KEPT_DAYS)
             store.prune_reviews(before=cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"),
                                 keep={key for group, _ in report.plan for record in group.members
@@ -1402,6 +1425,9 @@ def _proper_names(text: str) -> set[str]:
 # A status (what the catalog files as "a current state that will change") is kept this long after it was saved or
 # last confirmed: about one in six new memories was a status, often out of date within the day (2026-10-12).
 STATUS_DAYS = 7
+# The reason an expired status is retired with; the server knows it too (``server.exchange``): a confirmation
+# wins over an expiry made without it.
+STATUS_EXPIRY_REASON = f"{REASON_PREFIX}temporary status, kept {STATUS_DAYS} days"
 
 
 def _may_expire(record: RecordRow) -> bool:
@@ -1424,20 +1450,35 @@ def _can_wait_for_expiry(record: RecordRow, note: dict[str, Any] | None, expiry_
         return False
 
 
-def retire_old_status(memory: Memory) -> int:
+def _is_status(store: Any, record_id: str) -> bool:
+    """Whether the catalog still files the memory as a status (it may have been filed again since)."""
+
+    note = store.notes_for([record_id]).get(record_id)
+    return note is not None and note.get("facet") == "status"
+
+
+def retire_old_status(memory: Memory, *, still_ours: Callable[[], bool] | None = None) -> int:
     """Retire statuses older than ``STATUS_DAYS`` that nobody confirmed since; returns how many. Never a rule, nor
-    what the user said or decided in their own words."""
+    what the user said or decided in their own words, nor a status held for a checked correction (protected).
+
+    Run by the maintenance turn's holder after a sync (``still_ours``, asked before each). Each status is read
+    again in the transaction that retires it, so a confirmation saved meanwhile (by a chat, through the MCP
+    server) keeps it (Codex design review, 2026-12-02).
+    """
 
     cutoff = _parse_time(memory.now()) - timedelta(days=STATUS_DAYS)
     retired = 0
-    for record in memory.store.with_facet("status"):
-        # Only the kinds a status can be, as for maintenance's snapshots (candidate review, C-L9).
-        if not _may_expire(record):
-            continue
-        if _parse_time(record.confirmed_at or record.created_at) >= cutoff:
-            continue
-        reason = f"{REASON_PREFIX}temporary status, kept {STATUS_DAYS} days"
+    for found in memory.store.with_facet("status"):
+        if still_ours is not None and not still_ours():
+            break
+        reason = STATUS_EXPIRY_REASON
         with memory.store.transaction():
+            record = memory.store.get(found.id)
+            if (record is None or record.status != "active" or not _may_expire(record)
+                    or _parse_time(record.confirmed_at or record.created_at) >= cutoff
+                    or not _is_status(memory.store, record.id)
+                    or memory.store.review(_protected_key(record)) is not None):
+                continue
             if memory.retire_checked(record.id, actor="maintenance", reason=reason) == memory.ALLOWED:
                 retired += 1
                 journal.record(memory.store, "change", record.text, outcome="retired snapshot", agent=MAINTENANCE_AGENT,
@@ -1548,32 +1589,78 @@ def correction_drops(before: str, after: str, *, disputed: str | None = None) ->
 
     A correction changes what is wrong and keeps every other claim of the memory: one that names a port and a
     recovery page, corrected for the port, still names the page (Codex review of the pilot, 2026-12-02). Every
-    correction that is not the user's own goes through this one rule (``Memory.may_supersede_checked``).
+    correction that is not the user's own goes through this one rule (``Memory.may_supersede_checked``), in
+    either direction: a conflict's "keep mine" asks it with the two memories' roles swapped.
 
-    With ``disputed``, the review's quote of what is wrong (the final pass), every hard detail (``lost_details``)
-    it does not quote must stay; significant words are not counted, since that correction may reword what it
-    keeps (review 2026-10-24, F-07b). Without a quote (an agent's ``remember(replaces=)``, a settled conflict,
-    maintenance), nothing says which detail is the correction, so the statement is compared word by word, in
-    order, as maintenance does (``_one_literal_change``): at most one of its words, small words aside, may be
-    removed or replaced, or one "not" added, and anything else may be added. Counting missing details instead
-    let two ports become one ("ports 1445 and 445" to "port 8443"), moved a port from one service to another,
-    and let the newer side of a conflict, worded on its own, drop the older side's other claims after a week
-    with no one looking (Codex review of this gate). Two sides worded apart are not settled this way: the
-    question stays open until someone says the whole memory again. Returns the words changed, in order.
+    The statement is compared word by word, in order. Anything may be added. Besides additions, a correction
+    makes one change: one word replaced by others ("1445" by "8443"), or one "not" added or removed. Removing
+    a word with nothing in its place drops a claim ("encrypts and compresses" to "encrypts"), and so does
+    replacing more than one word ("and compresses" by "daily"): a joining word such as "and" counts there,
+    since it joins two claims (Codex design review, 2026-12-02). Small words alone may change.
+
+    With ``disputed``, the review's quote of what is wrong (the final pass), the quote must be found in
+    ``before``: inside it anything may change, and outside it every word stays, with additions free (Codex
+    design review, 2026-12-02; earlier only names and numbers outside it were kept, review 2026-10-24 F-07b).
+    A quote not found there (or empty) does not show which part is wrong: the rule without one applies, and
+    every hard detail (``lost_details``) the quote's words do not name stays too, since the final pass's
+    corrections mostly reworded and lost them (review 2026-10-24, F-07b). Returns the words dropped or changed
+    beyond the one change, in order; empty when the correction keeps the rest.
     """
 
-    if disputed is not None:
-        quoted = " ".join(disputed.casefold().split())
-        return sorted(detail for detail in lost_details(before, after) if detail not in quoted)
     old, new = _compared_words(before), _compared_words(after)
-    changed = []
+    quoted = _quoted_span(old, _compared_words(disputed)) if disputed is not None else None
+    dropped: list[str] = []
+    changes: list[str] = []
     for tag, start, end, added_start, added_end in SequenceMatcher(a=old, b=new, autojunk=False).get_opcodes():
-        if tag in ("replace", "delete"):
-            changed += [word for word in old[start:end] if word not in _SMALL_WORDS]
-        if tag in ("replace", "insert"):
-            # An added "not" turns a claim around, wherever it goes.
-            changed += [word for word in new[added_start:added_end] if _POLARITY.fullmatch(word)]
-    return list(dict.fromkeys(changed)) if len(changed) > 1 else []
+        if tag == "equal":
+            continue
+        removed, added = old[start:end], new[added_start:added_end]
+        if quoted is not None:
+            # Outside the quote every word stays; a "not" added away from it is a change the quote did not name.
+            outside = [old[index] for index in range(start, end) if not quoted[0] <= index < quoted[1]]
+            dropped += [word for word in outside if word not in _SMALL_WORDS or _POLARITY.fullmatch(word)]
+            # Only a change made between quoted words may turn something around: at either edge of the quote, a
+            # "not" may belong to the words beside it ("nas01 nightly" to "nas02 not nightly", nas01 quoted), so
+            # it counts as a change the quote did not name (Codex implementation review, 2026-12-02).
+            inside = quoted[0] < start and (start < quoted[1] if start == end else end < quoted[1])
+            if not inside:
+                dropped += [word for word in added if _POLARITY.fullmatch(word)]
+            continue
+        flips = ([word for word in removed if _POLARITY.fullmatch(word)]
+                 + [word for word in added if _POLARITY.fullmatch(word)])
+        claims = [word for word in removed if (word not in _SMALL_WORDS or word in _JOINING_WORDS)
+                  and not _POLARITY.fullmatch(word)]
+        if tag == "insert":
+            changes += flips
+        elif tag == "delete":
+            dropped += claims   # nothing in their place: what they said is gone
+            changes += flips
+        elif len(claims) > 1:
+            dropped += claims
+            changes += flips
+        else:
+            changes += claims + flips
+    if disputed is not None and quoted is None:
+        named = " ".join(disputed.casefold().split())
+        dropped += sorted(detail for detail in lost_details(before, after) if detail not in named)
+    if dropped or len(changes) > 1:
+        return list(dict.fromkeys(dropped + changes))
+    return []
+
+
+def _quoted_span(words: list[str], quote: list[str]) -> tuple[int, int] | None:
+    """Where ``quote``'s words stand together in ``words`` (start, end), or None when they do not."""
+
+    if not quote:
+        return None
+    for start in range(len(words) - len(quote) + 1):
+        if words[start:start + len(quote)] == quote:
+            return start, start + len(quote)
+    return None
+
+
+# Small words that join two claims: replacing one along with a word drops a claim ("and compresses" to "daily").
+_JOINING_WORDS = frozenset({"and", "or", "but"})
 
 
 def _compared_words(text: str) -> list[str]:

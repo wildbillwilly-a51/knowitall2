@@ -31,6 +31,8 @@ MAX_FAILURES = 3
 FINAL_WAITING_SINCE = "final_waiting_since"
 # Not "lock", which earlier versions created and deleted: during an update, runs of the two never mix.
 LOCK_FILE = "run.lock"
+# What ``calls_since`` reports when the call reservations cannot be read: more than any allowance.
+BUDGET_UNKNOWN = 1_000_000
 CALL_HISTORY_DAYS = 7  # never discard calls inside an active 24-hour budget window by count
 MAINTENANCE_RESERVE = "maintenance-reserve"
 # A queue count made without the maintenance lease: shown by doctor, never part of the lease holder's trend.
@@ -416,10 +418,25 @@ class LearnerState:
         With ``origins``, only the calls that came from one of them.
         """
 
+        from . import budget
+
         count = 0
         # Calls the user started (kept apart, and written before 0.11 without an origin) are the user's.
         started = [{**call, "origin": "user"} for call in other_calls(self.path.parent) if isinstance(call, dict)]
-        for call in [*self.calls, *started]:
+        # Reservations made at the call boundary count too, each call once: one this state recorded (or the user's
+        # calls file) is counted from there; one it never recorded, because the run stopped before saving, from
+        # its reservation (``budget``; Codex design review, 2026-12-02).
+        recorded = {call.get("attempt") for call in [*self.calls, *started] if isinstance(call, dict)}
+        try:
+            reserved = [entry for entry in budget.counted(self.path.parent) if entry["attempt"] not in recorded]
+        except budget.Unreadable as exc:
+            # What was spent is unknown: every budget counts as spent, so no budgeted call is made until the
+            # reservations can be read again (Codex implementation review, 2026-12-02).
+            from .. import journal
+            journal.problem("budget", f"the record of model calls could not be read, so no budgeted call is made "
+                                      f"until it can: {exc}")
+            return BUDGET_UNKNOWN
+        for call in [*self.calls, *started, *reserved]:
             if origins is not None and call_origin(call) not in origins:
                 continue
             try:

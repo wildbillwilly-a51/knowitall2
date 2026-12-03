@@ -404,7 +404,9 @@ class QuestionFlowTests(CatalogTestCase):
         self.assertEqual("checking", review.stage(self.store, about["id"]))
 
     def test_an_unclear_conflict_goes_to_the_next_agent_and_then_is_settled_by_it(self) -> None:
-        older, newer, question = self.conflict()
+        # The newer memory says nothing the older does not, but the depth: keeping the older loses nothing.
+        older, newer, question = self.conflict(
+            newer_text="The Cisco access points reject the controller certificate at depth 1.")
         self.run_catalog(FakeEngine(review=[self.decide(question, "unsure", certain=False)]))
         self.assertEqual("checking", review.stage(self.store, question["id"]))
         [task] = self.store.tasks(kind="check")
@@ -483,8 +485,10 @@ class QuestionFlowTests(CatalogTestCase):
 
     def test_checks_nobody_does_are_settled_by_the_evidence_and_old_unreviewed_questions_reach_the_user(self) -> None:
         # 2026-10-13: of 20 checks handed to agents, none was done, and each went to the user in the end. What the
-        # evidence settles (observed against unverified) no longer waits for anyone.
-        older, newer, question = self.conflict()
+        # evidence settles (observed against unverified) no longer waits for anyone, when the memory it keeps
+        # says all the other does but the detail they disagree on.
+        older, newer, question = self.conflict(
+            newer_text="The Cisco access points reject the controller certificate at depth 1.")
         self.run_catalog(FakeEngine(review=[self.decide(question, "unsure", certain=False)]))
         for _ in range(10):   # one chat's searches no longer use a check up (2026-11-15): only its age ends it
             self.memory.briefing(project_path=self.project)

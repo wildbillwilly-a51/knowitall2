@@ -150,8 +150,15 @@ class MemoryTests(unittest.TestCase):
         # review of this gate, 2026-12-02).
         from knowitall2.learning.maintenance import correction_drops
 
-        self.assertEqual(["ports", "1445", "445"], correction_drops("The service listens on ports 1445 and 445.",
-                                                                    "The service listens on port 8443."))
+        self.assertEqual(["ports", "1445", "and", "445"], correction_drops("The service listens on ports 1445 and 445.",
+                                                                           "The service listens on port 8443."))
+        # Nothing in a word's place, or one word for several, drops a claim (Codex design review, 2026-12-02).
+        self.assertEqual(["and", "compresses"], correction_drops("Restic encrypts and compresses backups.",
+                                                                 "Restic encrypts backups."))
+        self.assertEqual(["and", "compresses"], correction_drops("Restic encrypts and compresses backups.",
+                                                                 "Restic encrypts daily backups."))
+        self.assertEqual([], correction_drops("Restic encrypts and compresses backups.",
+                                              "Restic encrypts and deduplicates backups."))
         self.assertTrue(correction_drops(
             "The main service listens on port 1445. The backup service listens on port 445.",
             "The main service listens on port 445 for the backup service."))
@@ -171,6 +178,23 @@ class MemoryTests(unittest.TestCase):
             older, part, actor="learner", operation="correct", disputed="port 1445 and its recovery page is /status"))
         self.assertEqual((False, Memory.DROPS_DETAILS), self.memory.may_supersede_checked(
             older, part, actor="learner", operation="correct", disputed="port 1445"))
+        # Outside the quote every word stays, not only names and numbers; a quote not in the memory names nothing.
+        self.assertEqual(["encrypts", "backups"], correction_drops("Restic encrypts backups on nas01 nightly.",
+                                                        "Restic backs up to nas02 nightly.", disputed="nas01"))
+        self.assertEqual([], correction_drops("Restic encrypts backups on nas01 nightly.",
+                                              "Restic encrypts backups on nas02 nightly.", disputed="nas01"))
+        # A "not" added at the quote's edge turns around what the quote did not name (Codex implementation review).
+        self.assertEqual(["not"], correction_drops("Restic backs up to nas01 nightly.",
+                                                   "Restic backs up to nas01 not nightly.", disputed="nas01"))
+        self.assertEqual(["not"], correction_drops("Restic backs up to nas01 nightly.",
+                                                   "Restic backs up to nas02 not nightly.", disputed="nas01"))
+        # Between quoted words, a "not" is what the quote disputes.
+        self.assertEqual([], correction_drops("The recovery page is enabled on nas01.",
+                                              "The recovery page is not enabled on nas01.", disputed="is enabled"))
+        self.assertEqual([], correction_drops("Restic backs up to nas01 nightly.",
+                                              "Restic backs up to nas02 nightly.", disputed="nas01"))
+        self.assertEqual(["1445", "and", "recovery", "page", "/status"], correction_drops(
+            older.text, part.text, disputed="port 1445 and the status page"))
         # The user's own choice, and a tool rule written again, are not held to it.
         self.assertEqual((True, ""), self.memory.may_supersede_checked(older, part, actor="user", operation="settle"))
         self.assertEqual((True, ""), self.memory.may_supersede_checked(older, part, actor="learner", operation="rule"))

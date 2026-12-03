@@ -611,9 +611,11 @@ def _lease(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, 
     def work(store: Store) -> dict[str, Any]:
         connection = handler.authenticated(store)
         if body.get("release"):
-            return {"released": exchange.release_lease(store, body.get("name"), connection["id"])}
+            return {"released": exchange.release_lease(store, body.get("name"), connection["id"],
+                                                       grant=body.get("grant"))}
         return exchange.take_lease(store, body.get("name"), connection["id"], seconds=body.get("seconds", 1800),
-                                   now=handler.server.clock())
+                                   now=handler.server.clock(), grant=body.get("grant"),
+                                   want_grant=body.get("want_grant") is True)
 
     _with_store(handler, work)
 

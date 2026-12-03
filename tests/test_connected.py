@@ -17,7 +17,7 @@ from knowitall2 import connected, journal, sync
 from knowitall2.memory import Memory
 from knowitall2.paths import database_path
 from knowitall2.remote import RemoteClient, RemoteError
-from knowitall2.server import accounts
+from knowitall2.server import accounts, exchange
 from knowitall2.server.web import KnowItAll2Server
 from knowitall2.store import Store
 
@@ -570,6 +570,50 @@ class SyncingTests(TwoComputers):
                         self.assertFalse(theirs)
                     self.assertFalse(connected.renew_maintenance_turn())
 
+    def test_a_turn_that_ran_out_and_was_taken_meanwhile_is_not_renewed(self) -> None:
+        # Codex design review, 2026-12-02: renewing quietly began a new turn after another computer's whole turn.
+        from datetime import datetime, timedelta, timezone
+
+        from knowitall2.server import iso
+
+        start = datetime.now(timezone.utc)
+        with mock.patch.dict(os.environ, {"KNOWITALL2_HOME": str(self.root / "a")}):
+            with connected.maintenance_turn() as mine:
+                self.assertTrue(mine)
+                self.server.clock = lambda: iso(start + timedelta(seconds=connected.LEASE_SECONDS + 60))
+                with mock.patch.dict(os.environ, {"KNOWITALL2_HOME": str(self.root / "b")}):
+                    with connected.maintenance_turn() as theirs:
+                        self.assertTrue(theirs)
+                self.assertFalse(connected.renew_maintenance_turn())
+                self.assertFalse(mine.still_ours())
+            # Nobody else took it: a turn that ran out is still this computer's to renew.
+            self.server.clock = lambda: iso(start + timedelta(seconds=3 * connected.LEASE_SECONDS))
+            with connected.maintenance_turn() as again:
+                self.server.clock = lambda: iso(start + timedelta(seconds=5 * connected.LEASE_SECONDS))
+                self.assertTrue(again.renew())
+
+    def test_a_turn_that_may_have_changed_the_memory_is_let_go_only_once_that_was_sent(self) -> None:
+        # Codex implementation review, 2026-12-02: an error after maintenance changed the memory (its state not
+        # saved, say) let the turn go before the changes reached the server.
+        with mock.patch.dict(os.environ, {"KNOWITALL2_HOME": str(self.root / "a")}):
+            with self.assertRaises(RuntimeError):
+                with connected.maintenance_turn() as mine:
+                    mine.working()
+                    raise RuntimeError("the learner state could not be saved")
+        with mock.patch.dict(os.environ, {"KNOWITALL2_HOME": str(self.root / "b")}):
+            with connected.maintenance_turn() as theirs:
+                self.assertFalse(theirs)   # kept until it runs out
+        # Sent and confirmed, the turn is let go at once.
+        self.server.clock = lambda: "2099-01-01T00:00:00Z"   # the kept turn ran out
+        with mock.patch.dict(os.environ, {"KNOWITALL2_HOME": str(self.root / "a")}):
+            with connected.maintenance_turn() as mine:
+                self.assertTrue(mine)
+                mine.working()
+                mine.published()
+        with mock.patch.dict(os.environ, {"KNOWITALL2_HOME": str(self.root / "b")}):
+            with connected.maintenance_turn() as theirs:
+                self.assertTrue(theirs)
+
     def test_a_store_error_during_a_sync_is_reported_and_the_next_sync_works(self) -> None:
         with self.on("a") as store:
             record_id = self.remember(store, "The build server is build-1.")
@@ -778,6 +822,87 @@ class NudgeTests(TwoComputers):
             self.remember(store, "The build server is build-1.")
             self.assertTrue(connected.nudge("codex", store=store, launcher=launcher, pull=False))
         self.assertEqual(launcher.call_count, 2)
+
+
+class DeletedReviewTests(TwoComputers):
+    def test_a_computer_that_missed_a_delete_drops_its_version_and_can_make_the_row_again(self) -> None:
+        # Codex design review, 2026-12-02: its version came from before the delete and must not bring it back.
+        key = "maintenance-failed:member:k-1:v"
+        self.connect("a")
+        self.connect("b")
+        with self.on("a") as store:
+            with store.transaction():
+                store.record_review(key, scope_key="maintenance:failed", outcome="failed", now=NOW)
+            self.assertIsNone(connected.sync_now(store).problem)
+        with self.on("b") as store:
+            self.assertIsNone(connected.sync_now(store).problem)
+            with store.transaction():
+                store.delete_review(key)   # its review completed
+            self.assertIsNone(connected.sync_now(store).problem)
+        with self.on("a") as store:
+            with store.transaction():
+                store.record_review(key, scope_key="maintenance:failed", outcome="failed", now="2026-12-02T10:00:00Z")
+            self.assertIsNone(connected.sync_now(store).problem)
+            self.assertIsNone(store.review(key))
+            self.assertEqual([], sync.pending_operations(store))
+        server = self.server.open()
+        try:
+            self.assertIsNone(sync.read_row(server.connection, sync.table_for("reviews"), key))
+        finally:
+            server.close()
+        # Made again after it knows of the delete, the row is a new version and is kept.
+        with self.on("a") as store:
+            with store.transaction():
+                store.record_review(key, scope_key="maintenance:failed", outcome="failed", now="2026-12-02T11:00:00Z")
+            self.assertIsNone(connected.sync_now(store).problem)
+        with self.on("b") as store:
+            connected.sync_now(store)
+            self.assertEqual("2026-12-02T11:00:00Z", store.review(key)["reviewed_at"])
+
+
+class LostReplyTests(TwoComputers):
+    def test_a_refusal_whose_reply_was_lost_deletes_the_row_when_sent_again(self) -> None:
+        # Codex implementation review, 2026-12-02: the push alone (no pull) applies the delete, the server's
+        # number for it, and the acknowledgement together.
+        key = "maintenance-failed:member:k-1:v"
+        self.connect("a")
+        self.connect("b")
+        with self.on("a") as store:
+            with store.transaction():
+                store.record_review(key, scope_key="maintenance:failed", outcome="failed", now=NOW)
+            connected.sync_now(store)
+        with self.on("b") as store:
+            connected.sync_now(store)
+            with store.transaction():
+                store.delete_review(key)
+            connected.sync_now(store)
+        with self.on("a") as store:
+            with store.transaction():
+                store.record_review(key, scope_key="maintenance:failed", outcome="failed", now="2026-12-02T10:00:00Z")
+            [operation] = sync.pending_operations(store)
+            server = self.server.open()
+            try:   # the server answered, and the answer never arrived
+                [lost] = exchange.apply_operations(server, self.connection_id("a"), [operation], now=NOW)
+                deleted = server.connection.execute(
+                    "SELECT MAX(seq) FROM changes WHERE tbl = 'reviews' AND key = ? AND op = 'delete'",
+                    (key,)).fetchone()[0]
+            finally:
+                server.close()
+            self.assertEqual(("kept_newer", True), (lost["result"], lost.get("deleted")))
+            remote = connected.client_for(connected.load(), None)
+            connected.push(store, remote, remote.hello().get("columns") or {})
+            self.assertIsNone(store.review(key))
+            self.assertEqual([], sync.pending_operations(store))
+            self.assertEqual(deleted, store.connection.execute(
+                "SELECT seq FROM sync_seen WHERE tbl = 'reviews' AND key = ?", (key,)).fetchone()[0])
+
+    def connection_id(self, computer: str) -> str:
+        store = self.server.open()
+        try:
+            return next(connection["id"] for connection in accounts.connections(store)
+                        if connection["name"].startswith(f"{computer} "))
+        finally:
+            store.close()
 
 
 class NewerServerTests(unittest.TestCase):

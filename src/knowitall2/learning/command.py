@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from contextlib import contextmanager
 import re
 import sqlite3
 import sys
@@ -13,10 +12,11 @@ import uuid
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .. import commands as shell_commands
 from .. import journal
+from ..sync import pending_operations
 from ..connected import is_connected, maintenance_turn, renew_maintenance_turn, share_quietly
 from ..memory import Memory
 from ..paths import database_path
@@ -208,34 +208,44 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
                             if entry.get("pending_reviews") or int(entry.get("offset", 0)) > int(entry.get("settled", 0))}
         confirm_stale(Memory(store, agent=LEARNER_AGENT, record_events=False), now=datetime.now(timezone.utc),
                       exclude_sessions=pending_sessions)
-        expired = retire_old_status(Memory(store, agent=MAINTENANCE_AGENT)) if settings.maintenance_calls_per_day else 0
         reconcile_questions(store)
         upkeep = filing = None
+        expired = 0
         # Upkeep runs on the primary engine, or on the other one when the primary cannot run now.
         worker = _upkeep_engine(engines, extractor)
-        if not report.blocked and worker is not None:
-            synced = sync_usable(share_quietly(store))
-            if not synced:
-                # Shared upkeep decides from what other computers changed: on a store that failed to sync it
-                # could review stale versions and report stale health. It waits for the next good sync.
-                print("The sync before tidying up failed; tidying up is left for later.")
-            with maintenance_turn() if synced else _no_turn() as ours:
-                if ours:
+        upkeep_possible = not report.blocked and worker is not None
+        if upkeep_possible or settings.maintenance_calls_per_day:
+            # The turn first, then a whole sync, then anything decided from the shared memory: what another
+            # computer changed in its turn is here before this one plans, expires a status or reports health
+            # (Codex design review, 2026-12-02). A store that did not sync waits for the next good sync.
+            with maintenance_turn() as ours:
+                synced = bool(ours) and sync_usable(share_quietly(store))
+                if ours and not synced:
+                    print("The sync before tidying up failed; tidying up is left for later.")
+                if synced:
+                    still_ours = _turn_check(ours)
+                    _turn_call(ours, "working")
+                    if settings.maintenance_calls_per_day:
+                        # Only the turn's holder expires statuses, each checked again as it goes.
+                        expired = retire_old_status(Memory(store, agent=MAINTENANCE_AGENT), still_ours=still_ours)
                     # Maintenance, the catalog, and noting commands follow learning, each with its own calls a day:
                     # learning from the user's work used up the daily limit, and maintenance made none in 13 days
                     # (2026-10-11).
-                    if settings.maintenance_calls_per_day:
+                    if settings.maintenance_calls_per_day and upkeep_possible:
                         moments.set_now({"since": moments.now_iso(), "doing": "tidying up memories"})
                         upkeep = maintain(
                             memory=Memory(store, agent=MAINTENANCE_AGENT), reviewer=EngineReviewer(worker),
                             state=state, budget=_upkeep_budget(settings, state, "maintenance"), dry_run=False, run=run,
+                            still_ours=still_ours,
                         )
                         upkeep.budget_left = _upkeep_budget(settings, state, "maintenance")
                         print(upkeep.describe(dry_run=False))
                         # Published while the lease is still held: only the lease holder speaks for health.
-                        _note_maintenance_pressure(store, upkeep, ordinary_left=upkeep.budget_left)
+                        if not upkeep.turn_lost:
+                            _note_maintenance_pressure(store, upkeep, ordinary_left=upkeep.budget_left)
                     # Maintenance can take long: hold the turn again for the catalogue, or leave it for later.
-                    if (upkeep is None or not upkeep.blocked) and renew_maintenance_turn():
+                    if (upkeep_possible and (upkeep is None or not (upkeep.blocked or upkeep.turn_lost))
+                            and renew_maintenance_turn()):
                         moments.set_now({"since": moments.now_iso(), "doing": "filing memories under systems"})
                         filing = run_catalog(
                             memory=Memory(store, agent=CATALOG_AGENT), engine=worker, state=state, run=run,
@@ -249,7 +259,11 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
                             if not tagging.blocked:
                                 write_waiting_rules(store, worker, state=state, run=run, budget=min(
                                     RULE_CALLS_PER_RUN, _upkeep_budget(settings, state, "commands")))
-                elif synced:
+                    # What this turn changed goes to the server while the turn is still this computer's, so the next
+                    # holder plans from it. Unconfirmed, the turn is not let go: it runs out on its own while the
+                    # ordinary syncs send it (Codex implementation review, 2026-12-02).
+                    _publish_under(ours, still_ours, store)
+                elif not ours:
                     print("Another computer sharing this memory is tidying it up, or the server cannot be "
                           "reached; tidying up is left for later.")
         if not report.blocked:
@@ -277,17 +291,40 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
         store.close()
 
 
-@contextmanager
-def _no_turn():
-    yield False
+def _publish_under(turn: Any, still_ours: Callable[[], bool], store: Store) -> None:
+    """Send what the turn changed while it is still this computer's; let the turn go only when nothing of it is
+    left to send. Otherwise it is kept until it runs out (``connected.Turn``)."""
+
+    if (still_ours() and sync_usable(share_quietly(store))
+            and not (is_connected() and pending_operations(store, limit=1))):
+        _turn_call(turn, "published")
+        return
+    _turn_call(turn, "hold_until_it_runs_out")
+    journal.problem("maintenance", "what tidying up changed was not confirmed on the server before its turn "
+                                   "ended; the turn is kept until it runs out, and the next sync sends it")
+
+
+def _turn_call(turn: Any, name: str) -> None:
+    step = getattr(turn, name, None)
+    if callable(step):
+        step()
+
+
+def _turn_check(turn: Any) -> Callable[[], bool]:
+    """What a step asks before it calls a model or changes the memory: whether the turn is still this computer's
+    (``connected.Turn.still_ours``)."""
+
+    check = getattr(turn, "still_ours", None)
+    return check if callable(check) else (lambda: bool(turn))
 
 
 def sync_usable(result: Any) -> bool:
     """Whether shared upkeep may work from this store now: always when not connected; when connected, only
-    after a sync that reported no problem (``share_quietly`` returns None when it failed outright)."""
+    after a sync that ran here and reported no problem (``share_quietly`` returns None when it failed outright;
+    a sync skipped because another was running may not have brought what came last)."""
     if not is_connected():
         return True
-    return result is not None and not getattr(result, "problem", None)
+    return result is not None and not getattr(result, "problem", None) and not getattr(result, "skipped", False)
 
 
 def _note_learning_backlog(state: LearnerState, settings: LearnerSettings, *, blocked: bool) -> None:
@@ -996,12 +1033,14 @@ def _maintain_once(reviewer, state, settings: LearnerSettings, *, dry_run: bool,
                       "try again later.")
                 return 0
             return _maintain_now(reviewer, state, settings, dry_run=False,
-                                 within_daily_limit=within_daily_limit, reserve=reserve)
+                                 within_daily_limit=within_daily_limit, reserve=reserve,
+                                 still_ours=_turn_check(ours), turn=ours)
     return _maintain_now(reviewer, state, settings, dry_run=True)
 
 
 def _maintain_now(reviewer, state, settings: LearnerSettings, *, dry_run: bool,
-                  within_daily_limit: bool = False, reserve: bool = False) -> int:
+                  within_daily_limit: bool = False, reserve: bool = False,
+                  still_ours: Callable[[], bool] | None = None, turn: Any = None) -> int:
     origin = MAINTENANCE_RESERVE if reserve else ("maintenance" if within_daily_limit else "user")
     budget = 0 if state is None else settings.max_calls_per_run
     if reserve and state is not None:
@@ -1020,10 +1059,12 @@ def _maintain_now(reviewer, state, settings: LearnerSettings, *, dry_run: bool,
             print("The sync before maintenance failed. No review calls were started; try again later.")
             return 0
         run = None if dry_run else new_run_id()
+        if not dry_run:
+            _turn_call(turn, "working")
         with ledger.context(mode="user", trigger="maintain command"):
             report = maintain(
                 memory=Memory(store, agent=MAINTENANCE_AGENT), reviewer=reviewer, state=state, budget=budget,
-                dry_run=dry_run, run=run, origin=origin,
+                dry_run=dry_run, run=run, origin=origin, still_ours=still_ours,
             )
         if run is not None:
             if within_daily_limit:
@@ -1039,9 +1080,9 @@ def _maintain_now(reviewer, state, settings: LearnerSettings, *, dry_run: bool,
                            details=maintenance_details(report))
             if report.blocked:
                 journal.problem("maintenance", f"maintenance stopped: {report.blocked}")
-            if settings.maintenance_calls_per_day:
+            if settings.maintenance_calls_per_day and not report.turn_lost:
                 _note_maintenance_pressure(store, report, ordinary_left=_upkeep_budget(settings, state, "maintenance"))
-            share_quietly(store)
+            _publish_under(turn, still_ours or (lambda: True), store)
     finally:
         store.close()
     print(report.describe(dry_run=dry_run))
@@ -1199,8 +1240,10 @@ def _documents(arguments: argparse.Namespace, settings: LearnerSettings) -> int:
             if total:
                 # File what was learned, so "What it knows" and briefings show it by system.
                 run = new_run_id()
+                # The user's own run: its filing is charged as the user's calls, not the background catalog's
+                # daily allowance (Codex implementation review, 2026-12-02).
                 filing = run_catalog(memory=Memory(store, agent=CATALOG_AGENT), engine=extractor, state=state,
-                                     run=run, budget=min(10, max(1, total // 2)))
+                                     run=run, budget=min(10, max(1, total // 2)), origin="user")
                 if filing.calls:
                     journal.record(store, "catalog", filing.describe(), outcome="stopped" if filing.blocked else "ok",
                                    agent=CATALOG_AGENT, run=run, details=filing.details())

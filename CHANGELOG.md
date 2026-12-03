@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.12.16 (2026-12-03)
+
+- **Corrections keep every claim, whoever makes them.** A correction made
+  without your own words may add details, swap one word, or add or remove one
+  "not", but it may not leave a claim out: "encrypts and compresses backups"
+  can no longer become "encrypts backups". Keeping the older memory in a
+  disagreement follows the same rule. When it refuses, both memories stay and
+  the question asks for the whole corrected memory. Disagreements are now
+  shown with both memories in full, on the command line and in chats.
+- **Deleted review records stay deleted.** The server remembers each delete,
+  so a computer sending from an older copy can no longer bring one back.
+- **Maintenance holds its turn from start to finish.** It takes the turn
+  before it syncs, checks the turn is still its own before each model call
+  and each change, and lets it go only once its changes have reached the
+  server; otherwise the turn runs out on its own. Only the computer that took
+  a turn can renew or end it. A confirmation of a status always wins over its
+  automatic expiry.
+- **The review budget survives a crash.** Each background model call reserves
+  its place in the budget before it starts, and if the budget cannot be read,
+  nothing that spends it runs until it can. Filing during `learn --documents`
+  counts as your own work.
+
 ## 0.12.15 (2026-12-02)
 
 - **A correction keeps what it does not correct.** When an agent saves a
