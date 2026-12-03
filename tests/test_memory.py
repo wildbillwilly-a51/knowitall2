@@ -173,6 +173,65 @@ class MemoryTests(unittest.TestCase):
             "The service listens on port 1445 and the recovery page is enabled.",
             "The service listens on port 445 and the recovery page is not enabled."))
         self.assertEqual([], correction_drops("The recovery page is enabled.", "The recovery page is not enabled."))
+        # A time word goes with its "not": "not deployed yet" to "deployed" is one change (2026-12-03: the rule
+        # refused every such status correction).
+        for before, after in (("The fix is not deployed yet.", "The fix is deployed."),
+                              ("The backup job is no longer running on nas01.", "The backup job is running on nas01."),
+                              ("Port 8443 is not open anymore.", "Port 8443 is open."),
+                              ("The fix is still not deployed.", "The fix is deployed."),
+                              ("A granted turn has not been observed live yet.",
+                               "A granted turn was observed live: the sweep took it at 19:09."),
+                              ("The fix is deployed.", "The fix is not deployed yet.")):
+            with self.subTest(before):
+                self.assertEqual([], correction_drops(before, after))
+        # Without a "not" turned around, or away from it, a time word is a word like any other.
+        self.assertEqual(["yet"], correction_drops("The fix is not deployed yet.", "The fix is not deployed."))
+        self.assertEqual(["longer"], correction_drops("The job uses a longer timeout.", "The job uses a timeout."))
+        self.assertEqual(["still", "not"], correction_drops(
+            "The fix is not deployed and nas01 still runs the old build.",
+            "The fix is deployed and nas01 runs the old build."))
+        self.assertEqual(["yet", "not"], correction_drops("The fix is not deployed. The page is yet to load.",
+                                                          "The fix is deployed. The page is to load."))
+        # Each time word goes with the "not" it qualifies, in its phrase (Codex review, 2026-12-03).
+        self.assertEqual(["still", "not"], correction_drops("X is not cached while Y still runs.",
+                                                            "X is cached while Y runs."))
+        self.assertEqual(["longer", "not"], correction_drops("The job is not using the longer timeout.",
+                                                             "The job is using the timeout."))
+        self.assertEqual(["yet", "not"], correction_drops("The cache is not warm yet. Replication is not healthy.",
+                                                          "The cache is not warm. Replication is healthy."))
+        self.assertTrue(correction_drops("The cache is not warm yet. Replication is not healthy.",
+                                         "The cache is not warm. Replication is healthy.",
+                                         disputed="Replication is not healthy"))
+        self.assertEqual([], correction_drops("The fix is not deployed yet on nas01.", "The fix is deployed on nas01."))
+        # Where it is unclear what the time word qualifies, it counts (Codex review, 2026-12-03).
+        for before, after, disputed in (
+                ("Hold the device still. Not all LEDs are on.", "Hold the device. All LEDs are on.", None),
+                ("Hold the device still. Not all LEDs are on.", "Hold the device. All LEDs are on.",
+                 "Not all LEDs are on"),
+                ("No longer cable fits.", "A cable fits.", None),
+                ("The fan is still\nNot all power rails are live", "The fan is spinning\nAll power rails are live",
+                 "Not all power rails are live"),
+                ("The fan is still\nNot all power rails are live", "The fan is spinning\nAll power rails are live",
+                 None),
+                ("The motor is still (not all power rails are live).",
+                 "The motor is spinning (all power rails are live).", "not all power rails are live"),
+                ("The motor is still (not all power rails are live).",
+                 "The motor is spinning (all power rails are live).", None),
+                ("The motor is still - not all power rails are live.",
+                 "The motor is spinning - all power rails are live.", None),
+                ('The motor is still "not all power rails are live".',
+                 'The motor is spinning "all power rails are live".', None),
+                ("The monitor cannot report which jobs have yet to finish.",
+                 "The monitor can report which jobs have to finish.", None),
+                ("The monitor cannot finish yet to be safe.", "The monitor can finish to be safe.", None)):
+            with self.subTest(before, disputed=disputed):
+                self.assertTrue(correction_drops(before, after, disputed=disputed))
+        self.assertEqual([], correction_drops("The fix is still not deployed on nas01.", "The fix is deployed on nas01."))
+        # Still one change: a time word does not make room for another.
+        self.assertEqual(["1445", "not"], correction_drops("Port 1445 is not open yet.", "Port 445 is open."))
+        # With a quote, the time word goes with a "not" inside it.
+        self.assertEqual([], correction_drops("The fix is not deployed yet on nas01.", "The fix is deployed on nas01.",
+                                              disputed="not deployed"))
         # The final pass's quote of what is wrong lets that much change, and no more.
         self.assertEqual((True, ""), self.memory.may_supersede_checked(
             older, part, actor="learner", operation="correct", disputed="port 1445 and its recovery page is /status"))

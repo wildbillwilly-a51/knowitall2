@@ -1596,7 +1596,10 @@ def correction_drops(before: str, after: str, *, disputed: str | None = None) ->
     makes one change: one word replaced by others ("1445" by "8443"), or one "not" added or removed. Removing
     a word with nothing in its place drops a claim ("encrypts and compresses" to "encrypts"), and so does
     replacing more than one word ("and compresses" by "daily"): a joining word such as "and" counts there,
-    since it joins two claims (Codex design review, 2026-12-02). Small words alone may change.
+    since it joins two claims (Codex design review, 2026-12-02). Small words alone may change. A time word in
+    its phrase with a "not" the correction removes or replaces ("not deployed yet", "no longer", "not open
+    anymore", "still not": ``_negation_companions``) goes with that "not" as one change ("not deployed yet" to
+    "deployed", 2026-12-03); with a quote, only when that "not" is inside it.
 
     With ``disputed``, the review's quote of what is wrong (the final pass), the quote must be found in
     ``before``: inside it anything may change, and outside it every word stays, with additions free (Codex
@@ -1609,15 +1612,21 @@ def correction_drops(before: str, after: str, *, disputed: str | None = None) ->
 
     old, new = _compared_words(before), _compared_words(after)
     quoted = _quoted_span(old, _compared_words(disputed)) if disputed is not None else None
+    opcodes = SequenceMatcher(a=old, b=new, autojunk=False).get_opcodes()
+    companions = _negation_companions(
+        before, {index for tag, start, end, _, _ in opcodes if tag != "equal" for index in range(start, end)})
+    if quoted is not None:
+        companions = {index: negator for index, negator in companions.items() if quoted[0] <= negator < quoted[1]}
     dropped: list[str] = []
     changes: list[str] = []
-    for tag, start, end, added_start, added_end in SequenceMatcher(a=old, b=new, autojunk=False).get_opcodes():
+    for tag, start, end, added_start, added_end in opcodes:
         if tag == "equal":
             continue
         removed, added = old[start:end], new[added_start:added_end]
         if quoted is not None:
             # Outside the quote every word stays; a "not" added away from it is a change the quote did not name.
-            outside = [old[index] for index in range(start, end) if not quoted[0] <= index < quoted[1]]
+            outside = [old[index] for index in range(start, end)
+                       if not quoted[0] <= index < quoted[1] and index not in companions]
             dropped += [word for word in outside if word not in _SMALL_WORDS or _POLARITY.fullmatch(word)]
             # Only a change made between quoted words may turn something around: at either edge of the quote, a
             # "not" may belong to the words beside it ("nas01 nightly" to "nas02 not nightly", nas01 quoted), so
@@ -1628,8 +1637,9 @@ def correction_drops(before: str, after: str, *, disputed: str | None = None) ->
             continue
         flips = ([word for word in removed if _POLARITY.fullmatch(word)]
                  + [word for word in added if _POLARITY.fullmatch(word)])
-        claims = [word for word in removed if (word not in _SMALL_WORDS or word in _JOINING_WORDS)
-                  and not _POLARITY.fullmatch(word)]
+        claims = [old[index] for index in range(start, end)
+                  if (old[index] not in _SMALL_WORDS or old[index] in _JOINING_WORDS)
+                  and not _POLARITY.fullmatch(old[index]) and index not in companions]
         if tag == "insert":
             changes += flips
         elif tag == "delete":
@@ -1661,6 +1671,68 @@ def _quoted_span(words: list[str], quote: list[str]) -> tuple[int, int] | None:
 
 # Small words that join two claims: replacing one along with a word drops a claim ("and compresses" to "daily").
 _JOINING_WORDS = frozenset({"and", "or", "but"})
+
+# Time words that say only when a "not" holds, each in its own phrase: "no longer", "still not", and "not ...
+# yet" or "not ... anymore" in the same clause. Anywhere else they are words like any other ("the longer
+# timeout", "Y still runs", "No longer cable fits", "jobs have yet to finish"): where it is unclear what one
+# qualifies, it counts (Codex review, 2026-12-03). A clause ends at a punctuation mark or a word that starts
+# another one, a relative one included ("cannot report which jobs have yet to finish").
+_CLAUSE_WORDS = frozenset({"and", "or", "but", "while", "whereas", "although", "though", "because", "unless",
+                           "which", "that", "who", "whom", "whose", "where", "when", "if", "whether"})
+
+
+def _negation_companions(before: str, changed: set[int]) -> dict[int, int]:
+    """Time words of ``before`` (positions in its compared words) that go with a "not" the correction changes
+    (``changed``: positions the correction removes or replaces), each mapped to that "not"'s position.
+
+    A time word goes with the "not" it qualifies, not with any "not": "The cache is not warm yet. Replication is
+    not healthy." corrected for replication keeps "yet" (Codex review, 2026-12-03)."""
+
+    words: list[str] = []
+    clauses: list[int] = []
+    clause = 0
+    # Every boundary the word comparison discards ends a clause: a line break, and any mark at a word's edge,
+    # an opening or closing bracket or quote and a dash included ("The motor is still (not all rails are
+    # live)": Codex review, 2026-12-03). Pairing never crosses one.
+    for token in (token for line in before.splitlines() for token in [""] + line.split()):
+        if not token:
+            clause += 1
+            continue
+        word = token.strip(".,;:!?()[]{}\"'").casefold()
+        if word in _CLAUSE_WORDS or not token[0].isalnum() or not any(mark.isalnum() for mark in token):
+            clause += 1
+        if word:
+            words.append(word)
+            clauses.append(clause)
+        if not token[-1].isalnum():
+            clause += 1
+
+    if words != _compared_words(before):   # positions must be the comparison's; never seen, but then none pair
+        return {}
+
+    def negator(index: int) -> bool:
+        return 0 <= index < len(words) and index in changed and bool(_POLARITY.fullmatch(words[index]))
+
+    companions: dict[int, int] = {}
+    for index, word in enumerate(words):
+        if (word == "longer" and index > 1 and words[index - 1] == "no" and negator(index - 1)
+                and clauses[index - 2] == clauses[index - 1] == clauses[index]):
+            # "is no longer running"; at the start of a clause "no longer" may describe a thing ("No longer
+            # cable fits").
+            companions[index] = index - 1
+        elif word == "still" and negator(index + 1) and clauses[index + 1] == clauses[index]:
+            companions[index] = index + 1
+        elif word == "anymore" or (word == "yet" and (index + 1 == len(words) or words[index + 1] != "to")):
+            # "have yet to finish" says something of its own.
+            # The nearest "not" before it in its clause, if the correction changes that one.
+            for other in range(index - 1, -1, -1):
+                if clauses[other] != clauses[index]:
+                    break
+                if _POLARITY.fullmatch(words[other]):
+                    if negator(other):
+                        companions[index] = other
+                    break
+    return companions
 
 
 def _compared_words(text: str) -> list[str]:

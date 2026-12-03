@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.12.17 (2026-12-03)
+
+- **A status correction that removes "not yet" is one change.** "The fix is
+  not deployed yet" can now be corrected to "The fix is deployed", and the
+  same for "no longer", "not ... anymore" and "still not". Before, the time
+  word counted as a second change and the correction was refused, so agents
+  forgot the old memory and saved a new one, losing the link between them.
+  A time word goes with its "not" only in its usual phrase and in the same
+  clause; anywhere else ("the longer timeout", "Y still runs") it still
+  counts as a detail the correction must keep.
+
 ## 0.12.16 (2026-12-03)
 
 - **Corrections keep every claim, whoever makes them.** A correction made
