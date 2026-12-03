@@ -74,7 +74,7 @@ in your home folder, and sets it up for the agents you choose. Afterwards:
   unverified.
 - Learning from your work (after a commit, at a session's end, or when you ask)
   happens right away, with no daily limit. Background learning (sessions
-  that went quiet, catching up) uses at most 10 calls per run and 60 per day
+  that went quiet, catching up) uses at most 10 calls per run and 100 per day
   by default, counting the calls your work used.
 
 ## What to try

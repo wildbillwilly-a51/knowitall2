@@ -290,6 +290,30 @@ class BackendChoiceTests(unittest.TestCase):
             save_settings(LearnerSettings(enabled=True, backend="codex-cli", model="astra"))
             self.assertIsNone(adopt_current_model())
 
+    def test_an_update_moves_the_former_default_daily_limit_and_keeps_a_chosen_one(self) -> None:
+        # 2026-12-03: the default went from 60 to 100 calls a day; an install still at 60 moves once.
+        from knowitall2.app import api
+        from knowitall2.learning.command import adopt_current_daily_limit
+
+        self.assertEqual(100, LearnerSettings().max_calls_per_day)
+        save_settings(LearnerSettings(enabled=True, max_calls_per_day=60))
+        self.assertEqual(100, adopt_current_daily_limit())
+        self.assertEqual(100, load_settings().max_calls_per_day)
+        self.assertIsNone(adopt_current_daily_limit())
+        save_settings(LearnerSettings(enabled=True, max_calls_per_day=40))
+        self.assertIsNone(adopt_current_daily_limit())   # not a former default
+        # Set in the app, even back to 60, the limit stays the user's.
+        save_settings(LearnerSettings(enabled=True, max_calls_per_day=100))
+        api.learning_settings({}, {"max_calls_per_day": 60}, None)
+        self.assertEqual((60, True), (load_settings().max_calls_per_day, load_settings().daily_limit_chosen))
+        self.assertIsNone(adopt_current_daily_limit())
+        self.assertEqual(60, load_settings().max_calls_per_day)
+        # Another setting saved in the app does not mark the limit chosen.
+        save_settings(LearnerSettings(enabled=True, max_calls_per_day=60))
+        api.learning_settings({}, {"max_calls_per_day": 60, "settle_minutes": 120}, None)
+        self.assertFalse(load_settings().daily_limit_chosen)
+        self.assertEqual(100, adopt_current_daily_limit())
+
     def test_a_model_the_user_chose_is_left_alone_by_an_update(self) -> None:
         # Review 2026-10-24, F-33: Haiku, or Codex's fast model, chosen on purpose was moved by every update.
         from knowitall2.app import api

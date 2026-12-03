@@ -552,6 +552,11 @@ def _run_agent_command(arguments: argparse.Namespace) -> int:
         _write_update_script()
         if not arguments.no_app_shortcut:
             app_changes = _install_app_shortcut()
+    if arguments.user_home is None:
+        from .learning.wakeup import reconcile
+
+        if wakeup := reconcile():
+            app_changes.append(wakeup)
     lines = [f"KnowItAll2 {verb} for {adapter.display_name}:"]
     if changes or app_changes:
         lines.extend(f"- {change}" for change in [*changes, *app_changes])

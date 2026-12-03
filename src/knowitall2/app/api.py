@@ -356,6 +356,8 @@ def learning_settings(query, body, match) -> dict[str, Any]:
             if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
                 raise MemoryInputError(f"{name.replace('_', ' ')} must be a whole number from {low} to {high}.")
             setattr(settings, name, value)
+    if settings.max_calls_per_day != before["max_calls_per_day"]:
+        settings.daily_limit_chosen = True   # an update leaves a limit the user set as it is
     backend = body.get("backend")
     if backend is not None and backend not in BACKENDS:
         raise MemoryInputError(f"Unknown engine {backend!r}.")

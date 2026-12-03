@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.12.18 (2026-12-03)
+
+- **Learning starts on its own on Windows.** With learning on, setup and
+  updates register one Windows task for your profile that checks at sign-in
+  and every ten minutes whether learning should run. Before, learning started
+  only when a chat began or from the app, so chats could wait hours after the
+  budget had room again. The usual limits still apply: one run at a time, at
+  least 30 minutes between automatic starts, and the daily allowance. Turning
+  learning off, or removing KnowItAll2 from the last agent, removes the task.
+  Doctor shows when it last checked. Other systems are unchanged.
+- **Finished chats are reviewed sooner.** The daily allowance for reviewing
+  finished chats is now 100 calls instead of 60; it was used up every day,
+  leaving chats waiting about two days. It is a ceiling: calls are made only
+  for chats that wait. An update moves an install still at 60 to 100 and
+  leaves a limit you set in the app as it is.
+
 ## 0.12.17 (2026-12-03)
 
 - **A status correction that removes "not yet" is one change.** "The fix is

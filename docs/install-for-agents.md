@@ -31,6 +31,15 @@ this computer.
 
 This version supports Windows 10 and 11, and Linux.
 
+On Windows, an installed profile with learning enabled uses one Windows task
+for background learning, shared by all its configured agents. It checks at
+sign-in and every ten minutes while the account is signed in. The learner
+uses its ordinary start interval and call allowances. Setup, updates and
+the Learning switch maintain the task. Turning learning off or uninstalling
+the last agent removes it. Doctor shows the task's latest check and reports
+registration or launch problems. Linux starts learning through the agents'
+hooks and the app.
+
 Windows (PowerShell):
 
 ```powershell

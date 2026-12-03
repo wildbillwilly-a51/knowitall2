@@ -240,6 +240,7 @@ def finish(*, previous: str, unchanged: bool, codex_running=None) -> int:
     from .agents.codex import hooks_unavailable
     from .app import shortcut
     from .doctor import run_checks
+    from .learning.wakeup import reconcile as reconcile_learning_wakeup
 
     running = codex_running if codex_running is not None else is_codex_running
     # The version last set up on this computer tells what is new, even when the
@@ -307,6 +308,11 @@ def finish(*, previous: str, unchanged: bool, codex_running=None) -> int:
         write_launcher()
     except Exception as exc:
         lines.append(f"- The app's shortcut could not be refreshed: {exc}")
+    try:
+        if wakeup := reconcile_learning_wakeup():
+            lines.append(f"- {wakeup}")
+    except Exception as exc:
+        lines.append(f"- The Windows learning wakeup could not be refreshed: {exc}")
     if not unchanged:
         try:
             from .learning.command import adopt_current_model
@@ -318,6 +324,17 @@ def finish(*, previous: str, unchanged: bool, codex_running=None) -> int:
         if moved:
             lines.append(f"- Learning: now uses {moved}, which learns more, and more accurately. You can choose "
                          "another model in the app, under Learning.")
+        try:
+            from .learning.command import adopt_current_daily_limit
+
+            limit = adopt_current_daily_limit()
+        except Exception as exc:
+            limit = None
+            journal.problem("update", f"the learning limit could not be updated: {exc}")
+        if limit:
+            lines.append(f"- Learning: finished chats may now use up to {limit} calls a day, so they are reviewed "
+                         "sooner; calls are made only for chats that wait. You can change it in the app, under "
+                         "Learning.")
         try:
             from .learning import catchup
             from .paths import database_path

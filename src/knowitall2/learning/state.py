@@ -27,6 +27,8 @@ CLAUDE_MODEL = "sonnet"
 # Earlier defaults, moved to the current one by an update, unless the user chose the model
 # (``LearnerSettings.model_chosen``).
 FORMER_CLAUDE_MODELS = ("haiku",)
+# Daily limits that came as the default before; an update moves an install still at one to today's default.
+FORMER_DAILY_LIMITS = (60,)
 MAX_FAILURES = 3
 FINAL_WAITING_SINCE = "final_waiting_since"
 # Not "lock", which earlier versions created and deleted: during an update, runs of the two never mix.
@@ -51,7 +53,12 @@ class LearnerSettings:
     # F-33). Off for a model that came as a default; a choice made before 0.12.0 kept no such mark.
     model_chosen: bool = False
     max_calls_per_run: int = 10
-    max_calls_per_day: int = 60
+    # Final reviews of settled chats used all 60 calls every day at about five calls a chat, so the oldest waited
+    # about two days (the primary workstation, 2026-11-30 to 2026-12-03); 100 leaves room to catch up. A ceiling only: calls
+    # are made for chats that wait.
+    max_calls_per_day: int = 100
+    # The user set the daily limit (in the app), so an update leaves it as it is, like ``model_chosen``.
+    daily_limit_chosen: bool = False
     # How long a chat stays quiet before its final pass, when a stretch has settled (90 minutes lost none of the
     # moments another chat needed what the quick pass had learned, 2026-10-13).
     settle_minutes: int = 90
@@ -77,7 +84,7 @@ class LearnerSettings:
 
 # Settings checked by type, whatever the file says: a hand-edited "false" must not turn routing on.
 STRICT_SETTINGS = ("route_by_source", "claude_model", "codex_model", "codex_effort", "codex_qualified",
-                   "maintenance_reserve_owner")
+                   "maintenance_reserve_owner", "daily_limit_chosen")
 
 
 # Where a model call came from: learning from the user's work and its filing ("work"), background learning, the

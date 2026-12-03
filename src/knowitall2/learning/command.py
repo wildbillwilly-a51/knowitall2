@@ -43,7 +43,7 @@ from .learner import LEARNER_AGENT, SET_ASIDE_DAYS, SETTLED, SETTLED_EVENT_INDEX
 from .maintenance import MAINTENANCE_AGENT, EngineReviewer, MaintenanceReport, maintain, pressure_issues, retire_old_status
 from .settle import confirm_stale
 from .state import (
-    CLAUDE_MODEL, FORMER_CLAUDE_MODELS, MAINTENANCE_RESERVE, OBSERVATION_ONLY, LearnerSettings, LearnerState,
+    CLAUDE_MODEL, FORMER_CLAUDE_MODELS, FORMER_DAILY_LIMITS, MAINTENANCE_RESERVE, OBSERVATION_ONLY, LearnerSettings, LearnerState,
     LockBusy, RunLock,
     day_ago, learner_lock, load_settings, maintenance_reserve_left, save_settings, source_held, upkeep_allowance,
 )
@@ -899,6 +899,24 @@ def adopt_current_model() -> str | None:
     return settings.model
 
 
+def adopt_current_daily_limit() -> int | None:
+    """Move learning's daily limit off a former default, after an update; returns the new limit, if moved.
+
+    A limit the user set stays (``daily_limit_chosen``); only one still at an earlier default moves.
+    """
+
+    settings = load_settings()
+    current = LearnerSettings().max_calls_per_day
+    if settings.daily_limit_chosen or settings.max_calls_per_day not in FORMER_DAILY_LIMITS \
+            or settings.max_calls_per_day == current:
+        return None
+    before, settings.max_calls_per_day = settings.max_calls_per_day, current
+    save_settings(settings)
+    journal.record_standalone("settings", f"Learning limits changed: max calls per day {before} to {current} by "
+                                          "the update", outcome="limits", agent="update")
+    return current
+
+
 def _is_codex_light(executable, model: str) -> bool:
     """Whether Codex describes ``model`` as its fast model: the former automatic choice."""
 
@@ -934,11 +952,11 @@ def _set_learning(settings: LearnerSettings, arguments: argparse.Namespace) -> i
     """Record the user's consent (or its withdrawal), the engine, and the model."""
 
     if arguments.disable:
-        configure_learning(settings, enable=False, agent="cli")
+        configure_learning(settings, enable=False, agent="cli", report_wakeup=print)
         print("Learning is off.")
         return 0
     executable = configure_learning(settings, enable=True, backend=arguments.backend, model=arguments.model,
-                                    agent="cli")
+                                    agent="cli", report_wakeup=print)
     print(f"Learning is on: backend {settings.backend}, model {settings.model or 'the engine default'}.")
     if executable:
         print(f"{_engine_name(settings.backend)} engine: {executable}")
@@ -977,7 +995,7 @@ def _routing_line(settings: LearnerSettings) -> str:
 
 def configure_learning(
     settings: LearnerSettings, *, enable: bool, backend: str | None = None, model: str | None = None,
-    agent: str = "cli",
+    agent: str = "cli", report_wakeup: Callable[[str], None] | None = None,
 ):
     """Turn learning on (the user's consent) or off, and save; returns the engine found, if any.
 
@@ -986,9 +1004,13 @@ def configure_learning(
     new backend gets its default model.
     """
 
+    from .wakeup import reconcile
+
     if not enable:
         settings.enabled = False
         save_settings(settings)
+        if (wakeup := reconcile()) and report_wakeup is not None:
+            report_wakeup(wakeup)
         journal.record_standalone("settings", "Learning turned off", outcome="learning off", agent=agent)
         let_provisional_stand()
         return None
@@ -1003,6 +1025,8 @@ def configure_learning(
     settings.backend = chosen
     settings.enabled = True
     save_settings(settings)
+    if (wakeup := reconcile()) and report_wakeup is not None:
+        report_wakeup(wakeup)
     journal.record_standalone(
         "settings", f"Learning turned on: engine {chosen}, model {settings.model or 'the engine default'}",
         outcome="learning on", agent=agent,

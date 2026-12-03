@@ -39,6 +39,10 @@ def run_checks(*, agents: Iterable[str] | None = None, user_home: Path | None = 
         checks.extend(adapter.checks(launch))
     if user_home is None:
         checks.append(_app_check())
+        from .learning.wakeup import check as learning_wakeup_check
+
+        if wakeup := learning_wakeup_check():
+            checks.append(wakeup)
     return checks
 
 
