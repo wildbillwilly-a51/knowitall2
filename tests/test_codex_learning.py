@@ -13,7 +13,7 @@ from _support import Clock, make_repository
 from knowitall2 import hooks
 from knowitall2.cli import main
 from knowitall2.learning.dossier import build_dossiers
-from knowitall2.learning.learner import learn, validate
+from knowitall2.learning.learner import _quoted_in, learn, validate
 from knowitall2.learning.state import LearnerSettings, LearnerState
 from knowitall2.learning.transcripts import codex_logs, read_codex_session, read_session, session_logs
 from knowitall2.memory import Memory
@@ -80,7 +80,7 @@ class CodexTestCase(unittest.TestCase):
             .user("<codex_delegation>\n  <source_thread_id>abc</source_thread_id>\n  The NAS is full.\n</codex_delegation>")
             .item({"type": "Reasoning", "summary": [{"text": "private reasoning"}]})
             .agent("Checking the router release.")
-            .command("ssh root@10.20.30.1 cat /etc/openwrt_release", "DISTRIB_RELEASE='23.05.3'")
+            .command("ssh root@10.20.30.1 ubus call system board", "DISTRIB_RELEASE='23.05.3'")
             .command("Get-Item missing.txt", "cannot find path", exit_code=1)
             .item({"type": "McpToolCall", "server": "knowitall2", "tool": "recall", "arguments": {"query": "router"},
                    "result": {"content": [{"type": "text", "text": "own lookup"}]}})
@@ -103,7 +103,7 @@ class CodexReaderTests(CodexTestCase):
             ("tool", "docs.search"), ("tool", "FileChange"), ("tool", "WebSearch"), ("assistant", None),
         ], kinds)
         commands = [event for event in session.events if event.tool == "shell"]
-        self.assertEqual("ssh root@10.20.30.1 cat /etc/openwrt_release", commands[0].text)
+        self.assertEqual("ssh root@10.20.30.1 ubus call system board", commands[0].text)
         self.assertEqual("(exit code 1)\ncannot find path", commands[1].output)
         joined = " ".join(event.text + (event.output or "") for event in session.events)
         for dropped in ("private reasoning", "environment_context", "own lookup", "file body"):
@@ -121,17 +121,20 @@ class CodexReaderTests(CodexTestCase):
         log = builder.write(self.log_path)
         session, _ = read_codex_session(log)
         [dossier] = build_dossiers(session)
-        for evidence, source in (
-            ("DISTRIB_RELEASE='23.05.3'", "observed"),  # a command the agent ran
-            ("(exit code 1) cannot find path", "inferred"),  # a relative project-file read
-            ("dnsmasq manual", "inferred"),  # an MCP tool's answer
-            ("Deploy with make ship from jump01.", "inferred"),  # a document the agent read
+        # Which outputs count as what a command printed. A memory is then observed only when it names the place
+        # its command ran on and that command shows its details (review 2026-12-02, F2).
+        for evidence, trusted in (
+            ("DISTRIB_RELEASE='23.05.3'", True),  # a command the agent ran
+            ("(exit code 1) cannot find path", False),  # a relative project-file read
+            ("dnsmasq manual", False),  # an MCP tool's answer
+            ("Deploy with make ship from jump01.", False),  # a document the agent read
         ):
             with self.subTest(evidence=evidence):
-                checked, reason = validate({"text": "The homelab has a detail worth keeping in mind.", "kind": "fact",
-                                            "subjects": [], "scope": "global", "evidence": evidence}, dossier)
-                self.assertIsNotNone(checked, reason)
-                self.assertEqual(source, checked["source"])
+                self.assertEqual(trusted, _quoted_in(evidence, dossier.trusted_outputs))
+        checked, reason = validate({"text": "The homelab router at 10.20.30.1 runs OpenWrt 23.05.3.", "kind": "fact",
+                                    "subjects": [], "scope": "global", "evidence": "DISTRIB_RELEASE='23.05.3'"},
+                                   dossier)
+        self.assertEqual("observed", checked["source"], reason)
 
     def test_helper_and_non_interactive_sessions_yield_nothing(self) -> None:
         for source in ({"subagent": {"thread_spawn": {}}}, "exec"):
@@ -225,8 +228,9 @@ class CodexLearningTests(CodexTestCase):
             def extract(self, dossier):
                 self.dossiers.append(dossier)
                 return [
-                    {"text": "The homelab router runs OpenWrt 23.05.3.", "kind": "fact", "subjects": ["router"],
-                     "scope": "global", "evidence": "DISTRIB_RELEASE='23.05.3'", "relation": "new", "known_id": ""},
+                    {"text": "The homelab router at 10.20.30.1 runs OpenWrt 23.05.3.", "kind": "fact",
+                     "subjects": ["router"], "scope": "global", "evidence": "DISTRIB_RELEASE='23.05.3'",
+                     "relation": "new", "known_id": ""},
                     {"text": "Always keep router backups in /srv/backups.", "kind": "rule", "subjects": ["router"],
                      "scope": "global", "evidence": "always keep router backups in /srv/backups",
                      "relation": "new", "known_id": ""},
@@ -242,7 +246,7 @@ class CodexLearningTests(CodexTestCase):
             )
             self.assertEqual({"saved": 3}, dict(report.outcomes))
             kinds = {row.text: (row.kind, row.verification) for row in store.list_active(project_id=None, scope="global", limit=10)}
-            self.assertEqual(("fact", "observed"), kinds["The homelab router runs OpenWrt 23.05.3."])
+            self.assertEqual(("fact", "observed"), kinds["The homelab router at 10.20.30.1 runs OpenWrt 23.05.3."])
             # Said once, without making it a rule: the user's preference (the user, 2026-10-11).
             self.assertEqual(("note", "user_stated"), kinds["Always keep router backups in /srv/backups."])
             # Not the user's words: kept as a plain note, and the user is not asked about it.

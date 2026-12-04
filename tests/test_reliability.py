@@ -26,6 +26,10 @@ from knowitall2.server import exchange
 from knowitall2.server.web import ServerHandler
 
 
+# The router memory the sample chat's command shows: it names the address the command ran on, as an observed
+# memory must (review 2026-12-02, F2).
+ROUTER_AT = "The homelab router at 10.20.30.1 runs OpenWrt 23.05.3."
+
 class IntegrityTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -176,7 +180,10 @@ class IntegrityTests(unittest.TestCase):
     def test_an_update_can_use_a_target_shown_only_under_another_candidate(self):
         t = self.learning()
         t.sample_log().write(t.log_path)
-        known = t.memory.remember(t.DNSMASQ["text"], kind="fact", subjects=["router", "dnsmasq"], source="observed").record
+        # Unverified: the merge adds a claim no command printed (/etc/config/dhcp), so it may take the place of an
+        # unverified memory only, as the merged text is unverified too (review 2026-12-02, F2). The point here is
+        # which target the update may name.
+        known = t.memory.remember(t.DNSMASQ["text"], kind="fact", subjects=["router", "dnsmasq"]).record
         merged = t.DNSMASQ["text"] + " " + t.ROUTER["text"]
         engine = fixtures.FakeEngine(finals=[{"reviews": [], "memories": [t.DNSMASQ, t.ROUTER]}], checks=[{"decisions": [
             {"index": 0, "action": "repeat", "known_id": known.id, "text": "", "reason": "already known"},
@@ -190,7 +197,7 @@ class IntegrityTests(unittest.TestCase):
         self.assertEqual("superseded", t.store.get(known.id).status)
         [standing] = t.store.list_active(project_id=None, scope="all", limit=20)
         self.assertEqual(merged, standing.text)
-        self.assertEqual("observed", standing.verification)
+        self.assertEqual("unverified", standing.verification)
         self.assertEqual(standing.id, t.store.get(known.id).superseded_by)
 
     def test_cross_candidate_updates_preserve_both_sources_and_reject_unrelated_overwrites(self):
@@ -213,7 +220,8 @@ class IntegrityTests(unittest.TestCase):
     def test_a_later_cross_candidate_repeat_uses_an_earlier_merges_replacement(self):
         t = self.learning()
         t.sample_log().write(t.log_path)
-        known = t.memory.remember(t.DNSMASQ["text"], kind="fact", subjects=["router", "dnsmasq"], source="observed").record
+        # Unverified, as in the test above: what the merge adds was not printed by a command.
+        known = t.memory.remember(t.DNSMASQ["text"], kind="fact", subjects=["router", "dnsmasq"]).record
         merged = t.ROUTER["text"] + " " + t.DNSMASQ["text"]
         engine = fixtures.FakeEngine(finals=[{"reviews": [], "memories": [t.ROUTER, t.DNSMASQ]}], checks=[{"decisions": [
             {"index": 0, "action": "update", "known_id": known.id, "text": merged, "reason": "adds router version"},
@@ -418,7 +426,7 @@ class IntegrityTests(unittest.TestCase):
         t = self.learning()
         t.sample_log().write(t.log_path, idle=False)
         known = t.memory.remember("OpenWrt 23.05.3 runs on the homelab router.", subjects=["router"]).record
-        t.learn(fixtures.FakeEngine([[t.ROUTER]]), quick=True)
+        t.learn(fixtures.FakeEngine([[{**t.ROUTER, "text": ROUTER_AT}]]), quick=True)
         [record] = t.provisional()
         self.assertEqual("observed", record.verification)
         fixtures.quiet_longer(t.log_path)

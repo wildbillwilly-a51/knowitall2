@@ -26,7 +26,7 @@ from ..quotes import _ELISION, letters, nearly_quoted_in as _nearly_quoted_in, q
 from ..quotes import short_quote_in, too_short, same_statement_text, complete_statement_in
 from ..secrets import contains_secret, redact
 from ..store import RecordRow, StoreError
-from .dossier import Dossier, build_dossiers, file_by_work
+from .dossier import Dossier, build_dossiers, file_by_work, program_of
 from . import ledger
 from .extractor import ExtractionError, Extractor
 from .state import (FINAL_WAITING_SINCE, MAX_FAILURES, LearnerSettings, LearnerState, chargeable, day_ago,
@@ -1319,7 +1319,21 @@ _DENIES = re.compile(r"\b(?:no|not|none|failed|failure|refused|unreachable|denie
 
 
 def _observed(text: str, evidence: str, dossier: Dossier) -> bool:
-    """Whether what a command printed shows ``text``.
+    """Whether what one command printed shows ``text``, so that the memory may be "observed": a label that lets it
+    take the place of what the user said about a system and keeps weaker evidence from replacing it.
+
+    Two tests, and both must pass: the rule as released before (``_observed_until_0_12_19``), which this one may
+    narrow and never widen (Codex implementation review, 2026-12-04: a widening slipped in twice), and
+    ``_shown_by_one_command``. A quote found in what a command printed was enough by itself, with no word of the
+    memory needed: a failed ping's first line made "nas01.lan is reachable" observed, and so did an unrelated
+    claim beside the quote (review 2026-12-02, F2).
+    """
+
+    return _observed_until_0_12_19(text, evidence, dossier) and _shown_by_one_command(text, evidence, dossier)
+
+
+def _observed_until_0_12_19(text: str, evidence: str, dossier: Dossier) -> bool:
+    """The rule as it was until 0.12.19, kept as the ceiling of ``_observed``.
 
     The quote is what a command printed; or, when the quote is from elsewhere (the agent's words about the
     output), every checkable detail of the memory (an address, a host name, an absolute path, a version) is in
@@ -1330,8 +1344,6 @@ def _observed(text: str, evidence: str, dossier: Dossier) -> bool:
     """
 
     if _quoted_in(evidence, dossier.trusted_outputs):
-        # What a command printed is often raw data that the memory explains in its own words, so no shared words
-        # are needed.
         return True
     details, anchored = _checkable_details(text)
     if not anchored:
@@ -1346,6 +1358,66 @@ def _observed(text: str, evidence: str, dossier: Dossier) -> bool:
         if shown and all(detail in shown or patterns[detail].search(command) for detail in details):
             return True
     return False
+
+
+def _shown_by_one_command(text: str, evidence: str, dossier: Dossier) -> bool:
+    """Whether one trusted command shows the memory: it names the place it is about (an address, an absolute
+    path, a host name with a dot) and says nothing failed or is not so, and the command shows every checkable
+    detail of it in what it typed or printed, at least one in the output itself, on a line that does not say it
+    failed, and prints every number of the memory of two digits or more. When the quote is what a command
+    printed, that command is the one.
+
+    A ping shows something only by a reply: its first line also comes when the host never answers, and "Reply
+    from ...: Destination host unreachable" is a router saying it did not (Codex reviews, 2026-12-04). Where a
+    name is, is for ``getent hosts`` to show.
+
+    What this checks is words and numbers, not meaning: a number is not checked against the setting it belongs
+    to, and a claim that adds a cause or a conclusion to what a command printed is still shown by it.
+    """
+
+    details, anchored = _checkable_details(text)
+    if not anchored or _DENIES.search(text):
+        # That something failed, is missing, or is not so is not what a printed detail shows, as a line that says
+        # so shows no detail: a reply from nas01.lan made "nas01.lan did not answer a ping" observed (Codex
+        # implementation review, 2026-12-04).
+        return False
+    # A detail counts whole: a hyphen is part of a host's name, so nas01.lan is not printed in old-nas01.lan
+    # (Codex implementation review, 2026-12-04).
+    patterns = {detail: re.compile(r"(?<![\w.-])" + re.escape(detail) + r"(?![\w-]|\.\w)", re.IGNORECASE)
+                for detail in details | _numbers_beside(text, details)}
+    calls = dossier.trusted_calls
+    if evidence and _quoted_in(evidence, dossier.trusted_outputs):
+        calls = [(command, output) for command, output in calls if _quoted_in(evidence, [output])]
+    for command, output in calls:
+        printed = [line for line in output.splitlines() if not _DENIES.search(line)]
+        if program_of(command) == "ping":
+            printed = [line for line in printed if _PING_REPLY.search(line)]
+        on_lines = {item for item, pattern in patterns.items() if any(pattern.search(line) for line in printed)}
+        # A number printed is checked, but it is not the detail the output must show: "admin_port: 9443" does not
+        # show what "listen_port 9443" says (Codex implementation review, 2026-12-04).
+        if on_lines & details and all(item in on_lines or pattern.search(command)
+                                      for item, pattern in patterns.items()):
+            return True
+    return False
+
+
+# A line of a ping's output that is an echo reply: Linux, BSD and BusyBox number it ("64 bytes from 10.1.2.3:
+# icmp_seq=1 ttl=64", BusyBox "seq=0"), Windows gives its size. An ICMP error from a router on the way also starts
+# "36 bytes from 192.0.2.1: Time to live exceeded", with no number (Codex release review, 2026-12-04).
+_PING_REPLY = re.compile(r"\bbytes from [^:]+:\s*(?:icmp_[rs]eq|seq)=\d+|^\s*Reply from [^:]+:\s*bytes=\d+",
+                         re.IGNORECASE)
+# A number in a memory: a port, a count, a size. One digit says too little to check. One inside a word joined by
+# hyphens (the 13 of 6.1.0-13-amd64) is part of that word, as a detail is matched whole across hyphens.
+_NUMBER = re.compile(r"(?<![\w.-])\d{2,}(?:[.,:]\d+)*(?![\w-])")
+
+
+def _numbers_beside(text: str, details: set[str]) -> set[str]:
+    """The numbers of ``text`` that are not part of one of its checkable ``details``: what the command must also
+    have printed or typed ("keeps 30 snapshots" is not shown by an output with no 30 in it)."""
+
+    # A number that is itself a detail (an address, a version) is checked as one; one that is only part of a
+    # detail's spelling (the 30 of 10.20.30.1) is not that detail.
+    return {number for number in _NUMBER.findall(text) if number not in details and f"v{number}" not in details}
 
 
 # What a command's output can show word for word: an address (with a port or a network), a host name with a

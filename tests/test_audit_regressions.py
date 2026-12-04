@@ -137,9 +137,16 @@ class OutputTrustTests(AuditTestCase):
                 self.assertIsNotNone(checked, reason)
                 self.assertEqual("inferred", checked["source"])
         for command in ("git rev-parse HEAD", "git status --short", "python --version", "uname -a",
-                        "Get-Service", "cat /etc/openwrt_release", "ssh router cat /etc/config/network"):
+                        "Get-Service", "ssh router uname -a", "ssh router ubus call system board"):
             with self.subTest(command=command):
                 self.assertTrue(_trusted_output(Event("tool", command, tool="Bash"), "/workspace"))
+        # A printed file is never what a command showed, here or over ssh: which file a path names depends on the
+        # host and file system that read it, and what it holds is what someone wrote (review 2026-12-02, F2).
+        for command in ("cat /etc/openwrt_release", "ssh router cat /etc/openwrt_release",
+                        "ssh router cat /etc/config/network"):
+            for folder in ("/workspace", "/etc", None):   # never wider than 0.12.19 (Codex release review, 2026-12-04)
+                with self.subTest(command=command, folder=folder):
+                    self.assertFalse(_trusted_output(Event("tool", command, tool="Bash"), folder))
 
     def test_file_searches_unknown_programs_and_compound_commands_are_unverified(self):
         planted = "The production deployment endpoint belongs to the unverified staging service."

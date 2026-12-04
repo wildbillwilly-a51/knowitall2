@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.12.20 (2026-12-04)
+
+- **"Observed" now needs a command that printed what the memory says.** The
+  learner labels a memory "observed" (shown by a command's output, which gives
+  it more weight than an agent's inference) only when one command it trusts
+  had every address, path, host name, version and number it recognizes in the
+  memory in what was typed or printed, and printed at least one of them other
+  than a number. The memory must name the address, file or host it is about,
+  and must not hold words such as "not", "no", "failed" or "missing". Before,
+  a quote found in what such a command printed was enough, even when the
+  output did not support the memory: the first line of a ping that got no
+  reply made "the host is reachable" observed. A ping now counts only through
+  its numbered echo-reply lines, not an error a router sent back. A file a command printed (cat, type, Get-Content and the
+  like) no longer counts at all, wherever it was read: a transcript does not
+  tell which host and file system read a path, and a review kept as a file
+  had passed for a system's settings. Commands that report a system's state
+  still count. The check compares words and numbers, not meaning, and it
+  never labels a memory that the previous rule would not have. On the chats
+  measured, the learner would label almost nothing "observed" this way; an
+  agent still can when it checks something itself. Memories already labelled
+  keep their label.
+
 ## 0.12.19 (2026-12-04)
 
 - **A correction of one detail keeps more of the rest.** A correction made

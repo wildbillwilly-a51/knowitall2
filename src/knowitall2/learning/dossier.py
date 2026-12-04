@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import ntpath
-import posixpath
 import re
 import shlex
 from dataclasses import dataclass, field
@@ -274,8 +272,12 @@ def _trusted_command(command: str, folder: str | None, *, remote: bool = False) 
         rest = arguments[1:]
         return _trusted_command(rest[0] if len(rest) == 1 else shlex.join(rest), folder, remote=True)
     if name in _PRINTERS:
-        # Bare explicit paths only; flags have different arities in each printer.
-        return bool(arguments) and folder is not None and all(_external_file(value, folder) for value in arguments)
+        # What a printed file holds is what someone wrote there, and which file a path names depends on the host and
+        # the file system that read it, which the transcript does not tell: each way of telling it from the spelling
+        # let a file someone wrote pass for a system's own (a review in a home folder, /proc/self/cwd/.., a backslash
+        # Bash drops, C:/ read by Linux, ssh back to this computer: review 2026-12-02 F2 and Codex's reviews,
+        # 2026-12-04). A command that reports state (uname, ip, getent, a reply to ping) still counts.
+        return False
     if name in _VERSION_COMMANDS and arguments == ["--version"]:
         return True
     if name in {"ping", "getent"}:
@@ -287,31 +289,42 @@ def _trusted_command(command: str, folder: str | None, *, remote: bool = False) 
     return tuple(arguments) in _STATUS_SHAPES.get(name, set())
 
 
-def _external_file(path: str, folder: str) -> bool:
-    """An explicit absolute file outside the project, after resolving dot segments.
+def program_of(command: str) -> str | None:
+    """The program a command ran, through one ssh hop ("ssh nas01 ping -c 1 db01" ran ping), as
+    ``_trusted_command`` reads it; None when it cannot be told."""
 
-    Variables, globbing and relative paths are ambiguous, including extensionless
-    names. Documents remain unverified even when read from outside the project.
-    """
-
-    if re.search(r"[*?\[\]~]", path) or path.casefold().endswith((".md", ".markdown", ".txt", ".rst", ".adoc")):
-        return False
-    windows = bool(re.match(r"^[A-Za-z]:[\\/]|^\\\\", path))
-    if not windows and not path.startswith("/"):
-        return False
-    normalize = ntpath.normpath if windows else posixpath.normpath
-    file, inside = _comparable(normalize(path)), _comparable(normalize(folder))
-    return file != inside and not (file + "/").startswith(inside + "/")
+    tokens = _words(command)
+    if not tokens:
+        return None
+    if tokens[0].casefold() == "ssh":
+        _, rest = _ssh_parts(tokens[1:])
+        if not rest:
+            return None
+        return program_of(rest[0]) if len(rest) == 1 else program_of(shlex.join(rest))
+    name = re.split(r"[\\/]", tokens[0])[-1].casefold()
+    return name[:-4] if name.endswith(".exe") else name
 
 
-def _comparable(path: str) -> str:
-    """A path in one spelling for prefix checks: forward slashes, lower case, ``/mnt/c/`` and ``/c/`` as ``c:/``."""
+def _words(command: str) -> list[str]:
+    try:
+        parser = shlex.shlex(command, posix=True)
+        parser.whitespace_split, parser.escape, parser.commenters = True, "", ""
+        return list(parser)
+    except ValueError:
+        return []
 
-    text = path.replace("\\", "/").rstrip("/").lower()
-    found = re.match(r"^/(?:mnt/)?([a-z])(?=/|$)", text)
-    if found:
-        text = f"{found.group(1)}:" + text[found.end():]
-    return text
+
+def _ssh_parts(arguments: list[str]) -> tuple[str | None, list[str]]:
+    """An ssh command's destination and the remote command's words, options of known arity skipped."""
+
+    arguments = list(arguments)
+    while arguments and arguments[0].startswith("-"):
+        option = arguments.pop(0)
+        if option in {"-p", "-l"} and arguments:
+            arguments.pop(0)
+    if not arguments:
+        return None, []
+    return arguments[0], arguments[1:]
 
 
 def _excerpt(text: str, limit: int) -> str:
