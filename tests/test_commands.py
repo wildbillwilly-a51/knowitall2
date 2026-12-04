@@ -690,6 +690,118 @@ class TaggingTests(CommandTestCase):
         self.assertEqual([1, 5, 2], [text.count("[k-") for text in engine.inputs])   # the refused, five at a time
         self.assertEqual([], command_tags.waiting(self.store))   # refused twice: left out for good
 
+    def meanwhile(self, write, *answers) -> "FakeEngine":
+        """An engine during whose call another process writes to the store (an agent's tool call, a question, a
+        sync), on a connection of its own: ``write(other_store)``."""
+
+        path = self.home / "knowitall2.db"
+
+        class Engine(FakeEngine):
+            def run(self, text, *, schema, system_prompt):
+                other = Store.open(path)
+                try:
+                    write(other)
+                finally:
+                    other.close()
+                return super().run(text, schema=schema, system_prompt=system_prompt)
+
+        return Engine(*answers)
+
+    def test_what_was_written_while_the_model_was_asked_is_kept(self) -> None:
+        # Review 2026-12-02, F4: the answer was applied to the row as it was when asked, so a "disputed" set during
+        # the call was taken off again and the memory was dated before its last change.
+        from knowitall2.memory import DISPUTED_TAG
+
+        lesson = self.lesson(RMM)
+        answer = {"lessons": [{"id": lesson, "command": "git status", "where": "/rmm"}]}
+        engine = self.meanwhile(lambda other: other.set_tags(lesson, ["everywhere", DISPUTED_TAG],
+                                                             now="2026-10-11T00:03:00Z"), answer)
+        report = command_tags.tag_commands(self.store, engine, budget=1, now="2026-10-11T00:00:00Z",
+                                           clock=lambda: "2026-10-11T00:05:00Z")
+        row = self.store.get(lesson)
+        self.assertEqual((1, 0), (report.tagged, report.changed))
+        self.assertEqual(["everywhere", DISPUTED_TAG, commands.tag("git status", "/rmm")], list(row.tags))
+        self.assertEqual("2026-10-11T00:05:00Z", row.updated_at)   # when it was written, not when it was asked
+        # A "disputed" taken off meanwhile (its question was answered) stays off.
+        other = self.lesson(SLEEP)
+        self.store.set_tags(other, [DISPUTED_TAG], now="2026-10-11T00:00:00Z")
+        engine = self.meanwhile(lambda store: store.set_tags(other, [], now="2026-10-11T00:03:00Z"),
+                                {"lessons": [{"id": other, "command": "sleep", "where": ""}]})
+        command_tags.tag_commands(self.store, engine, budget=1, now="2026-10-11T00:00:00Z")
+        self.assertEqual([commands.tag("sleep")], list(self.store.get(other).tags))
+
+    def test_a_tag_is_never_dated_before_the_memorys_last_change(self) -> None:
+        lesson = self.lesson(RMM)
+        engine = self.meanwhile(lambda other: other.set_tags(lesson, ["everywhere"], now="2026-10-11T00:09:00Z"),
+                                {"lessons": [{"id": lesson, "command": "git status", "where": ""}]})
+        command_tags.tag_commands(self.store, engine, budget=1, now="2026-10-11T00:00:00Z",
+                                  clock=lambda: "2026-10-11T00:05:00Z")   # this computer's clock runs behind
+        self.assertEqual("2026-10-11T00:09:00Z", self.store.get(lesson).updated_at)
+
+    def test_a_memory_that_changed_while_the_model_was_asked_is_left_as_it_is(self) -> None:
+        retired, reworded, tagged, untouched = (self.lesson(text) for text in (RMM, SLEEP, QUOTING, TESTS))
+        before = {record.id: command_tags.fingerprint(record) for record in command_tags.waiting(self.store)}
+
+        def write(other: Store) -> None:
+            other.retire(retired, reason="wrong", now="2026-10-11T00:03:00Z")
+            other.connection.execute("UPDATE records SET text = ? WHERE id = ?",
+                                     ("The Bash tool blocks `sleep N` before another command.", reworded))
+            other.set_tags(tagged, [commands.tag("python heredoc")], now="2026-10-11T00:03:00Z")
+
+        engine = self.meanwhile(write, {"lessons": [
+            {"id": retired, "command": "git status", "where": "/rmm"},
+            {"id": reworded, "command": "sleep", "where": ""},
+            {"id": tagged, "command": "bash heredoc", "where": ""},
+            {"id": untouched, "command": "go test", "where": ""},
+        ]})
+        report = command_tags.tag_commands(self.store, engine, budget=1, now="2026-10-11T00:00:00Z")
+        self.assertEqual((1, 1, 3), (report.looked_at, report.tagged, report.changed))
+        self.assertIn("3 changed while the model was asked", report.describe())
+        self.assertEqual(("retired", []), (self.store.get(retired).status, list(self.store.get(retired).tags)))
+        self.assertEqual([], list(self.store.get(reworded).tags))
+        self.assertEqual([commands.tag("python heredoc")], list(self.store.get(tagged).tags))   # one command, theirs
+        self.assertEqual([commands.tag("go test")], list(self.store.get(untouched).tags))
+        # No receipt for what the model did not see as it is: reworded, it is asked about again.
+        for changed in (retired, reworded, tagged):
+            self.assertIsNone(self.store.review(before[changed]))
+        self.assertEqual("reviewed", self.store.review(before[untouched])["outcome"])
+        self.assertEqual([reworded], [record.id for record in command_tags.waiting(self.store)])
+
+    def test_a_refusal_is_not_counted_against_what_changed_or_was_looked_at_meanwhile(self) -> None:
+        # Codex plan review, 2026-12-03: another computer's "reviewed" (looked at, no command) arrives by sync during
+        # the call, and the late refusal must not write "failed" over it.
+        from knowitall2.learning.extractor import ExtractionError
+
+        refusal = ExtractionError("the Claude CLI reported: API Error: safeguards flagged this session")
+        looked_at, retired, waiting = (self.lesson(text) for text in (RMM, SLEEP, QUOTING))
+        prints = {record.id: command_tags.fingerprint(record) for record in command_tags.waiting(self.store)}
+
+        def write(other: Store) -> None:
+            other.record_review(prints[looked_at], scope_key=command_tags.SCOPE_KEY, outcome="reviewed",
+                                now="2026-10-11T00:03:00Z")
+            other.retire(retired, reason="wrong", now="2026-10-11T00:03:00Z")
+
+        report = command_tags.tag_commands(self.store, self.meanwhile(write, refusal), budget=1,
+                                           now="2026-10-11T00:00:00Z")
+        self.assertEqual((3, 2), (report.refused, report.changed))
+        self.assertEqual(("reviewed", 0), (self.store.review(prints[looked_at])["outcome"],
+                                           self.store.review(prints[looked_at])["failures"]))
+        self.assertIsNone(self.store.review(prints[retired]))
+        self.assertEqual(("failed", 1), (self.store.review(prints[waiting])["outcome"],
+                                         self.store.review(prints[waiting])["failures"]))
+
+    def test_a_review_that_arrived_while_the_model_was_asked_keeps_its_date(self) -> None:
+        # Codex implementation review, 2026-12-03: the run's own receipt, dated when the run began, went over
+        # another computer's later one.
+        plain = self.lesson("Alpha's release notes are in CHANGELOG.md.")
+        [record] = command_tags.waiting(self.store)
+        engine = self.meanwhile(lambda other: other.record_review(
+            command_tags.fingerprint(record), scope_key=command_tags.SCOPE_KEY, outcome="reviewed",
+            now="2026-10-11T00:03:00Z"), {"lessons": [{"id": plain, "command": "git", "where": ""}]})
+        report = command_tags.tag_commands(self.store, engine, budget=1, now="2026-10-11T00:00:00Z")
+        self.assertEqual((1, 0, 0), (report.looked_at, report.tagged, report.changed))
+        self.assertEqual("2026-10-11T00:03:00Z", self.store.review(command_tags.fingerprint(record))["reviewed_at"])
+
 
 class UpkeepShareTests(CommandTestCase):
     def test_background_upkeep_has_its_own_daily_calls_apart_from_learning(self) -> None:

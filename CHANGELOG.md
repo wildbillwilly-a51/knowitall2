@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.12.19 (2026-12-04)
+
+- **A correction of one detail keeps more of the rest.** A correction made
+  without you (an agent's `remember` with `replaces`, the final review of a
+  chat, a settled conflict) may change one detail and must keep the other
+  words. The words it could change freely were the search's list of common
+  words, and some of those carry meaning: a corrected host or schedule could
+  also turn "and" into "or", "from" into "to", or "if" into "unless". Those
+  words now count like any other, and so do "when", "then", "can", "could",
+  "should", "will", "would" and "any". An option of a command (`-R` is not
+  `-r`) and a path that starts with `/`, `~/`, `./` or `../` keep their
+  capitals in the comparison; in a path with a space, only the part before
+  the space does. The check compares words, not meaning: articles and
+  similar small words can still change, and what a correction adds is not
+  checked except an added "not", so an added "only" can still narrow what it
+  leaves in place. A correction that rewords more than it corrects is
+  refused more often than before; say the whole memory again with only the
+  wrong detail changed.
+- **A tag set while lessons are sorted by command is kept.** Sorting lessons
+  by the command they are about asks the model, which takes minutes. A tag
+  set on a memory in that time, such as the mark that it is disputed, was
+  taken off again when the answer came back. The answer is now applied to
+  the memory as it is by then, and a memory that was retired or reworded in
+  that time is left alone.
+- **The ID of a corrected memory leads to its correction.** An older
+  briefing or note may still hold the ID of a memory that was since
+  replaced. Recall of that ID said only that nothing active was there; it
+  now shows the active memory that stands in its place and says so, when
+  both are within the scope searched. A replacement outside that scope is
+  not shown or named; searching everywhere finds it.
+
 ## 0.12.18 (2026-12-03)
 
 - **Learning starts on its own on Windows.** With learning on, setup and

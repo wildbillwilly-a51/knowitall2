@@ -1,3 +1,4 @@
+import json
 import shutil
 import sqlite3
 import tempfile
@@ -61,6 +62,79 @@ class MemoryTests(unittest.TestCase):
         self.assertIn(private.id, self.recall(private.id, scope="everywhere"))
         self.memory.forget(row.id)
         self.assertNotIn(row.id + "]", self.recall(row.id))
+
+    def test_the_id_of_a_replaced_memory_leads_to_what_stands_in_its_place(self) -> None:
+        # ChatGPT review 2026-12-02, F7: an older briefing, file or note still holds the id of a memory since
+        # corrected, and recall of it said only that no active memory was there (seen live for a real id).
+        nothing = "No active referenced memory is available in scope"
+        first = self.remember("The relay listens on port 1445.", source="observed").record
+        second = self.remember("The relay listens on port 8443.", source="observed", replaces=first.id).record
+        text = self.recall(first.id)
+        self.assertIn(second.text, text)
+        self.assertIn(f"[{first.id}] was replaced by [{second.id}], shown here.", text)
+        self.assertNotIn(first.text, text)
+        # Through each replacement in turn, and shown once when asked for by several of its ids.
+        third = self.remember("The relay listens on port 9443.", source="observed", replaces=second.id).record
+        text = self.recall(f"{first.id} {third.id} {second.id}", limit=1)
+        self.assertEqual(1, text.count(third.text))
+        self.assertIn(f"[{first.id}] was replaced by [{third.id}], shown here.", text)
+        self.assertIn(f"[{second.id}] was replaced by [{third.id}], shown here.", text)
+        self.assertEqual([third.id], json.loads(self.store.connection.execute(
+            "SELECT result_ids FROM usage ORDER BY seq DESC LIMIT 1").fetchone()[0]))
+        # Only what is shown is said to be shown: a limit of one leaves the second id's replacement out.
+        other = self.remember("The proxy runs on edge01.", source="observed").record
+        newer = self.remember("The proxy runs on edge02.", source="observed", replaces=other.id).record
+        text = self.recall(f"{first.id} {other.id}", limit=1)
+        self.assertIn(third.text, text)
+        self.assertNotIn(newer.id, text)
+        # What replaced it is retired: nothing of either is shown.
+        self.memory.forget(third.id, by_user=True)
+        text = self.recall(first.id)
+        self.assertIn(nothing, text)
+        self.assertIn(f"[{first.id}] was replaced; no active memory that stands in its place", text)
+        self.assertNotIn("9443", text)
+        # A memory retired with nothing in its place is not spoken of, as before.
+        self.assertEqual(self.recall("k-0000000000"), self.recall(third.id))
+        # Two that name each other (synced out of order) end the search.
+        self.store.connection.execute("UPDATE records SET status = 'superseded', superseded_by = ? WHERE id = ?",
+                                      (first.id, third.id))
+        self.assertIn(f"[{first.id}] was replaced; no active memory", self.recall(first.id))
+
+    def test_the_scope_holds_for_a_replaced_memory_and_for_what_replaced_it(self) -> None:
+        # Codex plan review, 2026-12-03: neither the id asked for nor what stands in its place leaves its scope.
+        nothing = self.recall("k-0000000000")
+        shared = self.remember("The staging relay is relay01.", source="observed").record
+        private = self.memory.remember("The staging relay is relay02, behind the beta VPN.", project_path=self.other,
+                                       scope="project", source="observed").record
+        self.store.supersede(shared.id, private.id, now=self.clock())
+        for scope in ("all", "global"):
+            with self.subTest(scope):
+                text = self.recall(shared.id, scope=scope)
+                self.assertIn(f"[{shared.id}] was replaced by a memory outside scope '{scope}'", text)
+                self.assertNotIn(private.id, text)
+                self.assertNotIn("relay02", text)
+        self.assertIn(private.text, self.recall(shared.id, scope="everywhere"))
+        # The other way round: the id asked for is another project's, so nothing is said of it at all.
+        hidden = self.memory.remember("The beta build host is build07.", project_path=self.other, scope="project",
+                                      source="observed").record
+        public = self.remember("The build host is build08.", source="observed").record
+        self.store.supersede(hidden.id, public.id, now=self.clock())
+        self.assertEqual(nothing, self.recall(hidden.id))
+        self.assertEqual(nothing.replace("'all'", "'global'"), self.recall(hidden.id, scope="global"))
+        self.assertIn(public.text, self.recall(hidden.id, scope="everywhere"))
+        # From one project to another: the id asked for is found again only with scope 'everywhere', since the
+        # other project's folder would put this id out of scope (Codex implementation review, 2026-12-03).
+        ours = self.remember("Alpha deploys from deploy01.", scope="project", source="observed").record
+        theirs = self.memory.remember("Deploys run from deploy02 in beta.", project_path=self.other, scope="project",
+                                      source="observed").record
+        self.store.supersede(ours.id, theirs.id, now=self.clock())
+        text = self.recall(ours.id)
+        self.assertIn(f"[{ours.id}] was replaced by a memory outside scope 'all'; look this id up again with "
+                      "scope 'everywhere'.", text)
+        self.assertNotIn(theirs.id, text)
+        self.assertNotIn("project_path", text.split(f"[{ours.id}] was replaced")[1])
+        self.assertEqual(nothing, self.recall(ours.id, project_path=self.other))
+        self.assertIn(theirs.text, self.recall(ours.id, scope="everywhere"))
 
     def test_results_show_provenance_and_unverified_facts(self) -> None:
         self.remember("Vaultwarden is the default credential store.", kind="rule", source="user")
@@ -257,6 +331,186 @@ class MemoryTests(unittest.TestCase):
         # The user's own choice, and a tool rule written again, are not held to it.
         self.assertEqual((True, ""), self.memory.may_supersede_checked(older, part, actor="user", operation="settle"))
         self.assertEqual((True, ""), self.memory.may_supersede_checked(older, part, actor="learner", operation="rule"))
+
+    def test_a_correction_of_one_detail_does_not_turn_another_around(self) -> None:
+        # ChatGPT review 2026-12-02, F1 (confirmed by Claude Code and Codex, 2026-12-03): the words free to change
+        # beside a correction were the search's stopwords, so "and" to "or", "from" to "to" and "if" to "unless"
+        # passed with it, with the final pass's quote and without one.
+        from knowitall2.learning.maintenance import correction_drops
+
+        for before, after, quote, with_quote, without in (
+                ("backup encrypts and compresses files on nas01.", "backup encrypts or compresses files on nas02.",
+                 "nas01", ["and"], ["and", "nas01"]),
+                ("nas01 copies backups from nas02 nightly.", "nas01 copies backups to nas02 weekly.",
+                 "nightly", ["from"], ["from", "nightly"]),
+                ("restart service if replication fails on nas01.",
+                 "restart service unless replication fails on nas02.", "nas01", ["if"], ["if", "nas01"])):
+            with self.subTest(before):
+                self.assertEqual(with_quote, correction_drops(before, after, disputed=quote))
+                self.assertEqual(without, correction_drops(before, after))
+                older = self.remember(before, source="observed").record
+                newer = self.remember(after, source="observed").record
+                for disputed in (quote, None):
+                    self.assertEqual(Memory.DROPS_DETAILS, self.memory.supersede_checked(
+                        older.id, newer.id, actor="learner", operation="correct", disputed=disputed))
+                    self.assertEqual(("active", None), (self.store.get(older.id).status,
+                                                        self.store.get(older.id).superseded_by))
+                # The user's own choice is not held to it.
+                self.assertEqual(Memory.ALLOWED, self.memory.supersede_checked(
+                    older.id, newer.id, actor="user", operation="correct"))
+        # Alone, such a word is the one change a correction makes.
+        for before, after in (("Alerts should page the owner.", "Alerts will page the owner."),
+                              ("nas01 copies backups from nas02 nightly.", "nas01 copies backups to nas02 nightly."),
+                              ("Restic encrypts and compresses backups.", "Restic encrypts or compresses backups."),
+                              ("Restart the service when replication fails.",
+                               "Restart the service if replication fails.")):
+            with self.subTest(before):
+                self.assertEqual([], correction_drops(before, after))
+        # Beside another change, it is a second one: how surely, how many, in what order.
+        self.assertEqual(["should", "nas01"], correction_drops("Alerts should page the owner of nas01.",
+                                                              "Alerts will page the owner of nas02."))
+        self.assertEqual(["any", "pool01"], correction_drops("Deploy to any host in pool01.",
+                                                            "Deploy to the host in pool02."))
+        self.assertEqual(["then", "nas01"], correction_drops("Stop the service then sync nas01.",
+                                                            "Stop the service and sync nas02."))
+        self.assertEqual(["tell"], correction_drops("Deploys tell the owner about nas01.",
+                                                    "Deploys page the owner about nas02.", disputed="nas01"))
+        # "can" to "cannot" is one "not" added, as "cannot" to "can" is one removed (Codex plan review, 2026-12-03).
+        for before, after in (("The agent can restart nas01.", "The agent cannot restart nas01."),
+                              ("The agent cannot restart nas01.", "The agent can restart nas01."),
+                              ("The agent can restart nas01.", "The agent can't restart nas01."),
+                              ("The job will run on Sundays.", "The job won't run on Sundays."),
+                              ("The agent can restart nas01.", "The agent can not restart nas01.")):
+            with self.subTest(before, after=after):
+                self.assertEqual([], correction_drops(before, after))
+        self.assertEqual(["cannot", "nas01"], correction_drops("The agent can restart nas01.",
+                                                              "The agent cannot restart nas02."))
+        # Another such word in its place is a second change, whichever way the "not" goes (Codex implementation
+        # review, 2026-12-03).
+        self.assertEqual(["can", "won't"], correction_drops("The agent can restart.", "The agent won't restart."))
+        self.assertEqual(["won't"], correction_drops("The agent won't restart.", "The agent can restart."))
+        self.assertEqual(["shouldn't"], correction_drops("The agent shouldn't restart.", "The agent must restart."))
+        self.assertEqual(["mustn't"], correction_drops("The agent mustn't restart.", "The agent should restart."))
+        self.assertEqual(["should", "mustn't"], correction_drops("The agent should restart.",
+                                                                 "The agent mustn't restart."))
+        self.assertEqual(["needn't"], correction_drops("The agent needn't restart.", "The agent should restart."))
+        self.assertEqual(["should", "needn't"], correction_drops("The agent should restart.",
+                                                                 "The agent needn't restart."))
+        # One "not" form that comes in stands for one word that goes: a second one is a claim that is lost (Codex
+        # release review, 2026-12-04).
+        self.assertEqual(["must", "mustn't"], correction_drops(
+            "Someone has to verify the backup. You must. So must I.", "Someone has to verify the backup. You mustn't."))
+        self.assertEqual(["can", "cannot"], correction_drops(
+            "Someone may verify the backup. You can. So can I.", "Someone may verify the backup. You cannot."))
+        self.assertEqual([], correction_drops("Someone may verify the backup. You can.",
+                                              "Someone may verify the backup. You cannot."))
+        # Every word that says how surely, and every "not" form, to every other. The five that were small words
+        # before ("can", "could", "should", "will", "would") and their own "not" forms are one "not" apart, both
+        # ways. Any word to another word's "not" form is two changes, both ways. Any other word and its own "not"
+        # form are as they always were: two changes one way, one the other.
+        own = {"can": ("cannot", "can't"), "could": ("couldn't",), "should": ("shouldn't",), "will": ("won't",),
+               "would": ("wouldn't",), "must": ("mustn't",), "might": ("mightn't",), "shall": ("shan't",),
+               "may": (), "need": ("needn't",), "dare": ("daren't",)}
+        once_small = ("can", "could", "should", "will", "would")
+        forms = [*own, *(form for negated in own.values() for form in negated)]
+        for first in forms:
+            for second in forms:
+                if first == second:
+                    continue
+                there = correction_drops(f"The agent {first} restart.", f"The agent {second} restart.")
+                back = correction_drops(f"The agent {second} restart.", f"The agent {first} restart.")
+                with self.subTest(first, second=second):
+                    if first in own and second in own:
+                        self.assertEqual(([], []), (there, back))   # one word for another: the one change
+                    elif first in own and second in own[first]:
+                        self.assertEqual([], back)   # the "not" taken away: one change
+                        self.assertEqual(first not in once_small, bool(there))
+                    elif first in own:
+                        self.assertTrue(there and back)   # another word's "not" form: two changes, both ways
+                    elif second not in own:
+                        self.assertTrue(there and back)   # one "not" form for another: two "not"s
+        # Only a word that counts as a "not" is a "not" form: a path that ends in "n't" is a word like any other
+        # (Codex release review, 2026-12-04: it went with its change uncounted, beside the host's).
+        self.assertEqual(["/srv/don't", "nas01"], correction_drops("Logs are in /srv/Don't on nas01.",
+                                                                  "Logs are in /srv/Do on nas02."))
+        self.assertEqual(["/srv/do", "nas01"], correction_drops("Logs are in /srv/Do on nas01.",
+                                                               "Logs are in /srv/Don't on nas02."))
+        self.assertEqual(["/srv/don't"], correction_drops("Logs are in /srv/Don't on nas01.",
+                                                          "Logs are in /srv/Do on nas02.", disputed="nas01"))
+        # "ain't" is not "AI" with a "not".
+        self.assertEqual(["ai", "ain't"], correction_drops("The AI restarts nas01.", "The ain't restarts nas01."))
+        # Toward the "not" form of a small word the rule is one-sided, as it is for anything added: taking the
+        # "not" away and adding a word is one change, since what is added is free; the other way a word goes.
+        self.assertEqual([], correction_drops("The agent doesn't restart.", "The agent should restart."))
+        self.assertEqual(["should", "doesn't"], correction_drops("The agent should restart.",
+                                                                 "The agent doesn't restart."))
+        # The words that say nothing by themselves still change freely, with a quote and without.
+        self.assertEqual([], correction_drops("The backup runs on a schedule from nas01.",
+                                              "A backup runs at the schedule from nas02.", disputed="nas01"))
+        self.assertEqual([], correction_drops("The build server is build01.", "A build server was build02."))
+
+    def test_a_correction_keeps_a_capital_letter_that_changes_what_is_meant(self) -> None:
+        # Codex review, 2026-12-03: the comparison lowered every word, so "rsync -R" became "rsync -r" beside a
+        # correction of the schedule.
+        from knowitall2.learning.maintenance import correction_drops
+
+        before, after = "The backup runs rsync -R to nas02 nightly.", "The backup runs rsync -r to nas02 weekly."
+        self.assertEqual(["-r"], correction_drops(before, after, disputed="nightly"))
+        self.assertEqual(["-r", "nightly"], correction_drops(before, after))
+        self.assertEqual([], correction_drops(before, "The backup runs rsync -r to nas02 nightly."))   # the one change
+        self.assertEqual(["/mnt/backup"], correction_drops("The share is mounted at /mnt/Backup nightly.",
+                                                           "The share is mounted at /mnt/backup weekly.",
+                                                           disputed="nightly"))
+        self.assertEqual(["`~/projects/app`"], correction_drops("The app is in `~/Projects/app` on nas01.",
+                                                                "The app is in `~/projects/app` on nas02.",
+                                                                disputed="nas01"))
+        # Where the same option stands twice in different capitals, a quote of the second is still found at
+        # the first by the comparison in any case, so a correction of the second is refused, as it always was
+        # (a known limit: the memory is said whole again, or both are kept and the user is asked).
+        both = "Use `-r` nightly and `-R` weekly."
+        self.assertEqual(["`-r`"], correction_drops(both, "Use `-r` nightly and `-a` weekly.", disputed="`-R`"))
+        self.assertEqual(["`-r`"], correction_drops(both, "Use `-x` nightly and `-a` weekly.", disputed="`-R`"))
+        # Both comparisons count, the one as written and the one in any case: a "not" moved from behind a path
+        # to before it, with the path written the other way, is a "not" that changed (Codex release review,
+        # 2026-12-04: lined up as written alone, the "not" stood still and the path's change was the quoted one).
+        self.assertEqual(["not"], correction_drops("Use /srv/Shared, not /srv/archive.",
+                                                   "Use not /srv/shared but /srv/archive.", disputed="/srv/Shared"))
+        # A path from the folder one is in, too (the dots before it are not part of the word compared).
+        self.assertEqual(["/logs"], correction_drops("The job writes to ./Logs on nas01.",
+                                                     "The job writes to ./logs on nas02.", disputed="nas01"))
+        self.assertEqual(["/shared/app"], correction_drops("The app reads ../Shared/app nightly.",
+                                                           "The app reads ../shared/app weekly.",
+                                                           disputed="nightly"))
+        # Backticks stay part of the word, as they always were: taking them off is a change like any other.
+        self.assertEqual(["`-r`", "nas01"], correction_drops("Use `-R` on nas01.", "Use -R on nas02."))
+        self.assertEqual(["`-r`"], correction_drops("Use `-R` on nas01.", "Use -r on nas02.", disputed="nas01"))
+        # A quote that writes the option the other way still names it, and the rest stays (found by comparing
+        # random corrections with the rule of 0.12.18, 2026-12-04: not found, the looser rule for no quote applied).
+        self.assertEqual(["don't"], correction_drops("The job should run with `-r` nightly.",
+                                                     "The job don't should run with `-r` nightly.",
+                                                     disputed="`-R`"))
+        self.assertEqual([], correction_drops("The job should run with `-r` nightly.",
+                                              "The job should run with `-a` nightly.", disputed="`-R`"))
+        self.assertEqual(["weekly"], correction_drops("Mount /mnt/Backup weekly.", "Mount /mnt/backup2 nightly.",
+                                                      disputed="/mnt/backup"))
+        # A quote is not moved from the place it was always found to one that only resembles it (Codex release
+        # review, 2026-12-04): quoted in small letters, it stays at the phrase written without backticks.
+        twice = "Use `--FORCE` nas01 for staging and --Force nas01 for production."
+        self.assertEqual(["`--force`", "nas01"], correction_drops(
+            twice, "Use `--safe` nas02 for staging and --Force nas01 for production.", disputed="--force nas01"))
+        self.assertEqual([], correction_drops(
+            twice, "Use `--FORCE` nas01 for staging and --safe nas02 for production.", disputed="--force nas01"))
+        # Written as the first one is, the quote names the first one.
+        self.assertEqual([], correction_drops(
+            twice, "Use `--safe` nas02 for staging and --Force nas01 for production.", disputed="`--FORCE` nas01"))
+        self.assertEqual(["--force", "nas01"], correction_drops(
+            twice, "Use `--FORCE` nas01 for staging and --safe nas02 for production.", disputed="`--FORCE` nas01"))
+        # A name written the other way, a sentence's first letter and a word in capitals change nothing.
+        self.assertEqual([], correction_drops("Backup runs on NAS01 nightly.", "backup runs on nas01 weekly."))
+        self.assertEqual([], correction_drops("Do NOT restart nas01.", "Do not restart nas02."))
+        self.assertEqual([], correction_drops("The fix is NOT deployed yet.", "The fix is deployed."))
+        self.assertEqual([], correction_drops("Backups go to NAS01 nightly.", "Backups go to nas01 weekly.",
+                                              disputed="NIGHTLY"))
 
     def test_replacing_with_what_is_already_known_supersedes_the_old_memory(self) -> None:
         # Audit 2026-10-09: the duplicate was confirmed and the replacement silently dropped.

@@ -15,9 +15,9 @@ import hashlib
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
-from .. import commands
+from .. import commands, journal
 from ..store import RecordRow, Store
 from . import ledger
 from .state import chargeable
@@ -70,6 +70,7 @@ class TagReport:
     keys: dict[str, int] = field(default_factory=dict)
     blocked: str | None = None
     refused: int = 0
+    changed: int = 0
 
     def describe(self) -> str:
         line = (f"Commands: looked at {self.looked_at} memories in {self.calls} model calls; tagged {self.tagged} "
@@ -78,6 +79,8 @@ class TagReport:
             line += f" {self.deferred} wait for the budget."
         if self.refused:
             line += f" The model refused {self.refused}; they are tried again in small groups."
+        if self.changed:
+            line += f" {self.changed} changed while the model was asked, and are left as they are now."
         if self.blocked:
             line += f" Stopped: {self.blocked}"
         return line
@@ -129,18 +132,43 @@ def render(batch: Sequence[RecordRow]) -> str:
 
 
 def tag_commands(store: Store, engine: Any, *, budget: int, now: str, state: Any = None,
-                 origin: str = SCOPE_KEY) -> TagReport:
+                 origin: str = SCOPE_KEY, clock: Callable[[], str] = journal.utc_now) -> TagReport:
     """Ask the model, in batches, which command each waiting memory is about, and tag it; ``state`` counts the
-    calls, as from ``origin``."""
+    calls, as from ``origin``. ``now`` dates the run's receipts; ``clock`` gives the time a tag is written, after
+    the model answered."""
 
     try:
-        return _tag_commands(store, engine, budget=budget, now=now, state=state, origin=origin)
+        return _tag_commands(store, engine, budget=budget, now=now, state=state, origin=origin, clock=clock)
     finally:
         if state is not None:   # the calls made, even when a run ends with an error
             state.save()
 
 
-def _tag_commands(store: Store, engine: Any, *, budget: int, now: str, state: Any, origin: str) -> TagReport:
+def _as_asked(store: Store, record: RecordRow) -> RecordRow | None:
+    """The memory as it is now, when it is still the one the model was asked about: the same words, and still
+    waiting for a command (``candidate``). None when it was retired, reworded, or given a command meanwhile.
+
+    A model call takes minutes and holds no lock on the store, so an agent's tool call, a question or a sync
+    writes the row in between: the answer applied to the row as it was when asked took a new "disputed" off again
+    and dated the memory before its last change (review 2026-12-02, F4). Call it inside the transaction that
+    applies the answer, where no other writer comes between the reading and the writing."""
+
+    current = store.get(record.id)
+    if current is None or current.text != record.text or not candidate(current):
+        return None
+    return current
+
+
+def _looked_at(store: Store, record: RecordRow, now: str) -> str:
+    """When this run looked at ``record``: ``now``, the run's time, but never before a review of it that arrived
+    while the model was asked (another computer's, by sync), whose date a later sync would otherwise lose to."""
+
+    seen = store.review(fingerprint(record))
+    return max(now, seen["reviewed_at"]) if seen is not None else now
+
+
+def _tag_commands(store: Store, engine: Any, *, budget: int, now: str, state: Any, origin: str,
+                  clock: Callable[[], str] = journal.utc_now) -> TagReport:
     report = TagReport()
     batches = _batches(store, waiting(store))
     for number, batch in enumerate(batches):
@@ -164,7 +192,14 @@ def _tag_commands(store: Store, engine: Any, *, budget: int, now: str, state: An
             report.refused += len(batch)
             with store.transaction():
                 for record in batch:
-                    store.record_review(fingerprint(record), scope_key=SCOPE_KEY, outcome="failed", now=now)
+                    seen = store.review(fingerprint(record))
+                    if _as_asked(store, record) is None or (seen is not None and seen["outcome"] != "failed"):
+                        # Changed meanwhile, or looked at meanwhile on another computer: a refusal of what it was
+                        # is not counted against what it is, nor written over that review.
+                        report.changed += 1
+                        continue
+                    store.record_review(fingerprint(record), scope_key=SCOPE_KEY, outcome="failed",
+                                        now=_looked_at(store, record, now))
             continue
         report.calls += 1
         if state is not None:
@@ -176,12 +211,22 @@ def _tag_commands(store: Store, engine: Any, *, budget: int, now: str, state: An
             for record in batch:
                 if record.id not in given:
                     continue   # not answered: asked again next time
+                current = _as_asked(store, record)
+                if current is None:
+                    # No tag and no receipt: reworded, it waits again as what it now says; retired or given a
+                    # command meanwhile, it no longer waits.
+                    report.changed += 1
+                    continue
                 report.looked_at += 1
                 key = commands.valid_key(given[record.id].get("command"))
                 if key:
                     where = commands.valid_where(given[record.id].get("where"))
-                    store.set_tags(record.id, [*record.tags, commands.tag(key, where)], now=now)
+                    # Added to the tags it has now, so what was set or taken off meanwhile stays so; dated when
+                    # written, and never before the memory's last change.
+                    store.set_tags(current.id, [*current.tags, commands.tag(key, where)],
+                                   now=max(clock(), current.updated_at))
                     report.tagged += 1
                     report.keys[key] = report.keys.get(key, 0) + 1
-                store.record_review(fingerprint(record), scope_key=SCOPE_KEY, outcome="reviewed", now=now)
+                store.record_review(fingerprint(record), scope_key=SCOPE_KEY, outcome="reviewed",
+                                    now=_looked_at(store, record, now))
     return report

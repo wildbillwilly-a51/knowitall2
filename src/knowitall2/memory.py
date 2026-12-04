@@ -530,23 +530,49 @@ class Memory:
             project_id = project.id if project else None
             if scope == "project" and project is None:
                 raise MemoryInputError("No project was found for this folder, so there is nothing project-scoped to search.")
-            records = []
+            def allowed(row: RecordRow) -> bool:
+                return (scope == "everywhere" or
+                        scope == "global" and row.scope == "global" or
+                        scope == "project" and row.project_id == project_id or
+                        scope == "all" and (row.scope == "global" or row.project_id == project_id))
+
+            # An id an older briefing, file or note still holds may be of a memory since replaced: it leads to
+            # what stands in its place (ChatGPT review 2026-12-02, F7). The scope holds for the id asked for and
+            # for what is shown; a memory retired with nothing in its place (forgotten) stays unseen and unnamed.
+            records: list[RecordRow] = []
+            replaced: dict[str, str] = {}   # the id asked for, and the id of what is shown in its place
+            notes: list[str] = []
             for record_id in references:
                 row = self.store.get(record_id)
-                if row is None or row.status != "active":
+                if row is None or not allowed(row):
                     continue
-                allowed = (scope == "everywhere" or
-                           scope == "global" and row.scope == "global" or
-                           scope == "project" and row.project_id == project_id or
-                           scope == "all" and (row.scope == "global" or row.project_id == project_id))
-                if allowed:
+                if row.status == "superseded" and row.superseded_by:
+                    standing = self._standing(row)
+                    if standing is None:
+                        notes.append(f"[{row.id}] was replaced; no active memory that stands in its place was "
+                                     "found here.")
+                        continue
+                    if not allowed(standing):
+                        # Not the other project's project_path: this id would then be outside the scope.
+                        notes.append(f"[{row.id}] was replaced by a memory outside scope '{scope}'; look this id "
+                                     "up again with scope 'everywhere'.")
+                        continue
+                    replaced[row.id], row = standing.id, standing
+                elif row.status != "active":
+                    continue
+                if all(row.id != shown.id for shown in records):
                     records.append(row)
             records = records[:count]
             self._log_usage("recall", project, cleaned, [row.id for row in records])
+            shown_ids = {row.id for row in records}
+            notes = [f"[{old}] was replaced by [{new}], shown here." for old, new in replaced.items()
+                     if new in shown_ids] + notes
             if not records:
-                return (f"No active referenced memory is available in scope '{scope}'. "
-                        "For another project's records, use its project_path or scope 'everywhere'.")
-            return _format_recall(cleaned, records, project) + self._recall_rechecks(records)
+                return "\n".join([f"No active referenced memory is available in scope '{scope}'. "
+                                  "For another project's records, use its project_path or scope 'everywhere'.",
+                                  *notes])
+            return ("\n".join([_format_recall(cleaned, records, project), *notes])
+                    + self._recall_rechecks(records))
         terms = _query_terms(cleaned)
         match = _fts_match(terms)
         if match is None:
@@ -591,6 +617,22 @@ class Memory:
             text += self._related_recall_pointers(cleaned, records, project.id)
         offers = self._task_lines(project_id=None, record_ids=found)
         return text + ("\n" + "\n".join(offers) if offers else "")
+
+    # How many replacements of a replaced memory are followed: far more than any memory has had.
+    REPLACEMENT_STEPS = 25
+
+    def _standing(self, row: RecordRow) -> RecordRow | None:
+        """The active memory that stands in the place of a replaced one, through each replacement in turn; None
+        when the last one is retired or missing, or the steps go round or do not end (a pair synced out of
+        order may name each other)."""
+
+        seen: set[str] = set()
+        current: RecordRow | None = row
+        while (current is not None and current.status == "superseded" and current.superseded_by
+               and current.id not in seen and len(seen) < self.REPLACEMENT_STEPS):
+            seen.add(current.id)
+            current = self.store.get(current.superseded_by)
+        return current if current is not None and current.status == "active" else None
 
     def _related_recall_pointers(self, query: str, matches: list[RecordRow], project_id: str) -> str:
         """Offer bounded leads for an exact identity already present in a strong scoped match."""

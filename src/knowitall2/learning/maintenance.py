@@ -22,7 +22,7 @@ from .. import journal, review
 from ..secrets import redact
 from ..commands import COMMAND_TAG, RULE_TAG
 from ..memory import (
-    DISPUTED_TAG, PROVISIONAL_TAG, VERIFICATION_STRENGTH, Memory, MemoryInputError, _STOPWORDS as _SMALL_WORDS,
+    DISPUTED_TAG, PROVISIONAL_TAG, VERIFICATION_STRENGTH, Memory, MemoryInputError,
     _stem, in_users_words,
     fts_query, is_users_choice, keywords,
     same_statement, significant_words,
@@ -1596,23 +1596,49 @@ def correction_drops(before: str, after: str, *, disputed: str | None = None) ->
     makes one change: one word replaced by others ("1445" by "8443"), or one "not" added or removed. Removing
     a word with nothing in its place drops a claim ("encrypts and compresses" to "encrypts"), and so does
     replacing more than one word ("and compresses" by "daily"): a joining word such as "and" counts there,
-    since it joins two claims (Codex design review, 2026-12-02). Small words alone may change. A time word in
+    since it joins two claims (Codex design review, 2026-12-02). Only the small words of ``_SMALL_WORDS`` may
+    change beside the one change: the words that say nothing by themselves. A word that says which way, on what
+    condition, in what order, how surely or how many counts like any other ("from" to "to", "if" to "unless",
+    "should" to "will", "any" to "the": review 2026-12-02, F1), and so does a capital letter where it changes
+    what is meant ("-R" to "-r": ``_compared``). A time word in
     its phrase with a "not" the correction removes or replaces ("not deployed yet", "no longer", "not open
     anymore", "still not": ``_negation_companions``) goes with that "not" as one change ("not deployed yet" to
     "deployed", 2026-12-03); with a quote, only when that "not" is inside it.
 
     With ``disputed``, the review's quote of what is wrong (the final pass), the quote must be found in
-    ``before``: inside it anything may change, and outside it every word stays, with additions free (Codex
-    design review, 2026-12-02; earlier only names and numbers outside it were kept, review 2026-10-24 F-07b).
+    ``before``: inside it anything may change, and outside it every word stays but the small ones, with
+    additions free (Codex design review, 2026-12-02; earlier only names and numbers outside it were kept,
+    review 2026-10-24 F-07b).
     A quote not found there (or empty) does not show which part is wrong: the rule without one applies, and
     every hard detail (``lost_details``) the quote's words do not name stays too, since the final pass's
     corrections mostly reworded and lost them (review 2026-10-24, F-07b). Returns the words dropped or changed
     beyond the one change, in order; empty when the correction keeps the rest.
+
+    What it does not check: what a correction adds ("only", "if configured") may still narrow a claim it leaves
+    in place, and a small word may still change ("on" to "at"). It keeps words, not meaning.
+
+    The words are compared twice, and what either comparison finds counts: once as written where a capital
+    letter changes what is meant (``as_written``), and once in any case, as the rule always compared them. The
+    two line the words up differently where an option or a path is written in two ways, and each sees what the
+    other does not: as written, "-R" to "-r" is a change; in any case, "/srv/Shared" to "/srv/shared" is none,
+    so a "not" moved from behind that path to before it is seen as moved (Codex release review, 2026-12-04).
+    So nothing passes now that passed neither before.
     """
 
-    old, new = _compared_words(before), _compared_words(after)
-    quoted = _quoted_span(old, _compared_words(disputed)) if disputed is not None else None
-    opcodes = SequenceMatcher(a=old, b=new, autojunk=False).get_opcodes()
+    return (_correction_drops(before, after, disputed, as_written=True)
+            or _correction_drops(before, after, disputed, as_written=False))
+
+
+def _correction_drops(before: str, after: str, disputed: str | None, *, as_written: bool) -> list[str]:
+    """``correction_drops`` by one comparison of the words: ``as_written``, or in any case."""
+
+    (old, old_keys), (new, new_keys) = _compared(before), _compared(after)
+    if not as_written:
+        old_keys, new_keys = old, new
+    quoted = None
+    if disputed is not None:
+        quoted = _quoted_place(old, old_keys, disputed) if as_written else _quoted_span(old, _compared(disputed)[0])
+    opcodes = SequenceMatcher(a=old_keys, b=new_keys, autojunk=False).get_opcodes()
     companions = _negation_companions(
         before, {index for tag, start, end, _, _ in opcodes if tag != "equal" for index in range(start, end)})
     if quoted is not None:
@@ -1637,9 +1663,32 @@ def correction_drops(before: str, after: str, *, disputed: str | None = None) ->
             continue
         flips = ([word for word in removed if _POLARITY.fullmatch(word)]
                  + [word for word in added if _POLARITY.fullmatch(word)])
-        claims = [old[index] for index in range(start, end)
-                  if (old[index] not in _SMALL_WORDS or old[index] in _JOINING_WORDS)
-                  and not _POLARITY.fullmatch(old[index]) and index not in companions]
+        # Nothing here lets through what the rule refused when these words were small ones (0.12.18): it only
+        # counts more. Two things follow from counting "can", "could", "should", "will" and "would":
+        # - one of them replaced by its own "not" form ("can" to "cannot") stays one change, the "not", as it
+        #   was; each "not" form that comes in stands for one such word that goes, so "You can. So can I." to
+        #   "You cannot." still loses a claim (Codex release review, 2026-12-04);
+        # - the word inside a "not" form that goes counts like any other word that goes, unless it stays:
+        #   "won't" to "can", "mustn't" to "should" and "needn't" to "should" change the word besides the "not",
+        #   as the same corrections the other way round do (Codex implementation review, 2026-12-03).
+        # Any other word and its own "not" form ("must" to "mustn't") are two changes one way and one the other,
+        # as they always were.
+        comes_in = Counter(_affirmed(word) for word in added)   # the words whose "not" form comes in, how often
+        claims = []
+        for index in range(start, end):
+            if index in companions:
+                continue
+            word = old[index]
+            inside = _affirmed(word)   # the word a "not" form holds; None for any other word
+            if inside is not None:
+                if inside not in _SMALL_WORDS and inside not in added and not comes_in[inside]:
+                    claims.append(word)
+            elif word in _SMALL_WORDS or _POLARITY.fullmatch(word):
+                continue
+            elif word in _ONCE_SMALL and comes_in[word] > 0:
+                comes_in[word] -= 1
+            else:
+                claims.append(word)
         if tag == "insert":
             changes += flips
         elif tag == "delete":
@@ -1658,6 +1707,22 @@ def correction_drops(before: str, after: str, *, disputed: str | None = None) ->
     return []
 
 
+def _quoted_place(words: list[str], keys: list[str], disputed: str) -> tuple[int, int] | None:
+    """Where the quote of what is wrong stands in the memory (``words`` and their ``keys``: ``_compared``).
+
+    Where it was always found, in any case, when that place also says what the quote says as written. Else
+    where it stands as written ("-R" quoted where "-r" stands first), and else where it was always found (a
+    quote that writes an option the other way still names it). So a quote is found wherever it was found before,
+    and is moved from that place only to one that says exactly what it says: "--force nas01" quoted, with
+    "`--FORCE` nas01" before "--Force nas01", stays at the second (Codex release review, 2026-12-04)."""
+
+    quote, quote_keys = _compared(disputed)
+    before = _quoted_span(words, quote)
+    if before is not None and keys[before[0]:before[1]] == quote_keys:
+        return before
+    return _quoted_span(keys, quote_keys) or before
+
+
 def _quoted_span(words: list[str], quote: list[str]) -> tuple[int, int] | None:
     """Where ``quote``'s words stand together in ``words`` (start, end), or None when they do not."""
 
@@ -1669,8 +1734,38 @@ def _quoted_span(words: list[str], quote: list[str]) -> tuple[int, int] | None:
     return None
 
 
-# Small words that join two claims: replacing one along with a word drops a claim ("and compresses" to "daily").
-_JOINING_WORDS = frozenset({"and", "or", "but"})
+# The words a correction may change beside its one change, since they say nothing by themselves: articles, forms
+# of "be", "have" and "do", pronouns, and the prepositions that mostly change with the wording ("on" to "at").
+# The list is this rule's own. It was the search's list of words not worth looking up, which also holds words
+# that carry a claim, so a correction of one detail could turn another around unnoticed (review 2026-12-02, F1,
+# confirmed by Claude Code and Codex): a word that joins two claims ("and", "or", "but"), says which way
+# ("from", "to"), on what condition or in what order ("if", "when", "then"), how surely ("can", "could",
+# "should", "will", "would") or how many ("any", "anything"), and a verb ("know", "tell"). Those count like any
+# other word now, with or without a quote; a change to the search's list no longer changes this rule.
+_SMALL_WORDS = frozenset(
+    "a about an are as at be been by did do does for had has have how i in is it its me my of on our so that the "
+    "their them there these this those us was we were what where which who why with you your".split()
+)
+# The words that say how surely, which were small words before and count now (``_SMALL_WORDS``): replaced by
+# its own "not" form, such a word was never a change of its own, and still is not.
+_ONCE_SMALL = frozenset({"can", "could", "should", "will", "would"})
+# A "not" form that is not its word with "n't" after it.
+_NOT_FORMS = {"cannot": "can", "can't": "can", "won't": "will", "shan't": "shall", "ain't": "is"}
+
+
+def _affirmed(word: str) -> str | None:
+    """The word a "not" form says "not" of: "can" for "cannot" and "can't", "must" for "mustn't", "is" for
+    "isn't"; None for any other word.
+
+    Only of a word that counts as a "not" (``_POLARITY``): one test says what a "not" is, for counting it and
+    for the word inside it. A path that ends in "n't" ("/srv/Don't") is a word like any other; read as a "not"
+    form here and not there, it went with its change uncounted (Codex release review, 2026-12-04)."""
+
+    if not _POLARITY.fullmatch(word):
+        return None
+    if word in _NOT_FORMS:
+        return _NOT_FORMS[word]
+    return word[:-3] if len(word) > 3 and word.endswith("n't") else None
 
 # Time words that say only when a "not" holds, each in its own phrase: "no longer", "still not", and "not ...
 # yet" or "not ... anymore" in the same clause. Anywhere else they are words like any other ("the longer
@@ -1738,7 +1833,33 @@ def _negation_companions(before: str, changed: set[int]) -> dict[int, int]:
 def _compared_words(text: str) -> list[str]:
     """``text``'s words for a word-by-word comparison: casefolded, without the punctuation around them."""
 
-    return [word for word in (token.strip(".,;:!?()[]{}\"'").casefold() for token in text.split()) if word]
+    return _compared(text)[0]
+
+
+# Where a capital letter changes what is meant: an option of a command ("-R" is not "-r"), and a path as Linux
+# and macOS read it ("/mnt/Backup", "~/Projects", "./Logs", "../Shared"), also when written in backticks. Not a
+# name: this memory writes one host both ways ("NAS01", "nas01"), and a correction that only writes it the other
+# way changes nothing. Nor a word in capitals for emphasis ("NOT"). Backticks stay part of the word, as they
+# always were: "`-R`" is not "-R". Leaving them out of the comparison was tried and taken back the same day,
+# since it let a quote be found at a place that only resembled it (Codex release review, 2026-12-04).
+_CASE_MATTERS = re.compile(r"-{1,2}[A-Za-z]|~?/|\.{1,2}/")
+
+
+def _compared(text: str) -> tuple[list[str], list[str]]:
+    """``text``'s words for a word-by-word comparison, and position for position what makes two of them the same
+    word: the word itself, or, where a capital letter changes what is meant (``_CASE_MATTERS``), the word as it
+    is written. The comparison and the search for a quote go by the second, so "-R" is not taken for "-r"
+    (Codex review, 2026-12-03); what a word is (small, a "not") goes by the first."""
+
+    words: list[str] = []
+    keys: list[str] = []
+    for token in text.split():
+        written = token.strip(".,;:!?()[]{}\"'")
+        if not written.casefold():
+            continue
+        words.append(written.casefold())
+        keys.append(written if _CASE_MATTERS.match(written.strip("`")) else written.casefold())
+    return words, keys
 
 
 # Each input's significant words stay too: "nightly", "encrypted", "restic", "read-only" carry meaning that
