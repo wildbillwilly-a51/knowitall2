@@ -427,6 +427,13 @@ def maintain(
             targets = [target for section in sections for target in section.targets or ()]
             if not ours():
                 break
+            if kind == "periodic":
+                # The week's sample is spent when its call starts, noted as failed until it is answered, so a run
+                # stopped after the call never makes a second one the same week (review finding F6). A call
+                # refused before it starts spends it too.
+                with store.transaction():
+                    report.last_sample_at = _record_sample(memory, group, "failed")
+                sample_due = False
             try:
                 with ledger.context(purpose="maintenance", origin=origin, run=run):
                     answer = reviewer.review("\n\n".join(map(render_group, sections)))
@@ -1441,7 +1448,7 @@ def _can_wait_for_expiry(record: RecordRow, note: dict[str, Any] | None, expiry_
     if (note is None or note["facet"] != "status" or not _may_expire(record)
             or record.verification == "user_stated" or DISPUTED_TAG in record.tags
             or any(tag.startswith(COMMAND_TAG) for tag in record.tags)
-            or (record.confirmed_at or record.created_at) != record.created_at):
+            or (record.confirmed_at or record.created_at) > record.created_at):   # confirmed since it was saved
         return False
     try:
         return (_parse_time(note["written_at"]) >= _parse_time(record.updated_at)
@@ -1518,10 +1525,14 @@ def _combine(memory: Memory, records: list[RecordRow], text: str, detail: str, c
     source = {"observed": "observed", "unverified": "inferred"}[first.verification]
     project = memory.stored_project(first.project_id) if first.scope == "project" and first.project_id else None
     try:
-        # Dated like its newest input: old knowledge combined is not new (candidate review, C-L8).
+        # Dated like its newest input: old knowledge combined is not new (candidate review, C-L8). Its evidence is
+        # the inputs' own, all of one label (_not_combinable), so it is confirmed when the latest of them was, and
+        # unknown when none has a known date (undated imports): a save date is no confirmation (F3).
+        known = [record.confirmed_at for record in records if record.confirmed_at]
         result = memory.remember(combined, kind=kinds.pop() if len(kinds) == 1 else "fact", subjects=subjects,
                                  tags=tags, scope=first.scope, source=source, project=project, detect_project=False,
-                                 recorded_at=max(record.created_at for record in records))
+                                 recorded_at=max(record.created_at for record in records),
+                                 evidence_at=max(known) if known else None, undated=not known)
     except MemoryInputError as exc:
         return refused(f"not accepted ({exc})"[:120])
     holder = result.record

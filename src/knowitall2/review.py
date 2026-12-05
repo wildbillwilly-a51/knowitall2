@@ -40,7 +40,7 @@ from . import journal
 from .secrets import redact
 from .memory import (
     DISPUTED_TAG, QUESTION_CHECK_DAYS, QUESTION_REVIEW_DAYS, VERIFICATION_STRENGTH, Memory, MemoryInputError,
-    is_users_choice,
+    confirmation_after, is_users_choice,
 )
 from .store import RecordRow, Store
 from .question_schema import check_question
@@ -445,7 +445,7 @@ def list_questions(memory: Memory, *, limit: int = LIST_LIMIT, how_to_answer: st
             lines.append("   (No one has looked into this one yet.)")
         lines.extend(f"   - {option['key']}: {option['label']}" for option in question["labels"])
         if question["not_sure"]:
-            lines.append(f"   (If the user is not sure: {question['not_sure']}.)")
+            lines.append("   (If the user is not sure: not_sure.)")
     if len(questions) > limit:
         lines.append(f"(+{len(questions) - limit} more after these are answered.)")
     return "\n".join(lines)
@@ -458,7 +458,11 @@ def answer(memory: Memory, question_id: str, choice: str) -> str:
     so two answers given at once never both apply.
     """
 
+    # "Not sure" (the app's button, or an agent passing it on) closes the question as its NOT_SURE choice, but
+    # vouches for nothing, so it dates nothing (F3).
+    vouched = choice != "not_sure"
     question = _still_open(memory, question_id)
+    choice = choice if vouched else NOT_SURE.get(question["kind"], "")
     _check_choice(question, choice)
     with memory.store.transaction():
         question = _still_open(memory, question_id)
@@ -469,7 +473,7 @@ def answer(memory: Memory, question_id: str, choice: str) -> str:
             _close_tasks(memory, question["id"], "done")
             return (f"[{question['id']}] no longer applies: its memories changed since it was asked. "
                     "Nothing else was done.")
-        outcome = _apply(memory, question, records, choice)
+        outcome = _apply(memory, question, records, choice, vouched=vouched)
         _close_tasks(memory, question["id"], "done")
         memory.record_event(
             "answer", outcome, outcome=choice, record_ids=question["record_ids"],
@@ -530,8 +534,10 @@ def settle(memory: Memory, question: dict[str, Any], choice: str, *, by: str, ev
                 if refusal is not None:
                     refusal.append(why)
                 return None
-            if verification != newer.verification:
-                memory.store.set_verification(newer.id, verification, now=now)
+            # A check made now confirms the newer memory, raising an unverified one, dating it either way (F3). The
+            # settle tool asks for what this session showed, so its report is dated when it is made.
+            held, confirmed = confirmation_after(newer, "observed" if checked else None, now)
+            memory.store.set_confirmation(newer.id, verification=held, confirmed_at=confirmed, now=now)
             if memory.supersede_checked(older.id, newer.id, actor=actor, operation="settle", reason=note) != memory.ALLOWED:
                 return None
             outcome = f"[{newer.id}] is right and replaces [{older.id}]."
@@ -547,11 +553,16 @@ def settle(memory: Memory, question: dict[str, Any], choice: str, *, by: str, ev
                 return None
             if memory.retire_checked(newer.id, actor=actor, reason=note) != memory.ALLOWED:
                 return None
-            memory.store.confirm(older.id, verification=verification, now=now)
+            # Only a check made now confirms the older memory; a judgment without one dates nothing (F3).
+            held, confirmed = confirmation_after(older, "observed" if checked else None, now)
+            memory.store.set_confirmation(older.id, verification=held, confirmed_at=confirmed, now=now)
             outcome = f"[{older.id}] is still right; retired [{newer.id}]."
         else:
-            memory.store.confirm(older.id, verification=older.verification, now=now)
-            memory.store.confirm(newer.id, verification=newer.verification, now=now)
+            # "Both hold" says nothing new of either's details, so neither label rises; a check made now dates
+            # each it is as strong as, and a judgment without one dates neither (F3).
+            for record in (older, newer):
+                held, confirmed = confirmation_after(record, "observed" if checked else None, now, raise_label=False)
+                memory.store.set_confirmation(record.id, verification=held, confirmed_at=confirmed, now=now)
             outcome = f"Kept both [{older.id}] and [{newer.id}]; they do not conflict."
         _close(memory, current["id"], f"{choice} (settled by {by})")
         _close_tasks(memory, current["id"], "done")
@@ -907,7 +918,7 @@ def _check_choice(question: dict, choice: str) -> None:
         raise MemoryInputError(f"Unknown choice {choice!r}; use one of: {', '.join(keys)}.")
 
 
-def _apply(memory: Memory, question: dict, records: list[RecordRow], choice: str) -> str:
+def _apply(memory: Memory, question: dict, records: list[RecordRow], choice: str, *, vouched: bool = True) -> str:
     now = memory.now()
     if question["kind"] == "conflict":
         older, newer = records
@@ -920,15 +931,14 @@ def _apply(memory: Memory, question: dict, records: list[RecordRow], choice: str
             memory.store.confirm(older.id, verification="user_stated", now=now)
             outcome = f"Kept [{older.id}]; retired [{newer.id}]."
         else:
-            # "They don't conflict" is not the user vouching for every detail, so
-            # each memory keeps its own verification and is only refreshed.
-            memory.store.confirm(older.id, verification=older.verification, now=now)
-            memory.store.confirm(newer.id, verification=newer.verification, now=now)
+            # "Both" says they do not conflict (they may describe different things or times), not that each is
+            # true now, so each keeps its label and its date (F3).
             outcome = f"Kept both [{older.id}] and [{newer.id}] as they are."
     elif question["kind"] == "still_true":
         [stated] = records
         if choice == "keep":
-            memory.store.confirm(stated.id, verification="user_stated", now=now)
+            if vouched:
+                memory.store.confirm(stated.id, verification="user_stated", now=now)
             outcome = f"Kept [{stated.id}]."
         else:
             memory.retire_checked(stated.id, actor="user", reason="the user said it is no longer true")

@@ -272,12 +272,13 @@ class GuardTests(HomeCase):
         engine.run("x", schema=OUTPUT_SCHEMA, system_prompt="THE LEARNING PROMPT")
         self.assertFalse(any(item.startswith("model_instructions_file=") for item in plain["command"]))
 
-    def test_a_timeout_ran_but_is_charged_to_no_budget(self) -> None:
+    def test_a_timeout_ran_and_is_charged(self) -> None:
+        # Review finding F6: the engine ran until it was stopped and may have used the provider's work.
         def runner(command, **kwargs):
             raise subprocess.TimeoutExpired(command, 1)
         with self.assertRaises(ExtractionError) as error:
             self.engine(runner).run("x", schema=OUTPUT_SCHEMA, system_prompt="test")
-        self.assertFalse(chargeable(error.exception))
+        self.assertTrue(chargeable(error.exception))
         [end] = self.events("end")
         self.assertEqual(("confirmed", "blocked", "timeout"), (end["launch"], end["outcome"], end["category"]))
 
@@ -316,8 +317,9 @@ class ChargeRuleTests(unittest.TestCase):
     def test_only_answers_and_launched_content_failures_are_charged(self) -> None:
         self.assertTrue(chargeable(None))
         self.assertTrue(chargeable(CONTENT()))
+        self.assertTrue(chargeable(ExtractionError("timed out", blocking=True, category="timeout")))   # F6
         for error in (BLOCKED(), REFUSED(), NOT_STARTED(), RuntimeError("bug"),
-                      ExtractionError("timed out", blocking=True, category="timeout")):
+                      ExtractionError("timed out", blocking=True, category="timeout", attempted=False)):
             self.assertFalse(chargeable(error), error)
 
 

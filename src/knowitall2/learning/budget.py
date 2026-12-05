@@ -9,8 +9,14 @@ A reservation still pending counts at once: the model may have run. ``LearnerSta
 beside its own entries, once per call (by its ledger id), so a call is never counted twice.
 
 The file is this computer's alone (``learner/budget.db``), outside the memory store, so a store copied or put back
-never carries another computer's charges. Calls the user started (origin "user") count elsewhere and wait for no
-budget; they are not reserved.
+never carries another computer's charges: allowances are each computer's, not a meter shared with the others or
+the provider's own usage limit. Calls the user started (origin "user") count elsewhere and wait for no budget;
+they are not reserved.
+
+An attempt is counted from when it was launched, the reservation's time, also once the learner saved its own
+entry for it (review finding F6, 2026-12-02). The cap is checked before the reservation, not in its
+transaction: budgeted calls are made one at a time, under the learner lock and, for shared upkeep, the
+maintenance turn.
 """
 
 from __future__ import annotations

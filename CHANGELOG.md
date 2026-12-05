@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.12.21 (2026-12-05)
+
+This release changes both the server and the computers. Update the server
+first: computers on earlier versions keep syncing with it, without the new
+checks they do not send for.
+
+- **A memory's "last confirmed" date is the date of what confirmed it.**
+  Saying a memory again with weaker support, such as an agent repeating what
+  a command once showed, marked it confirmed that day: old evidence looked
+  new, and a status could stay in use past its time. Only support at least
+  as strong as the memory's label now moves the date, and only to when that
+  support was given: for the learner, the time of the chat it read, not when
+  it read it. Weaker support, or support with no known time, changes
+  nothing. A memory imported without dates has no confirmed date, and its
+  age counts from when it was first saved. Recall shows when a memory was
+  first saved and when it was last confirmed. The server keeps the latest
+  confirmation whichever computer's version it keeps, and a status that ran
+  out comes back only with support as strong and later. Limits: a computer
+  on an earlier version still moves the date on a weaker repeat on that
+  computer; the time of a chat is that of the user's message or the end of
+  the part read; a check an agent reports when it settles a question counts
+  as made then.
+- **A memory is retired only once the memory that replaces it is on the
+  server.** The server could take the retirement and refuse the
+  replacement, leaving neither in use (both stayed in history). The
+  retirement now waits until the replacement is taken, and is set aside
+  with it when it is refused. The server also checks that the replacement
+  is in use, in the right place, and still says what it said when the
+  memory was retired; a replacement merged with the same words saved on
+  another computer counts. No chain of replacements can lead back to the
+  memory it starts from. Limits: from computers on earlier versions, the
+  server checks only that last point; a change sent before this update
+  counts as taken; only replacements and maintenance passes wait this way,
+  not other changes saved together.
+- **A maintenance pass counts as finished only when the server took its
+  changes.** A background maintenance pass whose changes the server refused,
+  or replaced with another computer's version, was still treated as done:
+  its note of what it had reviewed went out and its turn ended as though
+  its changes were in. The pass now keeps its turn until its own changes
+  are settled, its notes wait for those changes and are set aside with them
+  when they are refused, and a health notice says when some were refused or
+  replaced. An earlier refusal unrelated to the pass does not hold it up.
+  The catalog command run by hand works the same way. Limit: a pass's notes
+  wait for all of its changes, not only the ones they are about.
+- **A model call counts against the allowance even when it times out, on
+  the day it started.** A call that timed out after it started was not
+  counted, and a call was dated by when it finished, so the same call could
+  count on a different day before and after it finished. A started call
+  that times out now counts, every call is dated by when it started, and
+  the weekly sample is marked used before its call, so an interrupted one
+  is not taken again. Limits: a weekly sample refused before it starts is
+  used up for that week; with several computers, the sample can be taken a
+  second time after a computer was interrupted while holding it.
+
 ## 0.12.20 (2026-12-04)
 
 - **"Observed" now needs a command that printed what the memory says.** The

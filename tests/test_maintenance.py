@@ -233,6 +233,36 @@ class StatusTests(MaintenanceTestCase):
                          [self.store.get(record.id).status for record in (old, said, fresh, renewed)])
         self.assertIn("status", self.store.get(old.id).retired_reason)
 
+    def test_a_weaker_repeat_does_not_keep_a_status_from_expiring(self) -> None:
+        # F3: an inference repeating an observed status is no new evidence that it still holds; an observation is.
+        from knowitall2.learning.maintenance import retire_old_status
+
+        said_again = self.catalog_status("The alpha nightly build is currently red.")
+        seen_again = self.catalog_status("The alpha import currently has a backlog.")
+        self.clock.value = "2026-10-03T12:00:00Z"
+        Memory(self.store, agent="codex", clock=self.clock).remember(
+            "The alpha nightly build is currently red.", project_path=self.project, scope="project", source="inferred")
+        Memory(self.store, agent="codex", clock=self.clock).remember(
+            "The alpha import currently has a backlog.", project_path=self.project, scope="project",
+            source="observed", session="s-later")
+        self.clock.value = "2026-10-05T12:00:00Z"
+        self.assertEqual(1, retire_old_status(self.memory))
+        self.assertEqual(("retired", "active"), (self.status(said_again.id), self.status(seen_again.id)))
+
+    def test_a_status_learned_from_an_earlier_chat_still_waits_for_expiry(self) -> None:
+        # Its confirmation is the chat's time, before it was saved: that is not "confirmed since it was saved".
+        from knowitall2.learning.maintenance import _can_wait_for_expiry
+
+        record = self.memory.remember("The alpha nightly build is currently red.", project_path=self.project,
+                                      scope="project", source="observed", evidence_at="2026-09-26T12:00:00Z").record
+        self.store.set_note(record.id, headline="Temporary status", system_id=None, facet="status",
+                            written_by="catalog", now=self.clock())
+        note = self.store.notes_for([record.id])[record.id]
+        record = self.store.get(record.id)
+        self.assertEqual("2026-09-26T12:00:00Z", record.confirmed_at)
+        from datetime import datetime, timezone
+        self.assertTrue(_can_wait_for_expiry(record, note, datetime(2026, 9, 20, tzinfo=timezone.utc)))
+
 
 class TurnTests(StatusTests):
     """Codex design review, 2026-12-02: maintenance works only while the maintenance turn is this computer's."""
@@ -447,6 +477,33 @@ class GateTests(MaintenanceTestCase):
                                              "text": whole, "reason": ""}]]))
         holder = self.store.get(self.store.get(first.id).superseded_by)
         self.assertEqual(("2026-09-28T12:00:00Z", ()), (holder.created_at, tuple(holder.tags)))
+
+    def test_combined_memories_of_unknown_evidence_time_keep_it_unknown(self) -> None:
+        # Codex's final review of F3: two undated imports combined got the newer one's save date as a confirmation.
+        first = self.memory.remember("The NAS nas01 shares media over SMB.", project_path=self.project,
+                                     subjects=["NAS"], undated=True).record
+        self.clock.value = "2026-09-28T12:00:00Z"
+        second = self.memory.remember("nas01 exports /volume1/media read-only.", project_path=self.project,
+                                      subjects=["nas01"], undated=True).record
+        self.clock.value = "2026-10-01T12:00:00Z"
+        whole = "The NAS nas01 shares media over SMB, exporting /volume1/media read-only."
+        self.run_maintenance(FakeReviewer([[{"kind": "combine", "keep_id": "", "ids": [first.id, second.id],
+                                             "text": whole, "reason": ""}]]))
+        holder = self.store.get(self.store.get(first.id).superseded_by)
+        self.assertEqual(("2026-09-28T12:00:00Z", None), (holder.created_at, holder.confirmed_at))
+
+    def test_a_combined_memory_is_confirmed_when_its_inputs_last_were(self) -> None:
+        # F3: its evidence is the inputs' own, so its confirmation date is theirs, not its newest input's creation.
+        first = self.save("The NAS nas01 shares media over SMB.", subjects=["NAS"])
+        second = self.save("nas01 exports /volume1/media read-only.", subjects=["nas01"])
+        self.clock.value = "2026-09-30T12:00:00Z"
+        self.memory.remember("The NAS nas01 shares media over SMB.", project_path=self.project, session="s-again")
+        self.clock.value = "2026-10-01T12:00:00Z"
+        whole = "The NAS nas01 shares media over SMB, exporting /volume1/media read-only."
+        self.run_maintenance(FakeReviewer([[{"kind": "combine", "keep_id": "", "ids": [first.id, second.id],
+                                             "text": whole, "reason": ""}]]))
+        holder = self.store.get(self.store.get(first.id).superseded_by)
+        self.assertEqual(("2026-09-27T12:00:00Z", "2026-09-30T12:00:00Z"), (holder.created_at, holder.confirmed_at))
 
     def test_a_better_verified_copy_is_never_retired_by_a_fuller_one(self) -> None:
         full = self.save("The NAS is nas01 at 10.0.0.5, reached over SSH as admin.")
@@ -920,6 +977,28 @@ class ScheduleTests(MaintenanceTestCase):
             self.assertEqual(1, report.calls)
             kinds.append(self.state.calls[-1]["review_class"])
         self.assertEqual(["periodic"] + ["first"] * 6 + ["periodic"], kinds)
+
+    def test_a_run_stopped_during_the_weekly_sample_makes_no_second_one_that_week(self) -> None:
+        # Review finding F6: a stop after the sample's call started left the sample due, so the next run sampled
+        # (and was charged) again.
+        from knowitall2.learning.maintenance import mark_reviewed
+
+        old = [self.save(text) for text in ("The NAS uses SMB.", "The router uses DHCP.")]
+        mark_reviewed(self.memory, old)
+        self.clock.value = "2026-11-01T12:00:00Z"
+        self.save("The project wiki has a migration instruction for edition 1.")
+
+        class Stopped:
+            last_usage = last_attempt = None
+
+            def review(self, text):
+                raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_maintenance(Stopped(), budget=1)
+        self.state = LearnerState(self.state.path)
+        report = self.run_maintenance(FakeReviewer([[]]), budget=1)
+        self.assertEqual((1, "first"), (report.calls, self.state.calls[-1]["review_class"]))
 
     def test_same_scope_refill_preserves_the_other_scopes_and_the_oldest_target(self) -> None:
         from collections import deque

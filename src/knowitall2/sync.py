@@ -383,6 +383,21 @@ def parents_of(table: SyncedTable, row: dict[str, Any]) -> list[tuple[str, str]]
             if isinstance(row.get(column), str) and row[column]]
 
 
+def successor_of(table: SyncedTable, row: dict[str, Any]) -> str | None:
+    """The memory that replaces this one, when it is marked replaced."""
+
+    successor = row.get("superseded_by") if table.name == "records" and row.get("status") == "superseded" else None
+    return successor if isinstance(successor, str) and successor else None
+
+
+def depends_on(table: SyncedTable, row: dict[str, Any]) -> list[tuple[str, str]]:
+    """What sending this row waits for: its parents, and the memory that replaces it (review finding F8). Only
+    for sending; a fetched row waits for its parents alone (``without_parents``)."""
+
+    successor = successor_of(table, row)
+    return [*parents_of(table, row), *([("records", successor)] if successor else [])]
+
+
 def usable(store: Store, changes: Sequence[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[tuple[dict, str]]]:
     """Split fetched changes into those this version can save and those it cannot, each with the reason.
 
@@ -544,10 +559,13 @@ def rejections(store: Store) -> list[dict[str, Any]]:
         raise SyncError("the local rejected-change queue needs repair; it has been preserved") from exc
 
 
-def quarantine(store: Store, operation: dict, reason: str, *, waits_for: tuple[str, str] | None = None) -> None:
+def quarantine(store: Store, operation: dict, reason: str, *, waits_for: tuple[str, str] | None = None,
+               waits_seq: int | None = None, waits: list[list[Any]] | None = None) -> None:
     """Retain terminal refusals locally, without publishing or repeatedly sending poison content.
 
     ``waits_for`` names the refused row (table, key) this one belongs to: sending it again is retried with it.
+    ``waits_seq``: the change of it this one waited for, which a retry of this one alone waits for again.
+    ``waits``: every prerequisite still unmet, [table, key, change, what it said], all waited for again on retry.
     """
     from .secrets import redact
     items = [item for item in rejections(store)
@@ -557,7 +575,11 @@ def quarantine(store: Store, operation: dict, reason: str, *, waits_for: tuple[s
              "reason": redact(str(reason))[:600], "at": journal.utc_now(), "sensitive": sensitive,
              "operation": None if sensitive else operation}
     if waits_for is not None:
-        entry["waits_for"] = list(waits_for)
+        entry["waits_for"] = list(waits_for[:2])
+    if isinstance(waits_seq, int):
+        entry["waits_seq"] = waits_seq
+    if waits:
+        entry["waits"] = waits
     items.append(entry)
     store.set_meta(REJECTIONS_KEY, json.dumps(items))
 
@@ -571,7 +593,7 @@ def refused_parent(store: Store, table: SyncedTable, row: dict[str, Any], *,
     """
 
     refused = {(item["table"], item["key"]) for item in rejections(store)} | set(also)
-    return next((parent for parent in parents_of(table, row) if parent in refused), None)
+    return next((parent for parent in depends_on(table, row) if parent in refused), None)
 
 
 def resolve_rejection(store: Store, identifier: str, *, retry: bool = False) -> None:
@@ -586,14 +608,26 @@ def resolve_rejection(store: Store, identifier: str, *, retry: bool = False) -> 
             current = read_row(store.connection, table, item["key"])
             if current is None or contains_secret(json.dumps(current, ensure_ascii=False)):
                 raise SyncError("correct or remove the sensitive/missing local content before retrying")
-            store.connection.execute("INSERT INTO changes (tbl, key, op) VALUES (?, ?, 'upsert')",
-                                     (item["table"], item["key"]))
-            # The rows set aside because the server refused this one go again with it.
-            children = [old for old in items if old.get("waits_for") == [item["table"], item["key"]]]
-            for child in children:
-                store.connection.execute("INSERT INTO changes (tbl, key, op) VALUES (?, ?, 'upsert')",
-                                         (child["table"], child["key"]))
-            items = [old for old in items if old not in children]
+            again = store.connection.execute("INSERT INTO changes (tbl, key, op) VALUES (?, ?, 'upsert')",
+                                             (item["table"], item["key"])).lastrowid
+            renewed = {(item["table"], item["key"]): again}
+            if item.get("waits_for"):   # retried by itself, it still waits for what it was set aside for
+                _wait_again(store, item, again, renewed)
+            # The rows set aside because of this one, and those set aside because of them, go again with it, each
+            # waiting again for all it waited for: the rows sent again by their new change, the others as before.
+            requeued, parents = [], [(item["table"], item["key"])]
+            while parents:
+                parent = parents.pop()
+                for child in items:
+                    if tuple(child.get("waits_for") or ()) != parent or child in requeued:
+                        continue
+                    seq = store.connection.execute("INSERT INTO changes (tbl, key, op) VALUES (?, ?, 'upsert')",
+                                                   (child["table"], child["key"])).lastrowid
+                    renewed[(child["table"], child["key"])] = seq
+                    _wait_again(store, child, seq, renewed)
+                    requeued.append(child)
+                    parents.append((child["table"], child["key"]))
+            items = [old for old in items if old not in requeued]
         else:
             # Dismiss means keep the server's version. Re-fetch it even if our pull cursor passed it.
             store.set_meta(CURSOR_KEY, "0")
@@ -601,6 +635,10 @@ def resolve_rejection(store: Store, identifier: str, *, retry: bool = False) -> 
 
 
 def clear_rejections(store: Store, operation: dict) -> None:
+    """The row was accepted: its own refusal goes. The rows set aside waiting for it stay: what they waited for
+    was a change of it the server did not take, which a later accepted version need not hold; they go again when
+    the user retries that row (``resolve_rejection``), with every row set aside behind them."""
+
     items = rejections(store)
     kept = [item for item in items if (item["table"], item["key"]) != (operation["table"], operation["key"])]
     if kept != items:
@@ -674,9 +712,9 @@ def note_parents(store: Store, table: SyncedTable, row: dict[str, Any]) -> None:
     connection = store.connection
     refused = {(item["table"], item["key"]) for item in rejections(store)}
     with store.transaction():
-        for column, parent in parent_links(table):
-            value = row.get(column)
-            if value is None or (parent.name, value) in refused:
+        for name, value in depends_on(table, row):   # its parents, and the memory that replaces it (F8)
+            parent = SYNCED_TABLES[name]
+            if (name, value) in refused:
                 continue
             connection.execute(
                 f"INSERT INTO changes (tbl, key, op) SELECT ?, {parent.key}, 'upsert' FROM {parent.name} "
@@ -739,7 +777,269 @@ def pending_operations(
         if row:
             operation["row"] = row
         operations.append(operation)
-    return operations
+    return _replacements_after_theirs(connection, prefix, operations)
+
+
+def _operation_id(connection: sqlite3.Connection, prefix: str, table: SyncedTable, key: str) -> str | None:
+    """The id this row's pending operation has now (``pending_operations``), or None when it has none."""
+
+    through = connection.execute("SELECT MAX(seq) FROM changes WHERE tbl = ? AND key = ?",
+                                 (table.name, key)).fetchone()[0]
+    if through is None:
+        return None
+    row = read_row(connection, table, key)
+    digest = hashlib.sha256(json.dumps(row, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:10]
+    return f"{prefix}-{through}-{digest}"
+
+
+def _replacements_after_theirs(connection: sqlite3.Connection, prefix: str,
+                               operations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A memory marked replaced names the change of its replacement still to send (``after``), and goes after it
+    when both are in the batch: the server takes the step only once that change is accepted (review finding F8)."""
+
+    records = SYNCED_TABLES["records"]
+    ordered = list(operations)
+    for operation in operations:
+        successor = successor_of(records, operation.get("row") or {}) if operation["table"] == "records" else None
+        if successor is None:
+            continue
+        noted = connection.execute("SELECT content FROM retired_into WHERE key = ? AND successor = ?",
+                                   (operation["key"], successor)).fetchone()
+        if noted is not None:   # what the replacement said when this memory was replaced by it
+            operation["successor_content"] = json.loads(noted[0])
+        # Only the replacement's change the retirement was made against (its edge, noted then) is waited for on
+        # the server; a later edit of the replacement is not, so losing that edit to a newer one elsewhere does
+        # not refuse the retirement (Codex check, 2026-12-05).
+        waited = connection.execute(
+            "SELECT 1 FROM change_after WHERE tbl = 'records' AND key = ? AND seq <= ? AND dep_tbl = 'records' "
+            "AND dep_key = ? AND kind = 'replacement'", (operation["key"], operation["through"], successor)
+        ).fetchone()
+        after = _operation_id(connection, prefix, records, successor) if waited else None
+        if after is None:
+            continue
+        operation["after"] = after
+        theirs = next((index for index, item in enumerate(ordered)
+                       if item["table"] == "records" and item["key"] == successor), None)
+        if theirs is not None and theirs > ordered.index(operation):
+            ordered.remove(operation)
+            ordered.insert(ordered.index(next(item for item in ordered
+                                              if item["table"] == "records" and item["key"] == successor)) + 1,
+                           operation)
+    return ordered
+
+
+TURN_TRIGGER = "turn_writes_capture"
+
+
+def capture_turn_writes(store: Store) -> str:
+    """Note each change this store's own connection makes from now on as the maintenance turn's (review finding
+    F5, 2026-12-02), and return the turn's id. A temporary trigger notes it with the change, in the same write, so
+    another process's changes (an agent's chat) are never taken for the turn's. Each sync records how the server
+    settled them (``settle_turn_writes``), whichever process sends them. An earlier turn's notes go."""
+
+    turn = uuid.uuid4().hex[:16]
+    connection = store.connection
+    with store.transaction():
+        connection.execute("DELETE FROM turn_writes")
+    connection.execute(f"DROP TRIGGER IF EXISTS temp.{TURN_TRIGGER}")
+    # What a memory's change says that matters (_MATERIAL), so a version sent later can be told from it.
+    material = "json_array(" + ", ".join(f"r.{column}" for column in _MATERIAL) + ")"
+    connection.execute(
+        f"CREATE TEMP TRIGGER {TURN_TRIGGER} AFTER INSERT ON changes BEGIN "
+        f"INSERT OR IGNORE INTO turn_writes (seq, turn, tbl, key, material) VALUES (NEW.seq, '{turn}', NEW.tbl, "
+        f"NEW.key, (SELECT {material} FROM records r WHERE NEW.tbl = 'records' AND r.id = NEW.key)); END"
+    )
+
+    def depend_within(start: int) -> None:
+        # What else the turn wrote with a memory's change in one transaction (a review's receipt, a recheck it
+        # deleted) waits for that change: published without it, it would tell the next holder the work was done.
+        connection.execute(
+            "INSERT OR IGNORE INTO change_after (tbl, key, seq, dep_tbl, dep_key, dep_seq, dep_material) "
+            "SELECT d.tbl, d.key, d.seq, 'records', r.key, r.seq, r.material FROM turn_writes d JOIN turn_writes r "
+            "ON r.turn = d.turn AND r.tbl = 'records' AND r.seq > ? "
+            "WHERE d.turn = ? AND d.seq > ? AND d.tbl != 'records'", (start, turn, start))
+
+    store.before_commit = depend_within
+    return turn
+
+
+def stop_capture(store: Store) -> None:
+    store.connection.execute(f"DROP TRIGGER IF EXISTS temp.{TURN_TRIGGER}")
+    store.before_commit = None
+
+
+# A memory's columns that say what it is, as opposed to labels and bookkeeping (``capture_turn_writes``).
+_MATERIAL = ("status", "superseded_by", "retired_reason", "text", "kind", "verification", "scope", "project_id")
+# Of those, what a memory says and where, which is all a memory replaced by it needs to be on the server: the
+# server checks the rest of the chain (``exchange._check_replacement``).
+_CONTENT = tuple(_MATERIAL.index(column) for column in ("text", "kind", "scope", "project_id"))
+
+
+def _content(material: str | None) -> list[Any] | None:
+    if not material:
+        return None
+    values = json.loads(material)
+    return [values[index] for index in _CONTENT] if isinstance(values, list) and len(values) == len(_MATERIAL) \
+        else None
+
+
+def settle_turn_writes(store: Store, operation: dict[str, Any], outcome: str,
+                       kept: dict[str, Any] | None = None) -> None:
+    """How the server settled the changes this operation carried: accepted, overridden (it kept a newer version,
+    or what was sent no longer said what the turn wrote), or refused (set aside here). Kept for every change
+    (``change_settled``, what a change waiting for it reads) and for a maintenance turn's (``turn_writes``).
+    ``kept``: the version the server holds, when its answer gives it (a copy folded into the same memory saved
+    elsewhere is held as replaced), which is what counts over the version sent (Codex check, 2026-12-05)."""
+
+    through = operation.get("through")
+    if not isinstance(through, int):
+        return
+    connection = store.connection
+    row = kept if isinstance(kept, dict) else operation.get("row")
+    # What the server holds of the version sent, so a change that waits for an earlier one of the row can tell
+    # whether the server got what it waited for, or a version changed since (coalesced into one send).
+    sent = (json.dumps([row.get(column) for column in _MATERIAL])
+            if operation["table"] == "records" and isinstance(row, dict) else None)
+    connection.execute("INSERT OR REPLACE INTO change_settled (tbl, key, through, outcome, material) "
+                       "VALUES (?, ?, ?, ?, ?)", (operation["table"], operation["key"], through, outcome, sent))
+    turns = outcome
+    if outcome == "accepted" and operation["table"] == "records" and isinstance(row, dict):
+        # The version sent is the row as it was at the sync: a later change made here (the user restoring it in
+        # the app) may have undone what the turn wrote, which then never reached the server.
+        latest = connection.execute(
+            "SELECT material, seq FROM turn_writes WHERE tbl = 'records' AND key = ? AND seq <= ? "
+            "AND outcome IS NULL ORDER BY seq DESC LIMIT 1", (operation["key"], through)).fetchone()
+        if latest is not None and latest[0] is not None and json.loads(latest[0]) != [row.get(column)
+                                                                                      for column in _MATERIAL]:
+            turns = "overridden"
+            # The same outcome for what waits for the turn's change (a receipt written with it): that change never
+            # reached the server; the later change that undid it did.
+            # What the server holds stays with it: a memory replaced by this one may still find its words there
+            # (folded into the same memory saved elsewhere), while a receipt waiting for the exact write does not.
+            connection.execute("INSERT OR REPLACE INTO change_settled (tbl, key, through, outcome, material) "
+                               "VALUES ('records', ?, ?, 'overridden', ?)", (operation["key"], latest[1], sent))
+    connection.execute(
+        "UPDATE turn_writes SET outcome = ? WHERE tbl = ? AND key = ? AND seq <= ? AND outcome IS NULL",
+        (turns, operation["table"], operation["key"], through))
+    connection.execute("DELETE FROM change_after WHERE tbl = ? AND key = ? AND seq <= ?",
+                       (operation["table"], operation["key"], through))
+
+
+def forget_settled(store: Store, *, before: str) -> None:
+    """Old settlements go, except those a change still waiting for one may need: one it waits for, or any a row
+    set aside waits for (read again when it is retried), whatever became of the row that made it."""
+
+    named = set()
+    for item in rejections(store):
+        for needed in [item.get("waits_for"), *(item.get("waits") or [])]:
+            if isinstance(needed, list) and len(needed) >= 2:
+                named.add(f"{needed[0]}/{needed[1]}")
+    named = sorted(named)
+    store.connection.execute(
+        "DELETE FROM change_settled WHERE at < ? AND NOT EXISTS (SELECT 1 FROM change_after a "
+        "WHERE a.dep_tbl = change_settled.tbl AND a.dep_key = change_settled.key) "
+        "AND change_settled.tbl || '/' || change_settled.key NOT IN (SELECT value FROM json_each(?))",
+        (before, json.dumps(named)))
+
+
+def _wait_again(store: Store, item: dict[str, Any], seq: int, renewed: dict[tuple[str, str], int]) -> None:
+    """The set-aside row ``item``, sent again as change ``seq``, waits again for every prerequisite it had
+    (``waits``): the exact change and what it said, or, for a row sent again in the same retry (``renewed``),
+    its new change; a later edit of a prerequisite the server accepted is no stand-in (Codex release-candidate
+    review). An entry from before kept only the row it waits for: its latest change the server did not take."""
+
+    connection = store.connection
+    waits = item.get("waits")
+    if not waits and item.get("waits_for"):
+        dep_tbl, dep_key = item["waits_for"][:2]
+        dep_seq = item.get("waits_seq")
+        if dep_seq is None:
+            dep_seq = connection.execute("SELECT MAX(through) FROM change_settled WHERE tbl = ? AND key = ? "
+                                         "AND outcome != 'accepted'", (dep_tbl, dep_key)).fetchone()[0]
+        waits = [[dep_tbl, dep_key, dep_seq, None]]
+    for dep_tbl, dep_key, dep_seq, dep_material, *rest in waits or ():
+        dep_seq = renewed.get((dep_tbl, dep_key), dep_seq)
+        if dep_seq is not None:
+            connection.execute(
+                "INSERT OR IGNORE INTO change_after (tbl, key, seq, dep_tbl, dep_key, dep_seq, dep_material, kind) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (item["table"], item["key"], seq, dep_tbl, dep_key, dep_seq,
+                                                    dep_material, rest[0] if rest else "exact"))
+
+
+def unmet_dependencies(store: Store, operations: Sequence[dict[str, Any]]
+                       ) -> tuple[list[tuple[dict[str, Any], tuple[str, str]]], list[dict[str, Any]]]:
+    """Of these operations, those to set aside because a change they wait for (``change_after``) was refused or
+    overridden, each with that row; and those to hold back until a change they wait for is settled. A change
+    they wait for that is neither settled nor waiting to go (settled by an older version) counts as accepted,
+    unless it is among the refusals."""
+
+    connection = store.connection
+    refused = {(item["table"], item["key"]) for item in rejections(store)}
+    blocked, held = [], []
+    for operation in operations:
+        through = operation.get("through")
+        if not isinstance(through, int):
+            continue
+        waits = connection.execute(
+            "SELECT seq, dep_tbl, dep_key, dep_seq, dep_material, kind FROM change_after WHERE tbl = ? AND key = ? "
+            "AND seq <= ?", (operation["table"], operation["key"], through)).fetchall()
+        verdict = None
+        for seq, dep_tbl, dep_key, dep_seq, dep_material, kind in waits:
+            settled = connection.execute(
+                "SELECT outcome, material FROM change_settled WHERE tbl = ? AND key = ? AND through >= ? "
+                "ORDER BY through", (dep_tbl, dep_key, dep_seq)).fetchall()
+            found = settled[0] if settled else None
+            if found is not None and kind == "replacement" and _content(dep_material) is not None:
+                # A memory replaced by it needs what it said there in use, however the server holds it (folded
+                # into the same memory saved elsewhere, a newer version saying the same): met when a version the
+                # server took or kept says it; the server checks the chain (Codex check, 2026-12-05).
+                met = any(outcome != "refused" and _content(material) == _content(dep_material)
+                          for outcome, material in settled)
+                found = ("accepted", None) if met else (found[0] if found[0] != "accepted" else "overridden", None)
+            elif found is not None and dep_material:
+                # A write that must have reached the server as it was (a receipt's): the version the server holds
+                # must say exactly what was waited for, now or in a later version it took (a retry).
+                if found[0] == "accepted" and found[1] and json.loads(dep_material) != json.loads(found[1]):
+                    found = ("overridden", found[1])
+                if found[0] != "accepted" and any(
+                        outcome == "accepted" and material and json.loads(material) == json.loads(dep_material)
+                        for outcome, material in settled[1:]):
+                    found = ("accepted", None)
+            if found is None and connection.execute(
+                    "SELECT 1 FROM changes WHERE tbl = ? AND key = ? AND seq <= ?", (dep_tbl, dep_key, dep_seq)
+                    ).fetchone() is not None:
+                verdict = verdict or ("held", None)
+                continue
+            outcome = found[0] if found else ("refused" if (dep_tbl, dep_key) in refused else "accepted")
+            if outcome == "accepted":
+                connection.execute("DELETE FROM change_after WHERE tbl = ? AND key = ? AND seq = ? AND dep_tbl = ? "
+                                   "AND dep_key = ?", (operation["table"], operation["key"], seq, dep_tbl, dep_key))
+            else:
+                verdict = ("blocked", (dep_tbl, dep_key, dep_seq))
+                break
+        if verdict and verdict[0] == "blocked":
+            # Every prerequisite not yet met goes with it, each the exact change and what it said, so a retry of
+            # any one of them never lets it go while another is still unmet (Codex release-candidate review).
+            remaining = [list(row) for row in connection.execute(
+                "SELECT dep_tbl, dep_key, dep_seq, dep_material, kind FROM change_after WHERE tbl = ? AND key = ? "
+                "AND seq <= ?", (operation["table"], operation["key"], through))]
+            blocked.append((operation, verdict[1], remaining))
+        elif verdict:
+            held.append(operation)
+    return blocked, held
+
+
+def turn_outcome(store: Store, turn: str) -> dict[str, int]:
+    """How many of the turn's changes are pending, accepted, overridden and refused."""
+
+    found = dict(store.connection.execute(
+        "SELECT COALESCE(outcome, 'pending'), COUNT(*) FROM turn_writes WHERE turn = ? GROUP BY 1", (turn,)))
+    return {name: int(found.get(name, 0)) for name in ("pending", "accepted", "overridden", "refused")}
+
+
+def forget_turn_writes(store: Store, turn: str) -> None:
+    with store.transaction():
+        store.connection.execute("DELETE FROM turn_writes WHERE turn = ?", (turn,))
 
 
 def acknowledge(

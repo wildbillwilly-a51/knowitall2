@@ -511,9 +511,7 @@ def answer_question(query, body, match) -> dict[str, Any]:
         question = store.question(match.group("id"))
         if question is None:
             raise NotFound(f"There is no question [{match.group('id')}].")
-        if choice == "not_sure":
-            choice = review.NOT_SURE.get(question["kind"], "")
-        message = review.answer(Memory(store, agent=APP_AGENT), match.group("id"), choice)
+        message = review.answer(Memory(store, agent=APP_AGENT), match.group("id"), choice)   # "not_sure" too
         remaining = len(review.for_user(store))
     return {"message": message, "remaining": remaining}
 

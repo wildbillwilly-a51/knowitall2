@@ -962,18 +962,29 @@ class BackgroundTests(CommandTestCase):
 
     def test_a_turn_whose_changes_were_not_sent_is_kept_until_it_runs_out(self) -> None:
         # Codex implementation review, 2026-12-02: let go before its changes reached the server, another computer
-        # could plan without them.
+        # could plan without them. Review finding F5: decided by the turn's own changes, so a turn that changed
+        # nothing has nothing to wait for, and one whose change was refused is let go as not published.
         from contextlib import contextmanager
         from types import SimpleNamespace
 
+        from knowitall2 import sync
         from knowitall2.connected import SyncReport
         from knowitall2.learning import command
         from knowitall2.learning.maintenance import MaintenanceReport
         from knowitall2.learning.state import LearnerSettings
 
-        for last, kept in ((SyncReport(), False), (SyncReport(problem="the server cannot be reached"), True),
-                           (SyncReport(skipped=True), True)):
-            with self.subTest(last=last):
+        def sent(store, outcome):
+            """A sync that sends what is waiting and records how the server settled it."""
+            with store.transaction():
+                for operation in sync.pending_operations(store):
+                    sync.settle_turn_writes(store, operation, outcome)
+                    sync.acknowledge(store, [operation])
+            return SyncReport()
+
+        cases = [("accepted", True, False, None), ("unreachable", True, True, None), ("skipped", True, True, None),
+                 ("nothing changed, unreachable", False, False, None), ("refused", True, False, 1)]
+        for case, writes, kept, refused in cases:
+            with self.subTest(case):
                 turn = mock.Mock()
                 turn.__bool__ = lambda self: True
                 turn.still_ours.return_value = True
@@ -986,20 +997,34 @@ class BackgroundTests(CommandTestCase):
 
                 def review(**kwargs):
                     reviewed.append(1)
+                    if writes:
+                        sync.set_tracking(kwargs["memory"].store, True)
+                        kwargs["memory"].remember(f"The alpha mirror is mirror-1 ({case}).", detect_project=False)
                     return MaintenanceReport()
+
+                def last(store, case=case):
+                    if not reviewed:
+                        return SyncReport()
+                    if case in ("accepted", "refused"):
+                        return sent(store, "accepted" if case == "accepted" else "refused")
+                    return SyncReport(skipped=True) if case == "skipped" else SyncReport(problem="unreachable")
 
                 primary = mock.Mock()
                 primary.name = "claude-cli"
                 with mock.patch.multiple(
                         command, learn=mock.Mock(return_value=command.LearnReport()), session_logs=lambda: [],
                         maintenance_turn=taken, renew_maintenance_turn=lambda: False, is_connected=lambda: True,
-                        share_quietly=lambda store, last=last: last if reviewed else SyncReport(),
-                        maintain=mock.Mock(side_effect=review),
+                        share_quietly=last, maintain=mock.Mock(side_effect=review),
                         _note_maintenance_pressure=lambda *a, **k: None,
                         learn_requests=lambda *args, **kwargs: SimpleNamespace(blocked=None, saved=0)), \
                         mock.patch("sys.stdout"):
                     command._learn_once_now(LearnerSettings(enabled=True), primary, sweep=True, override=False)
-                self.assertEqual(([1], kept), (reviewed, turn.hold_until_it_runs_out.called))
+                self.assertEqual(([1], kept, not kept), (reviewed, turn.hold_until_it_runs_out.called,
+                                                         turn.published.called))
+                saved = command.health._read("publication.json")
+                if not kept:
+                    self.assertEqual(refused or 0, saved.get("refused"))
+                    self.assertEqual(bool(refused), saved.get("since") is not None)
 
     def test_due_attached_filing_uses_one_work_call_on_original_backend(self) -> None:
         from knowitall2.learning import command

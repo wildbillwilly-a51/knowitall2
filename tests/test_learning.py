@@ -1350,6 +1350,16 @@ class KnownMemoryTests(LearningTestCase):
         self.store = Store.in_memory()
         self.memory = Memory(self.store, agent="learner", clock=Clock())
 
+    def test_a_chat_learned_late_is_dated_by_the_chat(self) -> None:
+        # F3: the learner dates what it learns by when the chat showed it (2026-09-28 in the sample log), not by
+        # when it got to the chat.
+        self.memory = Memory(self.store, agent="learner", clock=Clock("2026-12-02T12:00:00Z"))
+        report, _ = self.learn_from(self.candidate("The homelab router at 10.20.30.1 runs OpenWrt 23.05.3."))
+        self.assertEqual({"saved": 1}, dict(report.outcomes))
+        row = self.store.connection.execute(
+            "SELECT created_at, confirmed_at FROM records WHERE text LIKE '%10.20.30.1%'").fetchone()
+        self.assertEqual(("2026-12-02T12:00:00Z", "2026-09-28T10:00:00Z"), tuple(row))
+
     def test_the_model_sees_this_projects_memories_and_related_global_ones(self) -> None:
         decision = self.known("We deploy homelab changes with Ansible playbooks.", kind="decision")
         related = self.known("The homelab router is reachable over SSH as root.", source="observed")
@@ -1688,6 +1698,32 @@ class KnownMemoryTests(LearningTestCase):
         self.store.supersede(copy.id, first.id, now=self.memory.now(), reason=merged)
         self.assertEqual({"chat-S", "chat-T", "chat-U"}, self.store.said_in_sessions(first.id))
 
+    def test_the_users_words_said_again_are_dated_when_the_user_said_them(self) -> None:
+        # Codex's second review of F3: learned in December, said in September.
+        from dataclasses import replace
+
+        self.memory = Memory(self.store, agent="learner", clock=Clock("2026-12-02T12:00:00Z"))
+        agent = Memory(self.store, agent="codex", clock=Clock())
+        paraphrase = agent.remember("Keep router backups on the NAS share, not on the router.", kind="note",
+                                    tags=["preference"], subjects=["router backups"], source="inferred",
+                                    project_path=self.project, session="chat-0").record
+        said = "Keep the router backups on the NAS share, not on the router itself."
+        dossier = replace(self.said(said, session="chat-1", known=[paraphrase]),
+                          user_times=["2026-09-28T10:00:00.250Z"], ended_at="2026-09-28T10:05:00Z")
+        self.assertEqual("said again", self.publish(self.preference(said, relation="repeats",
+                                                                    known_id=paraphrase.id), dossier))
+        holder = self.store.get(self.store.get(paraphrase.id).superseded_by)
+        self.assertEqual(("user_stated", "2026-09-28T10:00:00Z"), (holder.verification, holder.confirmed_at))
+
+    def test_a_chat_without_times_confirms_nothing(self) -> None:
+        # Codex's release-candidate review: a log with no timestamps dated a repeat today.
+        known = self.known("The homelab NAS is nas01.")
+        self.memory = Memory(self.store, agent="learner", clock=Clock("2026-12-02T12:00:00Z"))
+        candidate = {"text": "The homelab NAS is nas01.", "kind": "fact", "subjects": ["NAS"], "scope": "global",
+                     "evidence": "the NAS is nas01", "relation": "new", "known_id": ""}
+        self.publish(candidate, self.said("the NAS is nas01", session="chat-9"))
+        self.assertEqual(known.confirmed_at, self.store.get(known.id).confirmed_at)
+
     def test_the_users_words_said_again_take_the_place_of_an_agents_paraphrase(self) -> None:
         # Review 2026-10-11, N-M3: the user's words were kept only as copies under a weaker memory, which any agent
         # could forget and the knowledge files marked unverified.
@@ -1947,6 +1983,8 @@ class TwoPassTests(LearningTestCase):
         self.assertEqual("superseded", self.store.get(known.id).status)
         holder = self.store.get(self.store.get(known.id).superseded_by)
         self.assertEqual((merged, "observed"), (holder.text, holder.verification))
+        self.assertLessEqual(holder.confirmed_at, holder.created_at)   # the chat's time, in the store's form (F3)
+        self.assertRegex(holder.confirmed_at, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         self.assertEqual("superseded", self.store.get(router.id).status)
         self.assertEqual("active", self.store.get(dnsmasq.id).status)
         self.assertEqual([], self.provisional())

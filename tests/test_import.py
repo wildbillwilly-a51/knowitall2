@@ -84,6 +84,23 @@ class ImportTests(unittest.TestCase):
         self.assertEqual({"already known": 2}, dict(report.outcomes))
         self.assertEqual(2, self.store.stats()["active"])
 
+    def test_importing_an_old_file_again_does_not_make_it_look_confirmed(self) -> None:
+        # F3: the same old evidence imported twice, later, corroborates nothing.
+        path = self.write({"text": "The NAS is nas01.", "source": "observed", "created_at": "2026-08-01T00:00:00Z"})
+        import_file(self.memory, path, dry_run=False)
+        self.memory = Memory(self.store, agent="import:test", clock=Clock("2026-09-30T12:00:00Z"))
+        import_file(self.memory, path, dry_run=False)
+        record = self.store.connection.execute("SELECT verification, confirmed_at FROM records").fetchone()
+        self.assertEqual(("observed", "2026-08-01T00:00:00Z"), tuple(record))
+
+    def test_an_undated_import_again_later_confirms_nothing(self) -> None:
+        path = self.write({"text": "The router is rtr01.", "source": "observed", "origin": "r1"})
+        import_file(self.memory, path, dry_run=False)
+        self.memory = Memory(self.store, agent="import:test", clock=Clock("2026-12-02T12:00:00Z"))
+        import_file(self.memory, path, dry_run=False)
+        record = self.store.connection.execute("SELECT created_at, confirmed_at FROM records").fetchone()
+        self.assertEqual(("2026-09-28T12:00:00Z", None), tuple(record))   # saved then; its evidence time unknown
+
     def test_a_file_saved_with_a_byte_order_mark_imports_its_first_line(self) -> None:
         path = self.write({"text": "The NAS is nas01."}, {"text": "The router is rtr01."})
         path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())

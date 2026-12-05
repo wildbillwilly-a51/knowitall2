@@ -286,6 +286,12 @@ def _fit(operations: list[dict[str, Any]], columns: dict[str, list[str]]) -> lis
     return fitted
 
 
+def _days_ago(days: int) -> str:
+    from datetime import datetime, timedelta, timezone
+
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def push(store: Store, remote: RemoteClient, columns: dict[str, list[str]]) -> tuple[int, int]:
     """Send this computer's changes; returns (accepted, refused)."""
 
@@ -306,14 +312,34 @@ def push(store: Store, remote: RemoteClient, columns: dict[str, list[str]]) -> t
                 for operation, parent in orphans:
                     sync.quarantine(store, operation, f"the server refused the {parent[0]} row it belongs to "
                                                       f"({parent[1]})", waits_for=parent)
+                    sync.settle_turn_writes(store, operation, "refused")
                 sync.acknowledge(store, [operation for operation, _ in orphans])
             set_aside = {id(operation) for operation, _ in orphans}
             pending = [operation for operation in pending if id(operation) not in set_aside]
+        # A change that waits for another (a memory's retirement for its replacement's change, a receipt for the
+        # change it was written with): set aside with it when that one was refused or overridden, held back
+        # until it is settled otherwise (Codex review of F8/F5, 2026-12-05).
+        with store.transaction():
+            blocked, held = sync.unmet_dependencies(store, pending)
+            for operation, needed, waits in blocked:
+                sync.quarantine(store, operation, f"the change of {needed[0]} {needed[1]} it depends on was not "
+                                                  "accepted by the server", waits_for=needed[:2], waits_seq=needed[2],
+                                waits=waits)
+                sync.settle_turn_writes(store, operation, "refused")
+            if blocked:
+                sync.acknowledge(store, [operation for operation, _, _ in blocked])
+        skipped = {id(operation) for operation, _, _ in blocked} | {id(operation) for operation in held}
+        pending = [operation for operation in pending if id(operation) not in skipped]
         operations = _fit(pending, columns)
         if not operations:
+            # Only what waits for changes not in this sync is left: it goes at a later sync.
+            waiting.update((operation["table"], operation["key"]) for operation in held)
+            if held or blocked:
+                continue
             continue
         answer = remote.push(operations)
         settled, server_rows, seen, rejected, accepted = [], [], [], [], []
+        outcomes: list[tuple[dict[str, Any], str, dict[str, Any] | None]] = []   # how each change settled (F5, F8)
         refused_now: set[tuple[str, str]] = set()  # refused in this batch, so a later row of it can follow suit
         before = len(waiting)
         for operation, result in zip(operations, answer.get("results", [])):
@@ -350,6 +376,8 @@ def push(store: Store, remote: RemoteClient, columns: dict[str, list[str]]) -> t
             else:
                 sent += 1
                 accepted.append(operation)
+                outcomes.append((operation, "overridden" if outcome == "kept_newer" else "accepted",
+                                 result.get("row") if isinstance(result.get("row"), dict) else None))
             if isinstance(result.get("row"), dict):
                 server_rows.append({"table": operation["table"], "key": operation["key"], "op": "upsert",
                                     "row": result["row"], "seq": result.get("seq")})
@@ -369,8 +397,12 @@ def push(store: Store, remote: RemoteClient, columns: dict[str, list[str]]) -> t
         with store.transaction():
             for operation, reason, parent in rejected:
                 sync.quarantine(store, operation, reason, waits_for=parent)
+                sync.settle_turn_writes(store, operation, "refused")
             for operation in accepted:
                 sync.clear_rejections(store, operation)
+            for operation, outcome, kept in outcomes:
+                sync.settle_turn_writes(store, operation, outcome, kept)
+            sync.forget_settled(store, before=_days_ago(30))
             sync.acknowledge(store, settled, seen=seen)
             if server_rows:  # a row changed here again since it was sent is left alone, as in a pull
                 sync.apply_pulled(store, server_rows)

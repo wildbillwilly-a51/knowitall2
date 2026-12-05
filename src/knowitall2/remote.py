@@ -121,9 +121,9 @@ class RemoteClient:
 
     def push(self, operations: Sequence[dict[str, Any]]) -> dict[str, Any]:
         sent = [{name: value for name, value in operation.items() if name != "through"} for operation in operations]
-        # "parents": check that each row's parents are on the server (``exchange.apply_operations``); an older
-        # server ignores it.
-        return self._json("POST", "/api/v1/push", {"operations": sent, "parents": True})
+        # "parents": check that each row's parents are on the server; "transitions": a memory newly marked
+        # replaced waits for its replacement (``exchange.apply_operations``). An older server ignores both.
+        return self._json("POST", "/api/v1/push", {"operations": sent, "parents": True, "transitions": True})
 
     def usage(self, uses: Sequence[dict[str, Any]]) -> dict[str, Any]:
         return self._json("POST", "/api/v1/usage", {"uses": list(uses)})

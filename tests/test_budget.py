@@ -71,6 +71,29 @@ class BudgetTests(HomeCase):
                     self.call(fails)
                 self.assertEqual(counts, LearnerState().calls_since(HOUR_AGO(), origins=("maintenance",)) - before)
 
+    def test_a_call_that_timed_out_after_it_started_counts(self) -> None:
+        # Review finding F6 (2026-12-02): the engine ran until it was stopped, as an interrupted one may have.
+        def slow(command, **kwargs):
+            raise subprocess.TimeoutExpired(command, 300)
+
+        with self.assertRaises(ExtractionError) as stopped:
+            self.call(slow)
+        self.assertEqual(("timeout", True), (stopped.exception.category, stopped.exception.blocking))
+        self.assertEqual(1, LearnerState().calls_since(HOUR_AGO(), origins=("maintenance",)))
+
+    def test_an_attempt_counts_from_its_launch_on_either_side_of_a_days_edge(self) -> None:
+        # F6: launched before the edge and saved after it, it counted only once its entry was saved.
+        edge = datetime.now(timezone.utc) - timedelta(days=1)
+        budget.reserve("a-edge", "maintenance", at=edge - timedelta(minutes=10))
+        budget.settle("a-edge", charged=True)
+        self.assertEqual(0, LearnerState().calls_since(edge, origins=("maintenance",)))
+        state = LearnerState()
+        state.record_call(at=edge + timedelta(minutes=10), session="maintenance", outcome="ok", origin="maintenance",
+                          attempt="a-edge")
+        state.save()
+        self.assertEqual(0, LearnerState().calls_since(edge, origins=("maintenance",)))
+        self.assertEqual(1, LearnerState().calls_since(edge - timedelta(hours=1), origins=("maintenance",)))
+
     def test_a_call_refused_before_launch_is_never_reserved(self) -> None:
         def never(command, **kwargs):
             raise AssertionError("the engine must not start")

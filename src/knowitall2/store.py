@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import EllipsisType
 from typing import Any, Iterator, Sequence
 
 from .identity import ProjectIdentity
@@ -210,6 +211,39 @@ CREATE TABLE IF NOT EXISTS sync_seen (
     seq INTEGER NOT NULL,
     PRIMARY KEY (tbl, key)
 );
+CREATE TABLE IF NOT EXISTS turn_writes (
+    seq INTEGER PRIMARY KEY,
+    turn TEXT NOT NULL,
+    tbl TEXT NOT NULL,
+    key TEXT NOT NULL,
+    outcome TEXT CHECK (outcome IN ('accepted', 'overridden', 'refused')),
+    material TEXT
+);
+CREATE TABLE IF NOT EXISTS change_after (
+    tbl TEXT NOT NULL,
+    key TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    dep_tbl TEXT NOT NULL,
+    dep_key TEXT NOT NULL,
+    dep_seq INTEGER NOT NULL,
+    dep_material TEXT,
+    kind TEXT NOT NULL DEFAULT 'exact' CHECK (kind IN ('exact', 'replacement')),
+    PRIMARY KEY (tbl, key, seq, dep_tbl, dep_key)
+);
+CREATE TABLE IF NOT EXISTS change_settled (
+    tbl TEXT NOT NULL,
+    key TEXT NOT NULL,
+    through INTEGER NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('accepted', 'overridden', 'refused')),
+    material TEXT,
+    at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    PRIMARY KEY (tbl, key, through)
+);
+CREATE TABLE IF NOT EXISTS retired_into (
+    key TEXT PRIMARY KEY,
+    successor TEXT NOT NULL,
+    content TEXT NOT NULL
+);
 """
 
 
@@ -365,6 +399,36 @@ def _known_triggers() -> str:
 
 
 _KNOWN_TRIGGERS = _known_triggers()
+
+# Triggers of this computer's own sync bookkeeping (review findings F5, F8), kept apart from the schema script so a
+# store made by an earlier build of them gets the current ones (``Store._ensure_local_sync``).
+_LOCAL_SYNC_TRIGGERS = {
+    "retired_into_noted": """CREATE TRIGGER IF NOT EXISTS retired_into_noted AFTER UPDATE OF superseded_by ON records
+WHEN NEW.status = 'superseded' AND NEW.superseded_by IS NOT NULL AND NEW.superseded_by IS NOT OLD.superseded_by
+     AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'server.epoch') BEGIN
+    INSERT OR REPLACE INTO retired_into (key, successor, content)
+    SELECT NEW.id, NEW.superseded_by, json_array(b.text, b.kind, b.scope, b.project_id)
+    FROM records b WHERE b.id = NEW.superseded_by;
+END;""",
+    "change_after_replacement": """CREATE TRIGGER IF NOT EXISTS change_after_replacement AFTER INSERT ON changes
+WHEN NEW.tbl = 'records' AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'server.epoch') BEGIN
+    INSERT OR IGNORE INTO change_after (tbl, key, seq, dep_tbl, dep_key, dep_seq, dep_material, kind)
+    SELECT 'records', NEW.key, NEW.seq, 'records', r.superseded_by,
+           (SELECT MAX(c.seq) FROM changes c WHERE c.tbl = 'records' AND c.key = r.superseded_by),
+           (SELECT json_array(b.status, b.superseded_by, b.retired_reason, b.text, b.kind, b.verification, b.scope,
+                              b.project_id) FROM records b WHERE b.id = r.superseded_by), 'replacement'
+    FROM records r
+    WHERE r.id = NEW.key AND r.status = 'superseded' AND r.superseded_by IS NOT NULL
+      AND EXISTS (SELECT 1 FROM changes c WHERE c.tbl = 'records' AND c.key = r.superseded_by);
+END;""",
+}
+# Columns added to those tables after they first appeared, for the same stores.
+_LOCAL_SYNC_COLUMNS = {
+    "turn_writes": {"material": "TEXT"},
+    "change_after": {"dep_material": "TEXT",
+                     "kind": "TEXT NOT NULL DEFAULT 'exact' CHECK (kind IN ('exact', 'replacement'))"},
+    "change_settled": {"material": "TEXT"},
+}
 
 
 # Rule: any change to these triggers (a synced table, or its columns or quiet columns, added, removed or
@@ -755,6 +819,7 @@ class Store:
             if file_backed:
                 self._use_wal()
             self._connection.executescript(_SCHEMA + _KNOWN_TRIGGERS)
+            self._ensure_local_sync()
             row = self._connection.execute(read_version).fetchone()
             if row is None:
                 # Several processes may create a new database together; the first to write the version wins.
@@ -775,6 +840,45 @@ class Store:
         elif int(row["value"]) < SCHEMA_VERSION:
             self._migrate()
         self._ensure_change_triggers()
+
+    def _ensure_local_sync(self) -> None:
+        """Give a store this computer's current sync bookkeeping: the columns its tables gained, and its triggers
+        as they are now (a store made by an earlier build kept the old ones, which CREATE ... IF NOT EXISTS leaves
+        in place). Only what differs is changed, in one transaction."""
+
+        connection = self._connection
+        missing = [(table, column, kind) for table, columns in _LOCAL_SYNC_COLUMNS.items()
+                   for column, kind in columns.items()
+                   if column not in {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}]
+        stored = dict(connection.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name IN (%s)"
+            % ",".join("?" * len(_LOCAL_SYNC_TRIGGERS)), list(_LOCAL_SYNC_TRIGGERS)).fetchall())
+        # SQLite keeps a trigger's statement without "IF NOT EXISTS" and its final semicolon.
+        stale = [name for name, sql in _LOCAL_SYNC_TRIGGERS.items()
+                 if " ".join(str(stored.get(name) or "").split())
+                 != " ".join(sql.split()).replace("CREATE TRIGGER IF NOT EXISTS", "CREATE TRIGGER", 1).rstrip(";")]
+        if not missing and not stale:
+            return
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            for table, column, kind in missing:
+                if column not in {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}:
+                    connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+                    if (table, column) == ("change_after", "kind"):
+                        # Edges made before kinds existed: those from a memory to the one that replaces it came from
+                        # the replacement trigger (or its retry), and wait for the replacement's words only.
+                        connection.execute(
+                            "UPDATE change_after SET kind = 'replacement' WHERE tbl = 'records' AND dep_tbl = 'records' "
+                            "AND EXISTS (SELECT 1 FROM records r WHERE r.id = change_after.key "
+                            "AND r.superseded_by = change_after.dep_key)")
+            for name in stale:
+                connection.execute(f"DROP TRIGGER IF EXISTS {name}")
+                connection.execute(_LOCAL_SYNC_TRIGGERS[name])
+            connection.execute("COMMIT")
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
 
     def _use_wal(self) -> None:
         """Switch the database to write-ahead logging, unless it already is.
@@ -855,8 +959,12 @@ class Store:
             yield
             return
         self._connection.execute("BEGIN IMMEDIATE")
+        hook = getattr(self, "before_commit", None)
+        start = self._connection.execute("SELECT COALESCE(MAX(seq), 0) FROM changes").fetchone()[0] if hook else 0
         try:
             yield
+            if hook:   # sees this transaction's changes, which commit with what it writes
+                hook(start)
             self._connection.execute("COMMIT")
         except BaseException:
             if self._connection.in_transaction:  # some errors end the transaction themselves
@@ -903,7 +1011,12 @@ class Store:
         now: str,
         source_session: str | None = None,
         source_computer: str | None = None,
+        confirmed_at: str | None = None,
+        undated: bool = False,
     ) -> None:
+        """``confirmed_at``: when its evidence was given, if not ``now`` (a chat learned late); ``undated``: unknown,
+        so none (F3)."""
+
         refuse_secrets(text, *subjects, *tags)
         self._connection.execute(
             "INSERT INTO records (id, kind, text, subjects, tags, scope, project_id, status, verification, "
@@ -911,7 +1024,8 @@ class Store:
             "source_computer) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 record_id, kind, text, json.dumps(list(subjects)), json.dumps(list(tags)), scope, project_id,
-                verification, source_kind, source_agent, source_session, content_hash, now, now, now,
+                verification, source_kind, source_agent, source_session, content_hash, now, now,
+                None if undated else (confirmed_at or now),
                 source_computer or computer_name(),
             ),
         )
@@ -932,18 +1046,33 @@ class Store:
                      and (text is None or same_statement_text(record.text, text))), None)
 
     def confirm(self, record_id: str, *, verification: str, now: str) -> None:
+        """Evidence given now (the user's own word, or a check made now): the label and its date."""
+
         self._connection.execute(
             "UPDATE records SET verification = ?, confirmed_at = ?, updated_at = ? WHERE id = ?",
             (verification, now, now, record_id),
         )
 
-    def promote_to_rule(self, record_id: str, *, agent: str | None, now: str) -> None:
-        """The user's explicit promotion of an active memory, keeping its id and links."""
+    def set_confirmation(self, record_id: str, *, verification: str, confirmed_at: str | None, now: str) -> bool:
+        """Set the label and the date of the evidence it stands on (``memory.confirmation_after``); True if it
+        changed. The change time is ``now``; the confirmation keeps the time of its evidence (F3)."""
+
+        cursor = self._connection.execute(
+            "UPDATE records SET verification = ?, confirmed_at = ?, updated_at = ? "
+            "WHERE id = ? AND (verification IS NOT ? OR confirmed_at IS NOT ?)",
+            (verification, confirmed_at, now, record_id, verification, confirmed_at),
+        )
+        return cursor.rowcount == 1
+
+    def promote_to_rule(self, record_id: str, *, agent: str | None, now: str,
+                        confirmed_at: str | None | EllipsisType = ...) -> None:
+        """The user's explicit promotion of an active memory, keeping its id and links. ``confirmed_at``: when the
+        user said it, if not ``now`` (an import's date), or None when unknown (F3)."""
 
         self._connection.execute(
             "UPDATE records SET kind = 'rule', verification = 'user_stated', source_kind = 'user', "
             "source_agent = ?, updated_at = ?, confirmed_at = ? WHERE id = ? AND status = 'active'",
-            (agent, now, now, record_id),
+            (agent, now, now if confirmed_at is ... else confirmed_at, record_id),
         )
 
     def said_in_sessions(self, record_id: str) -> set[str]:
@@ -978,13 +1107,18 @@ class Store:
             (new_id, scrub(reason), now, old_id),
         )
 
-    def restore(self, record_id: str, *, verification: str, now: str) -> bool:
-        """Make a retired or superseded memory active again; True if it changed."""
+    def restore(self, record_id: str, *, verification: str, now: str, confirmed: bool = False) -> bool:
+        """Make a retired or superseded memory active again; True if it changed.
+
+        ``confirmed`` when the restore is itself new evidence (the user's own word): the date of its label
+        becomes ``now``. Otherwise it keeps the date it had, since bringing a memory back observes nothing (F3).
+        """
 
         cursor = self._connection.execute(
             "UPDATE records SET status = 'active', superseded_by = NULL, retired_reason = NULL, "
-            "verification = ?, confirmed_at = ?, updated_at = ? WHERE id = ? AND status != 'active'",
-            (verification, now, now, record_id),
+            "verification = ?, confirmed_at = CASE WHEN ? THEN ? ELSE confirmed_at END, updated_at = ? "
+            "WHERE id = ? AND status != 'active'",
+            (verification, 1 if confirmed else 0, now, now, record_id),
         )
         return cursor.rowcount == 1
 
@@ -1150,7 +1284,7 @@ class Store:
             return []
         rows = self._connection.execute(
             f"SELECT {_COLUMNS} {_FROM} WHERE r.status = 'active' AND {where} "
-            "ORDER BY COALESCE(r.confirmed_at, r.updated_at) DESC, r.seq DESC LIMIT ?",
+            "ORDER BY COALESCE(r.confirmed_at, r.created_at) DESC, r.seq DESC LIMIT ?",
             (*parameters, limit),
         ).fetchall()
         return [RecordRow.from_row(row) for row in rows]
@@ -1430,7 +1564,7 @@ class Store:
             f"{_FROM} LEFT JOIN record_notes n ON n.record_id = r.id LEFT JOIN systems s ON s.id = n.system_id "
             "LEFT JOIN mine m ON m.system_id = n.system_id "
             f"WHERE {' AND '.join(conditions)} AND (r.project_id = ? OR (r.scope = 'global' AND {shared})) "
-            "ORDER BY COALESCE(r.confirmed_at, r.updated_at) DESC, r.seq DESC",
+            "ORDER BY COALESCE(r.confirmed_at, r.created_at) DESC, r.seq DESC",
             (parameters[0], *parameters[2:], parameters[1], *extra),
         ).fetchall()
         return [
@@ -2081,7 +2215,7 @@ _ORIGIN_FILTERS = {
              "AND COALESCE(r.source_agent, '') NOT LIKE 'import:%'",
 }
 _BROWSE_ORDERS = {
-    "recent": "COALESCE(r.confirmed_at, r.updated_at) DESC, r.seq DESC",
+    "recent": "COALESCE(r.confirmed_at, r.created_at) DESC, r.seq DESC",
     "changed": "r.updated_at DESC, r.seq DESC",
     "used": "r.recall_count DESC, r.last_used_at DESC, r.seq DESC",
     "oldest": "r.created_at ASC, r.seq ASC",

@@ -221,6 +221,32 @@ def in_users_words(record: RecordRow) -> bool:
     return record.verification == "user_stated" and record.kind not in FACT_KINDS
 
 
+def confirmation_after(record: RecordRow, evidence: str | None, at: str | None, *, same_evidence: bool = False,
+                       raise_label: bool = True) -> tuple[str, str | None]:
+    """The label ``record`` has after new evidence of strength ``evidence`` given at ``at``, and the date of the
+    evidence that label stands on (``confirmed_at``), which freshness, recency and status expiry read (F3).
+
+    The date is when the evidence was given, not when it reached the store: a chat learned late, an import.
+    Evidence at least as strong as the label confirms it: stronger raises the label (unless ``raise_label`` is
+    off) and dates it ``at``, even before the date it had; as strong moves the date forward to ``at``, never
+    back, so the same evidence given again moves nothing. Weaker evidence, none (``evidence`` None), or
+    ``same_evidence`` (the same chat saying it again, for a caller that cannot date its evidence) leaves the
+    date; the same chat may still raise the label. Evidence of unknown time (``at`` None) changes nothing: a
+    label is never put on a date that belongs to other evidence, and unknown stays unknown.
+    """
+
+    if evidence is None or at is None:
+        return record.verification, record.confirmed_at
+    gained = VERIFICATION_STRENGTH[evidence] - VERIFICATION_STRENGTH[record.verification]
+    if gained > 0 and raise_label:
+        return evidence, at
+    if gained < 0 or same_evidence:
+        return record.verification, record.confirmed_at
+    # Any known date is later than an unknown one (an undated import keeps no confirmation date).
+    held = record.confirmed_at
+    return record.verification, (at if held is None or at > held else held)
+
+
 def may_supersede(older: str, newer: str, *, older_kind: str | None = None) -> bool:
     """Whether evidence of verification ``newer`` may replace a memory of verification ``older``.
 
@@ -350,10 +376,18 @@ class Memory:
         detect_project: bool = True,
         touch_existing: bool = True,
         reserved_tags: Iterable[str] = (),
+        evidence_at: str | None = None,
+        undated: bool = False,
     ) -> RememberResult:
         """Save one memory. ``project`` and ``recorded_at`` let an import keep a
         memory's original project and date; ``detect_project`` off leaves the
         current folder's project out of it (the app has no workspace).
+
+        ``evidence_at`` is when the evidence was given (the chat a memory was
+        learned from), by default ``recorded_at`` or now; ``undated`` says its
+        time is unknown (an import without a date). A new memory's confirmation
+        is dated by it; a memory already known is confirmed only by evidence as
+        strong as its label, and dated by it (``confirmation_after``, F3).
 
         ``replaces`` supersedes that memory only when the new evidence is at
         least as strong, and the user's own statement only for the user's own
@@ -396,6 +430,9 @@ class Memory:
         verification = VERIFICATION_FOR_SOURCE[source]
         content_hash = _content_hash(body, effective_scope, project_id)
         now = self._clock()
+        if evidence_at is not None:
+            evidence_at = evidence_time(evidence_at, now)
+            undated = undated or evidence_at is None   # not a time: unknown
         with self.store.transaction():
             existing = self.store.find_active_duplicate(content_hash, text=body)
             if existing is not None and not touch_existing:
@@ -408,8 +445,18 @@ class Memory:
                 self._refuse_dropping(replaced, existing, verification=stronger, source=source)
                 promoted = kind == "rule" and source == "user" and existing.kind != "rule"
                 if promoted:
-                    self.store.promote_to_rule(existing.id, agent=self.agent, now=now)
-                self.store.confirm(existing.id, verification=stronger, now=now)
+                    # The user's rule, dated when the user said it, or unknown when undated (F3).
+                    self.store.promote_to_rule(existing.id, agent=self.agent, now=now,
+                                               confirmed_at=None if undated else (evidence_at or recorded_at or now))
+                # Said again: a confirmation only when this evidence is as strong as the label it keeps, dated
+                # when it was given (F3). A caller that cannot date its evidence (a live save, dated now) does not
+                # confirm by the same chat saying it again. The journal below still notes the mention.
+                dated = evidence_at is not None or recorded_at is not None
+                held, confirmed = confirmation_after(
+                    self.store.get(existing.id) or existing, verification,
+                    None if undated else (evidence_at or recorded_at or now),
+                    same_evidence=not dated and session is not None and session == existing.source_session)
+                self.store.set_confirmation(existing.id, verification=held, confirmed_at=confirmed, now=now)
                 have = {tag.casefold() for tag in existing.tags}
                 added = [tag for tag in tag_list if tag.casefold() not in have]
                 # Saying it again with new tags adds them; only the user's own words change a rule.
@@ -454,6 +501,9 @@ class Memory:
                 source_session=session,
                 content_hash=content_hash,
                 now=now,
+                # Its evidence's own time when known (a chat learned late), else when it was saved; none when it
+                # is unknown (an undated import), so that a copy of it never counts as a later confirmation (F3).
+                confirmed_at=None if undated else evidence_at, undated=undated,
             )
             if replaced is not None and self.supersede_checked(
                     replaced.id, record_id, actor="user" if source == "user" else "agent",
@@ -723,14 +773,14 @@ class Memory:
         return weights, unknown
 
     def said_again(self, known: RecordRow, text: str, *, subjects: Iterable[str] = (), source: str = "inferred",
-                   session: str | None = None) -> RecordRow:
+                   session: str | None = None, evidence_at: str | None = None, undated: bool = False) -> RecordRow:
         """Count the user's words for a preference ``known`` holds, said again in another chat.
 
         The words are kept as a memory replaced at once by ``known`` (``SAID_AGAIN``), so they sync, keep their
         date, and count toward how many chats the preference was said in (``Store.said_in_sessions``), even when
         they are word for word the same. When the words are the user's own and ``known`` is not (an agent's
         paraphrase), the user's words take its place instead: they hold the preference and its count, and
-        ``known`` is counted on them.
+        ``known`` is counted on them. ``evidence_at``: when the user said them (a chat learned late, F3).
         """
 
         body = _checked_body(text)
@@ -751,6 +801,7 @@ class Memory:
                 scope=known.scope, project_id=known.project_id, verification=verification,
                 source_kind="user" if source == "user" else "agent", source_agent=self.agent, source_session=session,
                 content_hash=_content_hash(body, known.scope, known.project_id), now=now,
+                confirmed_at=evidence_time(evidence_at, now), undated=undated,
             )
             # The words are the user's own, or no stronger than the preference that holds them; were the gate ever
             # to refuse, the words stand beside the preference and the event says so.
@@ -923,8 +974,9 @@ class Memory:
             # the user's retirement of it (Codex review of the gate, 2026-10-24).
             return (f"[{identifier}] is in the user's own words; only the user restores it (the app, or "
                     f"`restore {identifier} --by-user` when the user just asked for this).")
+        # The user's restore vouches for it now; an agent's only undoes a retirement and keeps its date (F3).
         self.store.restore(identifier, verification="user_stated" if by_user else record.verification,
-                           now=self._clock())
+                           now=self._clock(), confirmed=by_user)
         self.record_event("restore", record.text, outcome="restored", project_id=record.project_id, record_ids=[identifier])
         text = f"Restored [{identifier}]: {_shorten(record.text, 120)}"
         if record.superseded_by:
@@ -1621,7 +1673,7 @@ def _entry_order(entry: _Entry) -> tuple:
     """Most useful first: the project's own memories, by part of the profile, then the newest."""
 
     rank = _FACET_ORDER.index(entry.facet) if entry.facet in _FACET_ORDER else len(_FACET_ORDER)
-    recency = entry.record.confirmed_at or entry.record.updated_at
+    recency = entry.record.confirmed_at or entry.record.created_at   # an edit is no confirmation (F3)
     return (entry.record.scope != "project", rank, -entry.weight, _descending(recency))
 
 
@@ -1875,7 +1927,7 @@ def _freshness(row: RecordRow, now: datetime) -> float:
     if row.verification == "user_stated":
         return 1.0
     try:
-        age = (now - _parse_time(row.confirmed_at or row.updated_at)).days
+        age = (now - _parse_time(row.confirmed_at or row.created_at)).days   # an edit is no confirmation (F3)
     except ValueError:
         return 1.0
     if age <= FRESH_DAYS:
@@ -1887,6 +1939,21 @@ def _parse_time(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
+def evidence_time(value: str | None, now: str) -> str | None:
+    """``value`` (a time as a chat log writes it) as the store writes times, no later than ``now``; None when it
+    is not a time."""
+
+    if not value:
+        return None
+    try:
+        moment = _parse_time(value)
+    except (TypeError, ValueError):
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return min(moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), now)
+
+
 def _scope_label(row: RecordRow, project: ProjectIdentity | None) -> str:
     if row.scope != "project":
         return "global"
@@ -1896,13 +1963,17 @@ def _scope_label(row: RecordRow, project: ProjectIdentity | None) -> str:
 
 
 def _provenance(row: RecordRow) -> str:
-    date = (row.confirmed_at or row.created_at)[:10]
+    # When the memory was first saved and when its label was last confirmed are shown apart when they differ,
+    # neither as the date of the source shown, which may be either's (F3).
+    date = row.created_at[:10]
+    if row.confirmed_at and row.confirmed_at[:10] != date:
+        date = f"first saved {date}, last confirmed {row.confirmed_at[:10]}"
     via = f" via {row.source_agent}" if row.source_agent else ""
     if row.source_session:
         via += f" from session {row.source_session[:8]}"
     if row.verification == "user_stated":
-        return f"stated by the user{via}, {date}{_provisional(row)}"
-    return f"{row.verification}{via}, {date}{_provisional(row)}"
+        return f"stated by the user{via}{';' if ',' in date else ','} {date}{_provisional(row)}"
+    return f"{row.verification}{via}{';' if ',' in date else ','} {date}{_provisional(row)}"
 
 
 def _format_recall(

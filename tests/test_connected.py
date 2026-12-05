@@ -319,6 +319,568 @@ class ReplacingTests(TwoComputers):
             server.close()
 
 
+class ReplacementTransitionTests(TwoComputers):
+    """Review finding F8 (2026-12-02): a memory marked replaced by one the server refused left neither in use."""
+
+    def refusing(self, *keys: str):
+        """The server refuses any version of these memories, as a stricter screen would."""
+
+        real = exchange.screen_row
+
+        def screen(table, row, existing):
+            if table.name == "records" and row.get("id") in keys:
+                raise sync.SyncError("refused for the test")
+            return real(table, row, existing)
+
+        return mock.patch.object(exchange, "screen_row", screen)
+
+    def replace(self, store: Store, old: str, text: str) -> str:
+        return Memory(store, agent="codex", clock=Clock(NOW)).remember(text, project_path=self.plain,
+                                                                       replaces=old).record.id
+
+    def test_a_refused_replacement_keeps_the_memory_it_replaces_in_use_everywhere(self) -> None:
+        self.connect("a")
+        self.connect("b")
+        with self.on("a") as store:
+            old = self.remember(store, "The build server is build-1.")
+            connected.sync_now(store)
+            new = self.replace(store, old, "The build server is build-2.")
+        with self.refusing(new):
+            self.sync("a")
+        self.assertEqual(("active", None), (self.on_server(old), self.on_server(new)))
+        with self.on("a") as store:
+            waiting = {item["key"]: item for item in sync.rejections(store)}
+        self.assertEqual(["records", new], waiting[old]["waits_for"])
+        self.sync("b")
+        with self.on("b") as store:
+            self.assertIn("build-1", self.recall(store, "build server"))
+        # Once the replacement is sent again and accepted, the step it waited for follows.
+        with self.on("a") as store:
+            sync.resolve_rejection(store, waiting[new]["id"], retry=True)
+            report = connected.sync_now(store)
+            self.assertEqual((report.problem, sync.rejections(store)), (None, []))
+        self.assertEqual(("superseded", "active"), (self.on_server(old), self.on_server(new)))
+
+    def test_a_chain_of_replacements_comes_back_step_by_step(self) -> None:
+        self.connect("a")
+        with self.on("a") as store:
+            first = self.remember(store, "The build server is build-1.")
+            connected.sync_now(store)
+            second = self.replace(store, first, "The build server is build-2.")
+            third = self.replace(store, second, "The build server is build-3.")
+        with self.refusing(third):
+            self.sync("a")
+        self.assertEqual(("active", None, None), tuple(map(self.on_server, (first, second, third))))
+        with self.on("a") as store:
+            waiting = {item["key"]: item for item in sync.rejections(store)}
+            self.assertEqual((["records", second], ["records", third]),
+                             (waiting[first]["waits_for"], waiting[second]["waits_for"]))
+            sync.resolve_rejection(store, waiting[third]["id"], retry=True)
+            connected.sync_now(store)
+            self.assertEqual([], sync.rejections(store))
+        self.assertEqual(("superseded", "superseded", "active"), tuple(map(self.on_server, (first, second, third))))
+
+    def test_a_memory_replaced_by_one_whose_update_was_refused_stays_in_use(self) -> None:
+        # Codex's design review: the replacement existed on the server, but the update it was replaced for did not.
+        self.connect("a")
+        with self.on("a") as store:
+            old = self.remember(store, "The build server is build-1.")
+            fuller = self.remember(store, "The build server is build-1 and runs Jenkins.")
+            connected.sync_now(store)
+            with store.transaction():
+                store.set_tags(fuller, ["ci"], now=NOW)
+                store.supersede(old, fuller, reason="merged into the fuller one", now=NOW)
+        with self.refusing(fuller):
+            self.sync("a")
+        self.assertEqual(("active", "active"), (self.on_server(old), self.on_server(fuller)))
+
+
+class TurnWritesTests(TwoComputers):
+    """Review finding F5 (2026-12-02): a maintenance turn is published by how the server settled its own changes."""
+
+    def test_only_the_turns_own_connection_is_noted_and_any_process_settles_it(self) -> None:
+        self.connect("a")
+        with mock.patch.dict(os.environ, {"KNOWITALL2_HOME": str(self.root / "a")}):
+            turn_store, chat_store = Store.open(database_path()), Store.open(database_path())
+            try:
+                turn = sync.capture_turn_writes(turn_store)
+                ours = self.remember(turn_store, "The alpha mirror is mirror-1.")
+                self.remember(chat_store, "The beta mirror is mirror-2.")   # an agent's chat, meanwhile
+                noted = [row[0] for row in turn_store.connection.execute("SELECT key FROM turn_writes")]
+                self.assertEqual([ours], noted)
+                self.assertEqual(1, sync.turn_outcome(turn_store, turn)["pending"])
+                connected.sync_now(chat_store)   # another process's sync sends it
+                self.assertEqual({"pending": 0, "accepted": 1, "overridden": 0, "refused": 0},
+                                 sync.turn_outcome(turn_store, turn))
+                sync.stop_capture(turn_store)
+                self.remember(turn_store, "The gamma mirror is mirror-3.")
+                self.assertEqual(1, turn_store.connection.execute("SELECT COUNT(*) FROM turn_writes").fetchone()[0])
+            finally:
+                turn_store.close()
+                chat_store.close()
+
+    def test_a_refused_change_of_the_turn_counts_and_an_older_refusal_does_not(self) -> None:
+        self.connect("a")
+        real = exchange.screen_row
+
+        def refuse(text):
+            def screen(table, row, existing):
+                if table.name == "records" and text in str(row.get("text")):
+                    raise sync.SyncError("refused for the test")
+                return real(table, row, existing)
+            return mock.patch.object(exchange, "screen_row", screen)
+
+        with self.on("a") as store:
+            self.remember(store, "The old mirror is mirror-0.")
+            with refuse("mirror-0"):
+                connected.sync_now(store)
+            self.assertEqual(1, len(sync.rejections(store)))   # set aside before the turn
+            turn = sync.capture_turn_writes(store)
+            self.remember(store, "The alpha mirror is mirror-1.")
+            connected.sync_now(store)
+            self.assertEqual({"pending": 0, "accepted": 1, "overridden": 0, "refused": 0},
+                             sync.turn_outcome(store, turn))
+            turn = sync.capture_turn_writes(store)
+            self.remember(store, "The beta mirror is mirror-2.")
+            with refuse("mirror-2"):
+                connected.sync_now(store)
+            self.assertEqual({"pending": 0, "accepted": 0, "overridden": 0, "refused": 1},
+                             sync.turn_outcome(store, turn))
+
+
+class DependencyTests(TwoComputers):
+    """Codex's review of F8/F5 (2026-12-05): what a change waits for holds across batches, retries and turns."""
+
+    def test_a_retirement_waits_for_its_replacements_change_and_is_set_aside_when_it_was_overridden(self) -> None:
+        self.connect("a")
+        self.connect("b")
+        with self.on("a") as store:
+            old = self.remember(store, "The build server is build-1.")
+            fuller = self.remember(store, "The build server is build-1 and runs Jenkins.")
+            connected.sync_now(store)
+        self.sync("b")
+        with self.on("b") as store:   # another computer changes the replacement later
+            with store.transaction():
+                store.set_tags(fuller, ["b"], now="2026-12-03T12:00:00Z")
+            connected.sync_now(store)
+        with self.on("a") as store:   # this one, not having seen it, rewords it earlier and retires the other into it
+            with store.transaction():
+                store.connection.execute("UPDATE records SET text = ?, updated_at = ? WHERE id = ?",
+                                         ("The build server is build-1, which runs Jenkins and Gradle.",
+                                          "2026-12-02T12:00:00Z", fuller))
+                store.supersede(old, fuller, reason="merged into the fuller one", now="2026-12-02T12:00:00Z")
+            connected.sync_now(store)
+            waiting = {item["key"]: item for item in sync.rejections(store)}
+        self.assertEqual("active", self.on_server(old))
+        self.assertEqual(["records", fuller], waiting[old]["waits_for"])
+        # Retried by itself, it still waits for that change, which the server never took.
+        with self.on("a") as store:
+            sync.resolve_rejection(store, waiting[old]["id"], retry=True)
+            connected.sync_now(store)
+            self.assertIn(old, {item["key"] for item in sync.rejections(store)})
+        self.assertEqual("active", self.on_server(old))
+
+    def test_a_turns_change_undone_here_before_the_sync_is_not_published(self) -> None:
+        self.connect("a")
+        with mock.patch.dict(os.environ, {"KNOWITALL2_HOME": str(self.root / "a")}):
+            turn_store, app_store = Store.open(database_path()), Store.open(database_path())
+            try:
+                kept = self.remember(turn_store, "The build server is build-1.")
+                newer = self.remember(turn_store, "The build server is build-2.")
+                connected.sync_now(turn_store)
+                turn = sync.capture_turn_writes(turn_store)
+                with turn_store.transaction():
+                    turn_store.supersede(kept, newer, reason="maintenance: outdated", now=NOW)
+                Memory(app_store, agent="app").restore(kept, by_user=True)   # the user, in the app, before the sync
+                sync.stop_capture(turn_store)
+                connected.sync_now(turn_store)
+                self.assertEqual("active", self.on_server(kept))
+                self.assertEqual({"pending": 0, "accepted": 0, "overridden": 1, "refused": 0},
+                                 sync.turn_outcome(turn_store, turn))
+            finally:
+                turn_store.close()
+                app_store.close()
+
+    def test_a_receipt_written_with_a_turns_change_undone_here_does_not_reach_the_server(self) -> None:
+        # Codex's final review of F8/F5: the turn's write counted overridden but its receipt went as accepted.
+        self.connect("a")
+        with mock.patch.dict(os.environ, {"KNOWITALL2_HOME": str(self.root / "a")}):
+            turn_store, app_store = Store.open(database_path()), Store.open(database_path())
+            try:
+                kept = self.remember(turn_store, "The build server is build-1.")
+                newer = self.remember(turn_store, "The build server is build-2.")
+                with turn_store.transaction():
+                    turn_store.record_review("maintenance:test-request", scope_key="maintenance:test",
+                                             outcome="reviewed", now=NOW)
+                connected.sync_now(turn_store)
+                sync.capture_turn_writes(turn_store)
+                with turn_store.transaction():
+                    turn_store.supersede(kept, newer, reason="maintenance: outdated", now=NOW)
+                    turn_store.record_review("maintenance:test-pair", scope_key="maintenance:test",
+                                             outcome="reviewed", now=NOW)
+                    turn_store.delete_review("maintenance:test-request")
+                Memory(app_store, agent="codex").restore(kept)   # an agent's restore keeps its label
+                sync.stop_capture(turn_store)
+                connected.sync_now(turn_store)
+                self.assertEqual("active", self.on_server(kept))
+            finally:
+                turn_store.close()
+                app_store.close()
+        server = self.server.open()
+        try:
+            reviews = sync.table_for("reviews")
+            self.assertIsNone(sync.read_row(server.connection, reviews, "maintenance:test-pair"))
+            self.assertIsNotNone(sync.read_row(server.connection, reviews, "maintenance:test-request"))
+        finally:
+            server.close()
+
+    def test_settlements_a_waiting_change_needs_are_kept_past_their_age(self) -> None:
+        with self.on("a") as store:
+            sync.set_tracking(store, True)
+            with store.transaction():
+                store.connection.execute("INSERT INTO change_settled (tbl, key, through, outcome, at) VALUES "
+                                         "('records', 'k-needed', 5, 'overridden', '2026-01-01T00:00:00Z'), "
+                                         "('records', 'k-old', 6, 'accepted', '2026-01-01T00:00:00Z')")
+                store.connection.execute("INSERT INTO change_after (tbl, key, seq, dep_tbl, dep_key, dep_seq) "
+                                         "VALUES ('records', 'k-waiting', 9, 'records', 'k-needed', 5)")
+                store.connection.execute("INSERT INTO change_settled (tbl, key, through, outcome, at) VALUES "
+                                         "('records', 'k-second', 7, 'refused', '2026-01-01T00:00:00Z')")
+                # A row set aside whose second prerequisite's own refusal was dismissed since.
+                sync.quarantine(store, {"op_id": "x", "table": "reviews", "key": "r-1", "op": "upsert"}, "test",
+                                waits_for=("records", "k-first"), waits_seq=3,
+                                waits=[["records", "k-first", 3, None], ["records", "k-second", 7, None]])
+                sync.forget_settled(store, before="2026-06-01T00:00:00Z")
+            left = sorted(row[0] for row in store.connection.execute("SELECT key FROM change_settled"))
+        self.assertEqual(["k-needed", "k-second"], left)
+
+    def test_a_receipt_set_aside_stays_aside_when_a_later_edit_of_its_memory_is_accepted(self) -> None:
+        # Codex's release-candidate review: the tag edit's acceptance let the receipt go though the retirement it
+        # was written with never reached the server.
+        self.connect("a")
+        self.connect("b")
+        with self.on("a") as store:
+            old = self.remember(store, "The build server is build-1.")
+            fuller = self.remember(store, "The build server is build-1 and runs Jenkins.")
+            connected.sync_now(store)
+        self.sync("b")
+        with self.on("b") as store:
+            with store.transaction():
+                store.set_tags(old, ["b"], now="2026-12-03T12:00:00Z")
+            connected.sync_now(store)
+        with self.on("a") as store:
+            sync.capture_turn_writes(store)
+            with store.transaction():
+                store.supersede(old, fuller, reason="maintenance: outdated", now="2026-12-02T12:00:00Z")
+                store.record_review("maintenance:test-pair", scope_key="maintenance:test", outcome="reviewed",
+                                    now="2026-12-02T12:00:00Z")
+            sync.stop_capture(store)
+            connected.sync_now(store)
+            self.assertIn("maintenance:test-pair", {item["key"] for item in sync.rejections(store)})
+            with store.transaction():
+                store.set_tags(old, ["a", "b"], now="2026-12-04T12:00:00Z")
+            connected.sync_now(store)
+            self.assertIn("maintenance:test-pair", {item["key"] for item in sync.rejections(store)})
+        server = self.server.open()
+        try:
+            self.assertIsNone(sync.read_row(server.connection, sync.table_for("reviews"), "maintenance:test-pair"))
+        finally:
+            server.close()
+        self.assertEqual("active", self.on_server(old))
+
+    def test_a_retirement_waits_for_what_its_replacement_said_not_a_later_version(self) -> None:
+        # Codex's release-candidate review: the replacement changed again before the sync, so the server got
+        # another version of it than the one the memory was retired into.
+        self.connect("a")
+        with self.on("a") as store:
+            old = self.remember(store, "The build server is build-1.")
+            connected.sync_now(store)
+            new = Memory(store, agent="codex", clock=Clock(NOW)).remember(
+                "The build server is build-2.", project_path=self.plain, replaces=old).record.id
+            with store.transaction():
+                store.connection.execute("UPDATE records SET text = ?, updated_at = ? WHERE id = ?",
+                                         ("The mail server is mail-2.", "2026-12-02T12:00:00Z", new))
+            connected.sync_now(store)
+            waiting = {item["key"]: item for item in sync.rejections(store)}
+        self.assertEqual(("active", "active"), (self.on_server(old), self.on_server(new)))
+        self.assertEqual(["records", new], waiting[old]["waits_for"])
+        # Retried by itself, it still waits for what the replacement said then, which the server never got.
+        with self.on("a") as store:
+            sync.resolve_rejection(store, waiting[old]["id"], retry=True)
+            connected.sync_now(store)
+            self.assertIn(old, {item["key"] for item in sync.rejections(store)})
+        self.assertEqual("active", self.on_server(old))
+
+    def test_a_receipt_waits_for_every_change_it_was_written_with_through_a_retry(self) -> None:
+        # Codex's release-candidate review: the receipt kept only its first unmet prerequisite.
+        self.connect("a")
+        real = exchange.screen_row
+
+        def refusing(*keys):
+            def screen(table, row, existing):
+                if table.name == "records" and row.get("id") in keys:
+                    raise sync.SyncError("refused for the test")
+                return real(table, row, existing)
+            return mock.patch.object(exchange, "screen_row", screen)
+
+        with self.on("a") as store:
+            first = self.remember(store, "The build server is build-1.")
+            second = self.remember(store, "The mail relay is mx01.")
+            connected.sync_now(store)
+            sync.capture_turn_writes(store)
+            with store.transaction():
+                store.set_tags(first, ["ci"], now=NOW)
+                store.set_tags(second, ["mail"], now=NOW)
+                store.record_review("maintenance:test-receipt", scope_key="maintenance:test", outcome="reviewed",
+                                    now=NOW)
+            sync.stop_capture(store)
+            with refusing(first, second):
+                connected.sync_now(store)
+            waiting = {item["key"]: item for item in sync.rejections(store)}
+            named = tuple(waiting["maintenance:test-receipt"]["waits_for"])
+            other = second if named == ("records", first) else first
+            with refusing(other):   # the one it names is retried and accepted; the other is still refused
+                sync.resolve_rejection(store, waiting[named[1]]["id"], retry=True)
+                connected.sync_now(store)
+            self.assertIn("maintenance:test-receipt", {item["key"] for item in sync.rejections(store)})
+        server = self.server.open()
+        try:
+            self.assertIsNone(sync.read_row(server.connection, sync.table_for("reviews"), "maintenance:test-receipt"))
+        finally:
+            server.close()
+
+    def test_a_prerequisite_folded_into_another_computers_copy_does_not_count_as_taken(self) -> None:
+        # Codex's check of 06882b3: retried, the new memory arrived as a copy of one another computer saved, and the
+        # server keeps it as replaced; the version it holds is not the one the receipt waited for.
+        self.connect("a")
+        self.connect("b")
+        real = exchange.screen_row
+
+        def refusing(*texts):
+            def screen(table, row, existing):
+                if table.name == "records" and any(text in str(row.get("text")) for text in texts):
+                    raise sync.SyncError("refused for the test")
+                return real(table, row, existing)
+            return mock.patch.object(exchange, "screen_row", screen)
+
+        with self.on("a") as store:
+            sync.capture_turn_writes(store)
+            with store.transaction():
+                created = Memory(store, agent="maintenance", clock=Clock(NOW)).remember(
+                    "The mail relay is mx07.", project_path=self.plain).record.id
+                store.record_review("maintenance:test-receipt", scope_key="maintenance:test", outcome="reviewed",
+                                    now=NOW)
+            sync.stop_capture(store)
+            with refusing("mx07"):
+                connected.sync_now(store)
+            waiting = {item["key"]: item for item in sync.rejections(store)}
+        self.assertIn("maintenance:test-receipt", waiting)
+        with self.on("b") as store:   # another computer saves the same memory, which reaches the server first
+            self.remember(store, "The mail relay is mx07.")
+            connected.sync_now(store)
+        with self.on("a") as store:
+            sync.resolve_rejection(store, waiting[created]["id"], retry=True)
+            connected.sync_now(store)
+            self.assertEqual("superseded", self.on_server(created))
+            self.assertIn("maintenance:test-receipt", {item["key"] for item in sync.rejections(store)})
+        server = self.server.open()
+        try:
+            self.assertIsNone(sync.read_row(server.connection, sync.table_for("reviews"), "maintenance:test-receipt"))
+        finally:
+            server.close()
+
+    def test_a_correction_folded_into_the_same_correction_from_elsewhere_still_retires_the_old_one(self) -> None:
+        # Codex's check of 78d2865: the server folds B into another computer's identical C; A -> B -> C is valid,
+        # and A must still be retired.
+        self.connect("a")
+        self.connect("b")
+        with self.on("a") as store:
+            old = self.remember(store, "The build server is build-1.")
+            connected.sync_now(store)
+            new = Memory(store, agent="codex", clock=Clock(NOW)).remember(
+                "The build server is build-2.", project_path=self.plain, replaces=old).record.id
+        with self.on("b") as store:   # the same correction, saved elsewhere, reaches the server first
+            self.remember(store, "The build server is build-2.")
+            connected.sync_now(store)
+        with self.on("a") as store:
+            connected.sync_now(store)
+            self.assertEqual([], sync.rejections(store))
+        self.assertEqual(("superseded", "superseded"), (self.on_server(old), self.on_server(new)))
+
+    def test_a_turns_replacement_folded_elsewhere_still_retires_and_its_receipt_stays_aside(self) -> None:
+        # Codex's check of e92992a: in a maintenance turn the fold marked the turn's write overridden and dropped
+        # what the server holds, so the retirement was set aside too.
+        self.connect("a")
+        self.connect("b")
+        with self.on("a") as store:
+            old = self.remember(store, "The build server is build-1.")
+            connected.sync_now(store)
+            sync.capture_turn_writes(store)
+            with store.transaction():
+                new = Memory(store, agent="maintenance", clock=Clock(NOW)).remember(
+                    "The build server is build-2.", project_path=self.plain, replaces=old).record.id
+                store.record_review("maintenance:test-receipt", scope_key="maintenance:test", outcome="reviewed",
+                                    now=NOW)
+            sync.stop_capture(store)
+        with self.on("b") as store:   # the same words, saved elsewhere, reach the server first
+            self.remember(store, "The build server is build-2.")
+            connected.sync_now(store)
+        with self.on("a") as store:
+            connected.sync_now(store)
+            self.assertEqual({"maintenance:test-receipt"}, {item["key"] for item in sync.rejections(store)})
+        self.assertEqual(("superseded", "superseded"), (self.on_server(old), self.on_server(new)))
+
+    def test_a_retirement_does_not_wait_on_the_server_for_a_later_edit_of_its_replacement(self) -> None:
+        # Codex's check of 23a93c6: the retirement was made when the replacement had no change to send; a tag edit
+        # of the replacement queued after it lost to a newer one elsewhere, and the server refused the retirement.
+        self.connect("a")
+        self.connect("b")
+        with self.on("a") as store:
+            old = self.remember(store, "The build server is build-1.")
+            fuller = self.remember(store, "The build server is build-1 and runs Jenkins.")
+            connected.sync_now(store)
+        self.sync("b")
+        with self.on("b") as store:
+            with store.transaction():
+                store.set_tags(fuller, ["b"], now="2026-12-03T12:00:00Z")
+            connected.sync_now(store)
+        with self.on("a") as store:
+            with store.transaction():
+                store.supersede(old, fuller, reason="merged into the fuller one", now="2026-12-02T12:00:00Z")
+            with store.transaction():
+                store.set_tags(fuller, ["a"], now="2026-12-02T12:30:00Z")
+            connected.sync_now(store)
+            self.assertEqual([], sync.rejections(store))
+        self.assertEqual("superseded", self.on_server(old))
+
+    def test_a_store_from_an_earlier_build_gets_the_current_bookkeeping(self) -> None:
+        # Codex's check of e92992a: a store made by an earlier build of this release has the tables without their
+        # newer columns, and the old triggers, which CREATE ... IF NOT EXISTS leaves in place.
+        from knowitall2 import store as store_module
+
+        file = self.root / "earlier.db"
+        earlier = sqlite3.connect(str(file))
+        earlier.executescript("""
+            CREATE TABLE change_after (tbl TEXT NOT NULL, key TEXT NOT NULL, seq INTEGER NOT NULL,
+                dep_tbl TEXT NOT NULL, dep_key TEXT NOT NULL, dep_seq INTEGER NOT NULL,
+                PRIMARY KEY (tbl, key, seq, dep_tbl, dep_key));
+            CREATE TABLE change_settled (tbl TEXT NOT NULL, key TEXT NOT NULL, through INTEGER NOT NULL,
+                outcome TEXT NOT NULL, at TEXT NOT NULL DEFAULT 'x', PRIMARY KEY (tbl, key, through));
+            CREATE TABLE turn_writes (seq INTEGER PRIMARY KEY, turn TEXT NOT NULL, tbl TEXT NOT NULL,
+                key TEXT NOT NULL, outcome TEXT);
+        """)
+        earlier.close()
+        # An edge an earlier build queued (before kinds existed), from a memory to the one that replaces it.
+        seeded = Store.open(file)
+        try:
+            for trigger in ("change_after_replacement", "retired_into_noted"):   # as an earlier build had none of these
+                seeded.connection.execute(f"DROP TRIGGER {trigger}")
+            seeded.connection.execute("ALTER TABLE change_after DROP COLUMN kind")
+            seeded.connection.execute("ALTER TABLE change_after DROP COLUMN dep_material")
+            memory = Memory(seeded, agent="codex", clock=Clock(NOW))
+            queued_old = memory.remember("The relay is relay-1.", project_path=self.plain).record.id
+            queued_new = memory.remember("The relay is relay-2.", project_path=self.plain).record.id
+            with seeded.transaction():
+                seeded.supersede(queued_old, queued_new, reason="replaced", now=NOW)
+                seeded.connection.execute("DELETE FROM change_after")
+                seeded.connection.execute("INSERT INTO change_after (tbl, key, seq, dep_tbl, dep_key, dep_seq) "
+                                          "VALUES ('records', ?, 9, 'records', ?, 8)", (queued_old, queued_new))
+        finally:
+            seeded.close()
+        store = Store.open(file)
+        try:
+            self.assertEqual("replacement", store.connection.execute(
+                "SELECT kind FROM change_after WHERE key = ?", (queued_old,)).fetchone()[0])
+            sync.set_tracking(store, True)
+            columns = {table: {row[1] for row in store.connection.execute(f"PRAGMA table_info({table})")}
+                       for table in ("change_after", "change_settled", "turn_writes")}
+            self.assertLessEqual({"dep_material", "kind"}, columns["change_after"])
+            self.assertIn("material", columns["change_settled"])
+            self.assertIn("material", columns["turn_writes"])
+            stored = dict(store.connection.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"))
+            for name in store_module._LOCAL_SYNC_TRIGGERS:
+                self.assertIn(name, stored)
+            old = Memory(store, agent="codex", clock=Clock(NOW)).remember("The proxy is proxy-1.",
+                                                                          project_path=self.plain).record.id
+            Memory(store, agent="codex", clock=Clock(NOW)).remember("The proxy is proxy-2.", project_path=self.plain,
+                                                                    replaces=old)
+            kinds = [row[0] for row in store.connection.execute("SELECT kind FROM change_after WHERE key = ?", (old,))]
+            self.assertEqual(["replacement"], kinds)
+        finally:
+            store.close()
+
+    def test_a_receipt_goes_once_both_its_changes_were_taken_in_either_retry_order(self) -> None:
+        # Codex's final release-candidate review: retrying the second prerequisite first left the receipt reading
+        # that one's first refusal after both had reached the server.
+        self.connect("a")
+        real = exchange.screen_row
+
+        def refusing(*keys):
+            def screen(table, row, existing):
+                if table.name == "records" and row.get("id") in keys:
+                    raise sync.SyncError("refused for the test")
+                return real(table, row, existing)
+            return mock.patch.object(exchange, "screen_row", screen)
+
+        with self.on("a") as store:
+            first = self.remember(store, "The build server is build-1.")
+            second = self.remember(store, "The mail relay is mx01.")
+            connected.sync_now(store)
+            sync.capture_turn_writes(store)
+            with store.transaction():
+                store.set_tags(first, ["ci"], now=NOW)
+                store.set_tags(second, ["mail"], now=NOW)
+                store.record_review("maintenance:test-receipt", scope_key="maintenance:test", outcome="reviewed",
+                                    now=NOW)
+            sync.stop_capture(store)
+            with refusing(first, second):
+                connected.sync_now(store)
+            waiting = {item["key"]: item for item in sync.rejections(store)}
+            named = waiting["maintenance:test-receipt"]["waits_for"][1]
+            other = second if named == first else first
+            for key in (other, named):   # the one it does not name first
+                sync.resolve_rejection(store, waiting[key]["id"], retry=True)
+                connected.sync_now(store)
+            self.assertEqual([], sync.rejections(store))
+        server = self.server.open()
+        try:
+            self.assertIsNotNone(sync.read_row(server.connection, sync.table_for("reviews"),
+                                               "maintenance:test-receipt"))
+        finally:
+            server.close()
+
+    def test_a_turns_receipt_waits_for_the_change_it_was_written_with(self) -> None:
+        self.connect("a")
+        real = exchange.screen_row
+
+        def screen(table, row, existing):
+            if table.name == "records" and "build-2" in str(row.get("text")):
+                raise sync.SyncError("refused for the test")
+            return real(table, row, existing)
+
+        with self.on("a") as store:
+            old = self.remember(store, "The build server is build-1.")
+            connected.sync_now(store)
+            turn = sync.capture_turn_writes(store)
+            with store.transaction():   # a review's outcome and its receipt, written together
+                new = Memory(store, agent="maintenance", clock=Clock(NOW)).remember(
+                    "The build server is build-2.", project_path=self.plain, replaces=old).record.id
+                store.record_review("maintenance:test-receipt", scope_key="maintenance:test", outcome="reviewed",
+                                    now=NOW)
+            sync.stop_capture(store)
+            with mock.patch.object(exchange, "screen_row", screen):
+                connected.sync_now(store)
+            waiting = {item["key"]: item for item in sync.rejections(store)}
+            # It waits for a refused change of its transaction: the replacement, or the retirement waiting for it.
+            self.assertIn(waiting["maintenance:test-receipt"]["waits_for"], (["records", new], ["records", old]))
+            self.assertEqual(3, sync.turn_outcome(store, turn)["refused"])
+        server = self.server.open()
+        try:
+            self.assertIsNone(sync.read_row(server.connection, sync.table_for("reviews"), "maintenance:test-receipt"))
+        finally:
+            server.close()
+        self.assertEqual("active", self.on_server(old))
+
+
 class PagedPullTests(TwoComputers):
     def test_a_memory_fetched_a_page_before_its_project_waits_for_it(self) -> None:
         first = make_repository(self.root / "web", "https://github.com/Org/MyRepo.git")

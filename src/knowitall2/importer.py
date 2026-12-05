@@ -124,6 +124,8 @@ def _remember(memory: Memory, item: dict[str, Any]):
         project=project,
         project_path=None if project is not None else Path.home(),
         recorded_at=_time(item.get("created_at")),
+        # Without a date, when its evidence was given is unknown: it confirms nothing already known (F3).
+        undated=item.get("created_at") is None,
     )
 
 

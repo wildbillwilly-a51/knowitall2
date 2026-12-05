@@ -1192,3 +1192,136 @@ class GateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ConfirmationDateTests(unittest.TestCase):
+    """Review finding F3 (2026-12-02): the date a memory was last confirmed is the date of the evidence its label
+    stands on. A weaker repeat, the same chat saying it again, a replayed import or a restore leave it alone."""
+
+    JUNE, DECEMBER = "2026-06-01T12:00:00Z", "2026-12-02T12:00:00Z"
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.project = make_repository(Path(self.temporary.name) / "alpha", "https://gitlab.example.com/team/alpha.git")
+        self.clock = Clock(self.JUNE)
+        self.store = Store.in_memory()
+        self.addCleanup(self.store.close)
+
+    def remember(self, text: str, *, agent: str = "codex", **options):
+        options.setdefault("project_path", self.project)
+        return Memory(self.store, agent=agent, clock=self.clock).remember(text, **options)
+
+    def recall(self, query: str) -> str:
+        return Memory(self.store, agent="codex", clock=self.clock).recall(query, project_path=self.project)
+
+    def test_a_weaker_repeat_keeps_the_label_and_its_date(self) -> None:
+        # The review's probe: observed in June, said again in December as an inference.
+        first = self.remember("nas01 backup service is temporarily unavailable.", source="observed",
+                              session="s-original").record
+        self.clock.value = self.DECEMBER
+        again = self.remember("nas01 backup service is temporarily unavailable.", agent="claude-code",
+                              source="inferred", session="s-later")
+        row = self.store.get(first.id)
+        self.assertEqual((again.status, again.record.id), ("already_known", first.id))
+        self.assertEqual(("observed", self.JUNE, self.JUNE), (row.verification, row.confirmed_at, row.updated_at))
+        self.assertIn("observed via codex from session s-origin, 2026-06-01", self.recall("nas01 backup service"))
+        # New tags are still added; the date stays.
+        self.remember("nas01 backup service is temporarily unavailable.", source="inferred", tags=["nas"])
+        row = self.store.get(first.id)
+        self.assertEqual((("nas",), self.JUNE, self.DECEMBER), (row.tags, row.confirmed_at, row.updated_at))
+        # The user's statement repeated by an agent stays the user's, dated when the user said it.
+        stated = self.remember("Backups run nightly at 02:00.", source="user").record
+        self.remember("Backups run nightly at 02:00.", source="observed", session="s-check")
+        self.assertEqual(("user_stated", self.DECEMBER), (self.store.get(stated.id).verification,
+                                                          self.store.get(stated.id).confirmed_at))
+
+    def test_an_independent_observation_confirms_and_both_dates_are_shown(self) -> None:
+        first = self.remember("The build server is build01.", source="observed", session="s-june").record
+        self.clock.value = self.DECEMBER
+        self.remember("The build server is build01.", agent="claude-code", source="observed", session="s-dec")
+        row = self.store.get(first.id)
+        self.assertEqual(("observed", self.DECEMBER), (row.verification, row.confirmed_at))
+        # The first save's source goes with its date; the evidence the label stands on now is dated apart.
+        self.assertIn("observed via codex from session s-june; first saved 2026-06-01, last confirmed 2026-12-02",
+                      self.recall("build server"))
+
+    def test_the_same_chat_saying_it_again_corroborates_nothing(self) -> None:
+        first = self.remember("The deploy target is web02.", source="observed", session="s-one").record
+        self.clock.value = self.DECEMBER
+        self.remember("The deploy target is web02.", source="observed", session="s-one")
+        self.assertEqual(self.JUNE, self.store.get(first.id).confirmed_at)
+        # Stronger evidence from the same chat still raises the label, dated when it was given.
+        guess = self.remember("The proxy is squid01.", source="inferred", session="s-two").record
+        self.remember("The proxy is squid01.", source="observed", session="s-two")
+        row = self.store.get(guess.id)
+        self.assertEqual(("observed", self.DECEMBER), (row.verification, row.confirmed_at))
+
+    def test_a_paraphrase_by_an_agent_leaves_the_users_statement_as_it_was(self) -> None:
+        stated = self.remember("Releases go out on Fridays after the freeze.", source="user").record
+        self.clock.value = self.DECEMBER
+        self.remember("Releases are shipped every Friday once the freeze ends.", source="inferred")
+        row = self.store.get(stated.id)
+        self.assertEqual(("user_stated", self.JUNE), (row.verification, row.confirmed_at))
+
+    def test_an_import_is_dated_by_its_own_evidence(self) -> None:
+        guess = self.remember("The router is rtr01.", source="inferred").record
+        self.clock.value = self.DECEMBER
+        # An older observation imported later raises the label with its own date, not the import's.
+        self.remember("The router is rtr01.", source="observed", recorded_at="2026-05-01T00:00:00Z")
+        self.assertEqual(("observed", "2026-05-01T00:00:00Z"),
+                         (self.store.get(guess.id).verification, self.store.get(guess.id).confirmed_at))
+        # The same observation imported again, or an older one as strong, moves nothing.
+        known = self.remember("The switch is sw01.", source="observed").record
+        for recorded in ("2026-05-01T00:00:00Z", "2026-05-01T00:00:00Z"):
+            self.remember("The switch is sw01.", source="observed", recorded_at=recorded)
+        self.assertEqual(self.DECEMBER, self.store.get(known.id).confirmed_at)
+
+    def test_an_agents_restore_keeps_the_date_and_the_users_dates_it(self) -> None:
+        memory = Memory(self.store, agent="codex", clock=self.clock)
+        record = self.remember("The wiki runs on wiki01.", source="observed").record
+        other = self.remember("The tracker runs on track01.", source="observed").record
+        for item in (record, other):
+            memory.forget(item.id, reason="moved")
+        self.clock.value = self.DECEMBER
+        memory.restore(record.id)
+        memory.restore(other.id, by_user=True)
+        self.assertEqual(("observed", self.JUNE), (self.store.get(record.id).verification,
+                                                   self.store.get(record.id).confirmed_at))
+        self.assertEqual(("user_stated", self.DECEMBER), (self.store.get(other.id).verification,
+                                                          self.store.get(other.id).confirmed_at))
+
+    def test_a_rule_imported_over_a_known_memory_is_dated_when_the_user_said_it(self) -> None:
+        # Codex's final review of F3: the promotion was dated December for a rule the archive dates June.
+        known = self.remember("Always sign release tags.", kind="note").record
+        unknown = self.remember("Always squash before merging.", kind="note").record
+        self.clock.value = self.DECEMBER
+        self.remember("Always sign release tags.", kind="rule", source="user", recorded_at=self.JUNE)
+        self.remember("Always squash before merging.", kind="rule", source="user", undated=True)
+        self.assertEqual(("rule", "user_stated", self.JUNE), (self.store.get(known.id).kind,
+                                                               self.store.get(known.id).verification,
+                                                               self.store.get(known.id).confirmed_at))
+        self.assertEqual(("rule", "user_stated", None), (self.store.get(unknown.id).kind,
+                                                          self.store.get(unknown.id).verification,
+                                                          self.store.get(unknown.id).confirmed_at))
+
+    def test_evidence_is_dated_when_it_was_given(self) -> None:
+        # A chat learned late (the learner passes the chat's time), or an import: the evidence's own time, in the
+        # store's form, never later than now; the same evidence given again moves nothing.
+        self.clock.value = self.DECEMBER
+        new = self.remember("The VPN gateway is vpn01.", source="observed",
+                            evidence_at="2026-11-01T08:00:00.123+00:00").record
+        row = self.store.get(new.id)
+        self.assertEqual((self.DECEMBER, "2026-11-01T08:00:00Z"), (row.created_at, row.confirmed_at))
+        for given in ("2026-11-01T08:00:00Z", "2026-10-01T08:00:00Z"):
+            self.remember("The VPN gateway is vpn01.", source="observed", evidence_at=given)
+        self.assertEqual("2026-11-01T08:00:00Z", self.store.get(new.id).confirmed_at)
+        self.remember("The VPN gateway is vpn01.", source="observed", evidence_at="2027-01-01T00:00:00Z")
+        self.assertEqual(self.DECEMBER, self.store.get(new.id).confirmed_at)
+        # Unknown time changes nothing known: the label is never put on another evidence's date.
+        guess = self.remember("The DNS server is dns01.", source="inferred").record
+        self.clock.value = "2026-12-03T12:00:00Z"
+        self.remember("The DNS server is dns01.", source="observed", undated=True)
+        self.remember("The DNS server is dns01.", source="observed", evidence_at="not a time")
+        self.assertEqual(("unverified", self.DECEMBER), (self.store.get(guess.id).verification,
+                                                         self.store.get(guess.id).confirmed_at))

@@ -306,6 +306,42 @@ class EvidenceTests(ReviewTestCase):
         review.answer(self.memory, question["id"], "keep_both")
         self.assertNotIn("disputed", self.store.get(newer.id).tags)
 
+    def test_only_a_check_made_now_dates_the_memory_kept(self) -> None:
+        # F3: an agent's or KnowItAll2's judgment without a check observes nothing; a check made now does.
+        older, newer, question, _task = self.disagree()
+        self.clock.value = "2026-10-05T12:00:00Z"
+        self.assertEqual(1, review.expire_tasks(self.memory)["settled by evidence"])
+        self.assertEqual(("active", "retired"), (self.store.get(older.id).status, self.store.get(newer.id).status))
+        self.assertEqual("2026-09-27T12:00:00Z", self.store.get(older.id).confirmed_at)
+
+        self.clock.value = "2026-09-27T12:00:00Z"
+        first = self.save("The mail relay is mx01.", source="observed")
+        second = self.save("The mail relay is mx02.", source="inferred")
+        third = self.save("The mail relay is mx03.", source="inferred")
+        for pair in ((first, second), (first, third)):
+            review.ask_conflict(self.memory, *pair)
+        asked = {tuple(item["record_ids"]): item for item in self.store.open_questions(limit=5)}
+        self.assertIn((first.id, second.id), asked)
+        self.clock.value = "2026-10-03T12:00:00Z"
+        review.settle(self.memory, asked[(first.id, second.id)], "keep_both", by="claude-code", evidence="")
+        self.assertEqual(["2026-09-27T12:00:00Z"] * 2,
+                         [self.store.get(item.id).confirmed_at for item in (first, second)])
+        review.settle(self.memory, asked[(first.id, third.id)], "keep_mine", by="claude-code",
+                      evidence="dig mx shows mx01")
+        self.assertEqual(("observed", "2026-10-03T12:00:00Z"),
+                         (self.store.get(first.id).verification, self.store.get(first.id).confirmed_at))
+
+        # A check made now dates the newer memory it keeps, already observed or not.
+        self.clock.value = "2026-09-27T12:00:00Z"
+        seen = self.save("The time server is ntp01.", source="observed")
+        newer = self.save("The time server is ntp02.", source="observed")
+        self.clock.value = "2026-10-03T12:00:00Z"
+        review.ask_conflict(self.memory, seen, newer)
+        [asked] = [item for item in self.store.open_questions(limit=5) if newer.id in item["record_ids"]]
+        review.settle(self.memory, asked, "use_new", by="claude-code", evidence="chronyc sources shows ntp02")
+        self.assertEqual(("observed", "2026-10-03T12:00:00Z"),
+                         (self.store.get(newer.id).verification, self.store.get(newer.id).confirmed_at))
+
     def test_the_users_own_choice_still_goes_to_the_user(self) -> None:
         older = self.save("The user prefers releases on Fridays.", kind="note", source="user")
         newer = self.save("Releases happen on Mondays.", source="observed")
@@ -327,13 +363,23 @@ class AnswerTests(ReviewTestCase):
         self.assertEqual(0, self.store.count_open_questions())
 
     def test_keep_both_keeps_each_memorys_own_verification(self) -> None:
+        # "Both" says they do not conflict, not that each is true now: labels and dates stay (F3).
         stated, newer, question_id = self.conflict()
         self.clock.value = "2026-09-28T09:00:00Z"
         self.assertIn("as they are", review.answer(self.memory, question_id, "keep_both"))
         for record_id, verification in ((stated.id, "user_stated"), (newer.id, "observed")):
             record = self.store.get(record_id)
             self.assertEqual(("active", verification), (record.status, record.verification))
-            self.assertEqual("2026-09-28T09:00:00Z", record.confirmed_at)
+            self.assertEqual("2026-09-27T12:00:00Z", record.confirmed_at)
+
+    def test_not_sure_closes_the_question_and_dates_nothing(self) -> None:
+        # F3: the app's "Not sure" (and an agent passing it on) closes a conflict as keep_both, vouching for neither.
+        stated, newer, question_id = self.conflict()
+        self.clock.value = "2026-09-28T09:00:00Z"
+        self.assertIn("as they are", review.answer(self.memory, question_id, "not_sure"))
+        self.assertEqual(0, self.store.count_open_questions())
+        self.assertEqual(["2026-09-27T12:00:00Z"] * 2,
+                         [self.store.get(record.id).confirmed_at for record in (stated, newer)])
 
     def test_declining_a_proposed_rule(self) -> None:
         note, question_id = self.proposed_rule()

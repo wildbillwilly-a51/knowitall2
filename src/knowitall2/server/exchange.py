@@ -88,6 +88,7 @@ def begin_run(store: Store, home: Path) -> str:
 
 def apply_operations(
     store: Store, connection_id: str, operations: Sequence[object], *, now: str, parents: bool = False,
+    transitions: bool = False,
 ) -> list[dict[str, Any]]:
     """Apply one batch from one connection, in order; one answer per operation.
 
@@ -96,25 +97,35 @@ def apply_operations(
     (``code`` "missing_parent"), as SQLite's own link refuses a memory without its project. Only computers that
     ask get it (review 2026-10-24, F-14): an older one would send such a row again at every sync, since it does
     not know to send the parent first or to set the row aside when the parent was refused.
+
+    ``transitions``: a memory newly marked replaced by another waits until the replacement is on the server, and
+    until the change of the replacement it names (its operation's ``after``) was accepted (``code``
+    "missing_successor", sent again); one whose replacement change the server kept a newer version over is
+    refused. Only computers that ask get it (review finding F8, 2026-12-02), as for ``parents``. A replacement
+    that would make a loop is refused for every computer.
     """
 
     if len(operations) > MAX_OPERATIONS:
         raise SyncError(f"send at most {MAX_OPERATIONS} changes at once")
     connection = store.connection
     answers = []
+    kept_arrival: list[tuple[int, str]] = []
     with store.transaction():
         store.set_meta(BY_KEY, connection_id)
         before = connection.execute("SELECT COALESCE(MAX(seq), 0) FROM changes").fetchone()[0]
         for operation in operations:
-            answers.append(_apply_one(store, connection_id, operation, now, parents=parents))
-        # When the server got each version, by its own clock, for weighing that version's time later.
-        connection.execute("UPDATE changes SET at = ? WHERE seq > ?", (now, before))
+            answers.append(_apply_one(store, connection_id, operation, now, parents=parents,
+                                      transitions=transitions, kept_arrival=kept_arrival))
+        # When the server got each version, by its own clock, for weighing that version's time later; a version
+        # that only took in another's evidence keeps the time its own version arrived (F3).
+        connection.execute("UPDATE changes SET at = ? WHERE seq > ? AND seq NOT IN (SELECT value FROM json_each(?))",
+                           (now, before, json.dumps([seq for seq, _ in kept_arrival])))
         connection.execute("DELETE FROM meta WHERE key = ?", (BY_KEY,))
     return answers
 
 
-def _apply_one(store: Store, connection_id: str, operation: object, now: str, *,
-               parents: bool = False) -> dict[str, Any]:
+def _apply_one(store: Store, connection_id: str, operation: object, now: str, *, parents: bool = False,
+               transitions: bool = False, kept_arrival: list[tuple[int, str]] | None = None) -> dict[str, Any]:
     connection = store.connection
     op_id = operation.get("op_id") if isinstance(operation, dict) else None
     if not isinstance(op_id, str) or not op_id or len(op_id) > 200:
@@ -125,7 +136,8 @@ def _apply_one(store: Store, connection_id: str, operation: object, now: str, *,
         return {"op_id": op_id, **json.loads(earlier[0])}
     connection.execute("SAVEPOINT operation")
     try:
-        answer = _apply_change(store, connection_id, operation, now, parents=parents)
+        answer = _apply_change(store, connection_id, operation, now, parents=parents, transitions=transitions,
+                               kept_arrival=kept_arrival)
     except (SyncError, sqlite3.IntegrityError) as exc:
         connection.execute("ROLLBACK TO operation")
         connection.execute("RELEASE operation")
@@ -136,6 +148,8 @@ def _apply_one(store: Store, connection_id: str, operation: object, now: str, *,
             refused.update(code="invalid_base", retry=True)
         elif isinstance(exc, MissingParent):
             refused.update(code="missing_parent", retry=True)
+        elif isinstance(exc, SuccessorPending):
+            refused.update(code="missing_successor", retry=True)
         current = _current(connection, operation)
         if current is not None:
             refused["row"], refused["seq"] = current
@@ -205,8 +219,13 @@ class MissingParent(SyncError):
     """The row belongs to a row the server does not have yet: send that one, then this again."""
 
 
-def _apply_change(store: Store, connection_id: str, operation: dict[str, Any], now: str, *,
-                  parents: bool = False) -> dict[str, Any]:
+class SuccessorPending(SyncError):
+    """The memory is newly marked replaced by one the server does not have yet, or by a change of it the server
+    has not accepted: send that one, then this again (``transitions``)."""
+
+
+def _apply_change(store: Store, connection_id: str, operation: dict[str, Any], now: str, *, parents: bool = False,
+                  transitions: bool = False, kept_arrival: list[tuple[int, str]] | None = None) -> dict[str, Any]:
     connection = store.connection
     table = table_for(operation.get("table"))
     key = check_key(operation.get("key"))
@@ -278,6 +297,9 @@ def _apply_change(store: Store, connection_id: str, operation: dict[str, Any], n
             if (isinstance(value, str) and (existing is None or existing.get(column) != value)
                     and read_row(connection, parent, value) is None):
                 raise MissingParent(f"it belongs to {parent.name} {value}, which the server does not have yet")
+    if table.name == "records":
+        _check_replacement(connection, table, key, existing, row, operation.get("after"), transitions=transitions,
+                           successor_content=operation.get("successor_content"))
     if existing is None:
         if table.name == "records" and row.get("status") == "active" and row.get("content_hash"):
             candidates = connection.execute(
@@ -287,7 +309,7 @@ def _apply_change(store: Store, connection_id: str, operation: dict[str, Any], n
             first = next((found for candidate in candidates
                           if (found := read_row(connection, table, candidate[0])) and _same_memory(found, row)), None)
             if first is not None:
-                _merge_duplicate(connection, table, first, row, now)
+                _merge_duplicate(connection, table, first, row, now, kept_arrival=kept_arrival)
                 row.update(status="superseded", superseded_by=first["id"], retired_reason=DUPLICATE_REASON)
                 write_row(connection, table, row)
                 current = _current(connection, operation)
@@ -310,13 +332,14 @@ def _apply_change(store: Store, connection_id: str, operation: dict[str, Any], n
                 target = following
             if row.get("status", existing["status"]) == "active" and _same_memory(target, {**existing, **row}):
                 if target["status"] == "active":
-                    _merge_duplicate(connection, table, target, {**existing, **row}, now)
+                    _merge_duplicate(connection, table, target, {**existing, **row}, now, kept_arrival=kept_arrival)
                 current = _current(connection, operation)
                 assert current is not None
                 return {"result": "duplicate", "kept": target["id"], "row": current[0], "seq": current[1]}
         # Use counts are the server's own, from the usage computers send.
         row.pop("recall_count", None)
         row.pop("last_used_at", None)
+        evidence: dict[str, Any] | None = None
         if existing["status"] == row.get("status", existing["status"]) == "active" and _same_memory(
             existing, {**existing, **row}
         ):
@@ -327,14 +350,13 @@ def _apply_change(store: Store, connection_id: str, operation: dict[str, Any], n
                 # Promotion expresses a user instruction, not a newer snapshot
                 # of a note. Converge it before choosing by timestamp, just as
                 # for independently created duplicate ids.
-                _merge_duplicate(connection, table, existing, {**existing, **row}, now)
+                _merge_duplicate(connection, table, existing, {**existing, **row}, now, kept_arrival=kept_arrival)
                 current = _current(connection, operation)
                 assert current is not None
                 return {"result": "applied", "row": current[0], "seq": current[1]}
-            strength = {"unverified": 0, "observed": 1, "user_stated": 2}
-            if strength.get(row.get("verification", existing["verification"]), -1) < strength[existing["verification"]]:
-                for column in ("verification", "source_kind", "source_agent", "source_session", "source_computer"):
-                    row[column] = existing[column]
+            # The label and its evidence date converge whichever version wins on the rest (F3).
+            evidence = _merged_evidence(existing, row, now)
+            row.update(evidence)
             if existing["kind"] == "rule" and existing["verification"] == "user_stated":
                 row["kind"] = "rule"
                 if not explicit_rule:
@@ -357,6 +379,14 @@ def _apply_change(store: Store, connection_id: str, operation: dict[str, Any], n
              json.dumps(merged, ensure_ascii=False), json.dumps(existing, ensure_ascii=False)),
         )
         if not newer:
+            better = {column: value for column, value in (evidence or {}).items() if existing.get(column) != value}
+            if better:
+                # The server's version stays, with the stronger or later evidence the sender's version carried: a
+                # confirmation is not lost to an older edit of something else (F3). Its change time and the time
+                # it arrived stay, so the evidence does not make its other columns win over a later edit of them.
+                arrived = _arrived(connection, table, key)
+                write_row(connection, table, {**existing, **better})
+                _keep_arrival(connection, table, key, arrived, kept_arrival)
             # The sender gets the server's version, which its copy should now hold.
             current = _current(connection, operation)
             assert current is not None
@@ -365,17 +395,97 @@ def _apply_change(store: Store, connection_id: str, operation: dict[str, Any], n
     return {"result": "applied"}
 
 
+def _check_replacement(connection: sqlite3.Connection, table: SyncedTable, key: str, existing: dict[str, Any] | None,
+                       row: dict[str, Any], after: Any, *, transitions: bool, successor_content: Any = None) -> None:
+    """A memory newly marked replaced (review finding F8): never into a loop of replacements; and, for a computer
+    that asks (``transitions``), only once its replacement is here and the replacement's change it was replaced
+    for (``after``, that change's operation) was accepted. A replacement retired or forgotten later keeps the
+    link; only the step that makes it is checked."""
+
+    successor = row.get("superseded_by")
+    if row.get("status") != "superseded" or not isinstance(successor, str) or not successor:
+        return
+    if existing is not None and existing.get("status") == "superseded" and existing.get("superseded_by") == successor:
+        return   # not a new step
+    following, seen, last = successor, set(), None
+    while isinstance(following, str) and following and following not in seen:
+        if following == key:
+            raise SyncError(f"it would be replaced by {successor}, which is itself replaced by it: a loop of "
+                            "replacements would leave neither in use")
+        seen.add(following)
+        last = read_row(connection, table, following)
+        following = last.get("superseded_by") if last else None
+    if not transitions:
+        return
+    if read_row(connection, table, successor) is None:
+        raise SuccessorPending(f"the memory that replaces it, {successor}, is not on the server yet")
+    if isinstance(after, str) and after:
+        # The replacement's change this step waits for comes first (it may move the replacement where the memory
+        # is): the step is judged against the replacement once that change is in.
+        answered = connection.execute("SELECT result FROM server_applied WHERE op_id = ?", (after,)).fetchone()
+        if answered is None:
+            raise SuccessorPending(f"the change of {successor} it was replaced for was not accepted yet")
+        if json.loads(answered[0]).get("result") == "kept_newer":
+            raise SyncError(f"the change of {successor} it was replaced for was not accepted: the server kept a newer "
+                            f"version of {successor}, which may not say what this memory says")
+    if last is None or last.get("status") != "active":
+        # Retired or forgotten since (on another computer): the step would leave nothing of it in use.
+        raise SyncError(f"the memory that replaces it, {successor}, leads to none still in use on the server")
+    named = read_row(connection, table, successor)
+    snapshot = isinstance(successor_content, list) and len(successor_content) == 4
+    # Where the replacement was when the step was decided; a step sent without it (queued before this version)
+    # is held to the memory's own place.
+    place = (successor_content[2], successor_content[3]) if snapshot else (row.get("scope"), row.get("project_id"))
+    if last.get("scope") != "global" and (last.get("scope"), last.get("project_id")) != place:
+        # The memory in use at the chain's end is in another place (moved since): where the replacement was,
+        # nothing of it would be in use (Codex release-candidate review).
+        raise SyncError(f"the memory that replaces it, {successor}, now leads to one in another place")
+    if (isinstance(successor_content, list) and named is not None
+            and successor_content != [named.get(column) for column in ("text", "kind", "scope", "project_id")]):
+        # Another computer changed the replacement (its words, kind or project) since this memory was replaced by
+        # it: the step was decided against what it said then (Codex release-candidate review).
+        raise SyncError(f"the memory that replaces it, {successor}, was changed on the server since it was "
+                        "replaced by it")
+
+
+_PROVENANCE = ("source_kind", "source_agent", "source_session", "source_computer")
+_STRENGTH = {"unverified": 0, "observed": 1, "user_stated": 2}
+
+
+def _merged_evidence(existing: dict[str, Any], incoming: dict[str, Any], now: str) -> dict[str, Any]:
+    """The label, its provenance and the date of its evidence (``confirmed_at``) that two versions of one active
+    memory converge on, whatever either version says otherwise (F3): the stronger label with its own
+    provenance and date; at one label, the later confirmation. A version's date counts for no later than now.
+    Evidence only moves forward, so a version sent without a confirmation another computer made keeps it. A
+    version whose evidence time is unknown (no confirmed_at: an undated import) changes nothing, as on a
+    computer (``memory.confirmation_after``); any known date at one label is later than an unknown one."""
+
+    label = incoming.get("verification", existing["verification"])
+    gained = _STRENGTH.get(label, -1) - _STRENGTH.get(existing["verification"], -1)
+    theirs = min(str(incoming["confirmed_at"]), now) if incoming.get("confirmed_at") else None
+    ours = existing.get("confirmed_at")
+    if gained < 0 or theirs is None:
+        return {column: existing[column] for column in ("verification", *_PROVENANCE, "confirmed_at")}
+    if gained > 0:
+        taken = {column: incoming[column] for column in ("verification", *_PROVENANCE) if column in incoming}
+        return {**taken, "confirmed_at": theirs}
+    return {"confirmed_at": theirs if ours is None or theirs > str(ours) else ours}
+
+
 # What a status retired by expiry says (``learning.maintenance.STATUS_EXPIRY_REASON``), from every version.
 STATUS_EXPIRY = "maintenance: temporary status"
 
 
 def _confirmation_over_expiry(existing: dict[str, Any], incoming: dict[str, Any], newer: bool) -> bool:
     """Whether ``incoming`` wins, when one version is a status retired by expiry and the other the same memory
-    still active and confirmed later than the expiry's version was: the confirmation wins, in either order.
+    still active: the active one only when its evidence is as strong as the expiry's version's and later, in
+    either order and whatever their change times.
 
     An expiry keeps the confirmation time it saw but gets a new change time, so by time alone it beat a
-    confirmation another computer made meanwhile, which the user or an agent had just given (Codex design
-    review, 2026-12-02). Everything else is decided by time, as before.
+    confirmation another computer made meanwhile (Codex design review, 2026-12-02); and an edit of something
+    else made without seeing the expiry (a tag), being later, brought the expired status back on the same old
+    evidence (Codex review of F3, 2026-12-05). A computer that saw the expiry and restored the memory sends a
+    version based on it, which is no conflict. Everything else is decided by time, as before.
     """
 
     def expired(row: dict[str, Any]) -> bool:
@@ -384,10 +494,15 @@ def _confirmation_over_expiry(existing: dict[str, Any], incoming: dict[str, Any]
     def confirmed(row: dict[str, Any]) -> str:
         return str(row.get("confirmed_at") or row.get("created_at") or "")
 
-    if expired(incoming) and existing.get("status") == "active" and confirmed(existing) > confirmed(incoming):
-        return False
-    if expired(existing) and incoming.get("status") == "active" and confirmed(incoming) > confirmed(existing):
-        return True
+    def later_evidence(active: dict[str, Any], gone: dict[str, Any]) -> bool:
+        # A weaker version's later date is of other evidence than the expiry weighed (Codex review of F3).
+        return (_STRENGTH.get(active.get("verification"), -1) >= _STRENGTH.get(gone.get("verification"), -1)
+                and confirmed(active) > confirmed(gone))
+
+    if expired(incoming) and existing.get("status") == "active":
+        return not later_evidence(existing, incoming)
+    if expired(existing) and incoming.get("status") == "active":
+        return later_evidence(incoming, existing)
     return newer
 
 
@@ -398,29 +513,55 @@ def _same_memory(first: dict[str, Any], second: dict[str, Any]) -> bool:
 
 
 def _merge_duplicate(connection: sqlite3.Connection, table: SyncedTable, kept: dict[str, Any],
-                     incoming: dict[str, Any], now: str) -> None:
+                     incoming: dict[str, Any], now: str, *, kept_arrival: list[tuple[int, str]] | None = None) -> None:
     """Converge authority and user promotion without dropping the canonical id."""
-    strength = {"unverified": 0, "observed": 1, "user_stated": 2}
     merged = dict(kept)
     user = incoming.get("verification") == "user_stated" and incoming.get("source_kind") == "user"
-    if user and incoming.get("kind") == "rule":
+    rule = user and incoming.get("kind") == "rule"
+    if rule:
         merged.update(kind="rule", text=incoming["text"])
-    if (user and incoming.get("kind") == "rule") or (
-        strength.get(incoming.get("verification"), -1) > strength.get(kept.get("verification"), -1)
-    ):
-        for column in ("verification", "source_kind", "source_agent", "source_session", "source_computer"):
-            if column in incoming:
-                merged[column] = incoming[column]
+    if rule and kept.get("verification") != "user_stated":
+        # The user's own rule takes the memory in the user's name whatever its date; its date is its own, or
+        # unknown when it has none (an undated import), never the weaker memory's (F3).
+        merged.update({column: incoming[column] for column in ("verification", *_PROVENANCE) if column in incoming})
+        merged["confirmed_at"] = min(str(incoming["confirmed_at"]), now) if incoming.get("confirmed_at") else None
+    else:
+        # Folding a copy observes nothing by itself: the copy's own evidence counts by the same rule (F3).
+        merged.update(_merged_evidence(kept, incoming, now))
+        if rule:
+            for column in _PROVENANCE:   # the user's own rule, in the user's name
+                if column in incoming:
+                    merged[column] = incoming[column]
     if kept["kind"] != "rule" or user:
         for column in ("tags", "subjects"):
             values = list(dict.fromkeys([*json.loads(kept[column]), *json.loads(incoming.get(column, "[]"))]))
             merged[column] = json.dumps(values, ensure_ascii=False)
-    if any(merged[column] != kept[column] for column in kept):
-        merged.update(updated_at=now, confirmed_at=now)
+    changed = {column for column in kept if merged[column] != kept[column]}
+    if changed:
+        # Only evidence changed: the kept version's change time and arrival stay, so the copy's evidence does not
+        # make the kept version's other columns win over a later edit of them (F3).
+        evidence_only = changed <= {"verification", *_PROVENANCE, "confirmed_at"}
+        arrived = _arrived(connection, table, kept["id"]) if evidence_only else None
+        if not evidence_only:
+            merged.update(updated_at=now)
         # Two individually valid label arrays can exceed the wire limit when
         # combined. Never publish a row that clients would have to reject.
         check_row(table, kept["id"], {column: value for column, value in merged.items() if value != kept[column]})
         write_row(connection, table, merged)
+        _keep_arrival(connection, table, kept["id"], arrived, kept_arrival)
+
+
+def _keep_arrival(connection: sqlite3.Connection, table: SyncedTable, key: str, arrived: str | None,
+                  kept_arrival: list[tuple[int, str]] | None) -> None:
+    """The version just written took in only another's evidence: it keeps the time its own version arrived, at
+    once, so a later change in the same batch weighs it by that time (F3)."""
+
+    if arrived is None:
+        return
+    seq = _latest_seq(connection, table.name, key)
+    connection.execute("UPDATE changes SET at = ? WHERE seq = ?", (arrived, seq))
+    if kept_arrival is not None:
+        kept_arrival.append((seq, arrived))
 
 
 def _arrived(connection: sqlite3.Connection, table: SyncedTable, key: str) -> str | None:

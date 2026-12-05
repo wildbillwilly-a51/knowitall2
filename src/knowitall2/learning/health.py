@@ -97,6 +97,35 @@ def observe_maintenance(*, now: datetime, ready: int, budget_left: int | None, p
     })
 
 
+def observe_publication(*, now: datetime, refused: int, overridden: int) -> None:
+    """How the lease holder's last maintenance turn ended on the server (review finding F5): changes it refused
+    or kept newer versions over open an incident; a turn whose changes were all accepted closes it."""
+
+    previous = _read("publication.json")
+    unpublished = refused + overridden
+    since = (_time(previous.get("since")) or now) if unpublished else None
+    _write("publication.json", {"at": now.isoformat(), "refused": refused, "overridden": overridden,
+                                "since": since.isoformat() if since else None})
+
+
+def _publication_notice(now: datetime) -> tuple[Notice | None, datetime | None]:
+    saved = _read("publication.json")
+    observed, since = _time(saved.get("at")), _time(saved.get("since"))
+    if observed is None or observed > now:
+        return None, None
+    if since is None:
+        return None, observed
+    refused, overridden = saved.get("refused"), saved.get("overridden")
+    parts = [*([f"the server refused {refused}"] if type(refused) is int and refused else []),
+             *([f"another computer's newer versions replaced {overridden}"] if type(overridden) is int and overridden
+               else [])]
+    return Notice("publication", "publication:" + since.isoformat(), since.isoformat(),
+                  f"Of the changes KnowItAll2 maintenance made in its last turn, {' and '.join(parts) or 'some'} "
+                  "did not reach the shared memory, so other computers plan without them. The refused ones are "
+                  "set aside on the computer that runs maintenance: review them with `knowitall2 sync --rejections` "
+                  "there."), None
+
+
 def _ready_label(ready: object) -> str:
     if type(ready) is int and ready >= 0:
         return f"{ready} saved {'memory is' if ready == 1 else 'memories are'} ready for review"
@@ -215,6 +244,7 @@ def unseen(settings: LearnerSettings, chat: str, *, now: datetime | None = None)
         checks.append(("learning", *_learning_notice(now)))
     if settings.enabled and settings.maintenance_calls_per_day:
         checks.append(("maintenance", *_maintenance_notice(now)))
+        checks.append(("publication", *_publication_notice(now)))
     if (data_home() / "server" / "connection.json").is_file():
         checks.append(("sync", *_sync_notice(now)))
     if not checks:
@@ -234,6 +264,7 @@ def unseen(settings: LearnerSettings, chat: str, *, now: datetime | None = None)
                 description = {
                     "learning": "KnowItAll2's latest learning check cleared the earlier final-review warning.",
                     "maintenance": "KnowItAll2's latest maintenance check cleared the earlier warning.",
+                    "publication": "KnowItAll2's latest maintenance turn reached the shared memory in full.",
                     "sync": "KnowItAll2 shared memory has synced successfully again.",
                 }[topic]
                 notices.append(Notice(topic, incident, started.isoformat(), description, recovered=True))

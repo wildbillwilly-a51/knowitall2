@@ -589,7 +589,8 @@ def _push(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, A
         connection = handler.authenticated(store)
         # A computer newer than 0.12.0 asks for each row's parents to be checked (``exchange.apply_operations``).
         answers = exchange.apply_operations(store, connection["id"], operations, now=handler.server.clock(),
-                                            parents=body.get("parents") is True)
+                                            parents=body.get("parents") is True,
+                                            transitions=body.get("transitions") is True)
         return {"results": answers, "latest": exchange.summary(store)["latest"]}
 
     _with_store(handler, work)

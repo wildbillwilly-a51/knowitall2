@@ -20,7 +20,8 @@ from .. import journal, review
 from ..memory import (
     KINDS, PREFERENCE_TAG, PROVISIONAL_TAG, VERIFICATION_FOR_SOURCE, VERIFICATION_STRENGTH, CorrectionDropsDetails,
     Memory, MemoryInputError, RememberResult,
-    _stem, _tokens, in_users_words, is_users_choice, keywords, may_replace_unasked, significant_words,
+    _stem, _tokens, confirmation_after, evidence_time, in_users_words, is_users_choice, keywords,
+    may_replace_unasked, significant_words,
 )
 from ..quotes import _ELISION, letters, nearly_quoted_in as _nearly_quoted_in, quoted_in as _quoted_in
 from ..quotes import short_quote_in, too_short, same_statement_text, complete_statement_in
@@ -957,6 +958,8 @@ def _save_candidate(memory: Memory, candidate: dict[str, Any], dossier: Dossier,
             project_path=dossier.cwd,
             project=dossier.project if dossier.worked_elsewhere else None,
             session=dossier.session_id,
+            evidence_at=checked.get("said_at"),   # when the chat showed it, not when it was learned (F3)
+            undated=checked.get("said_at") is None,   # a log without times: unknown, not today
         )
 
     dropping = None
@@ -1013,6 +1016,7 @@ def _save_provisional(memory: Memory, checked: dict[str, Any], dossier: Dossier)
                 scope=checked["scope"], source=checked["source"], project_path=dossier.cwd,
                 project=dossier.project if dossier.worked_elsewhere else None, session=dossier.session_id,
                 touch_existing=False,   # never raises or tags what is known (D-L2)
+                evidence_at=checked.get("said_at"), undated=checked.get("said_at") is None,
             )
             if result.status != "saved":
                 return "already known", [result.record.id]
@@ -1040,6 +1044,7 @@ def _merge(memory: Memory, checked: dict[str, Any], dossier: Dossier, older: Rec
             checked["text"], kind=checked["kind"], subjects=checked["subjects"], tags=checked["tags"],
             scope=checked["scope"], source=checked["source"], project_path=dossier.cwd,
             project=dossier.project if dossier.worked_elsewhere else None, session=dossier.session_id,
+            evidence_at=checked.get("said_at"), undated=checked.get("said_at") is None,
         )
     except MemoryInputError:
         return "rejected (not accepted by memory)", []
@@ -1048,7 +1053,11 @@ def _merge(memory: Memory, checked: dict[str, Any], dossier: Dossier, older: Rec
     now = memory.now()
     with memory.store.transaction():
         if VERIFICATION_STRENGTH[older.verification] > VERIFICATION_STRENGTH[result.record.verification]:
-            memory.store.set_verification(result.record.id, older.verification, now=now)
+            # The older memory's label, which this chat's output just showed (_observed above), dated by it (F3).
+            current = memory.store.get(result.record.id) or result.record
+            held, confirmed = confirmation_after(current, older.verification,
+                                                 evidence_time(checked.get("said_at"), now))
+            memory.store.set_confirmation(result.record.id, verification=held, confirmed_at=confirmed, now=now)
         if memory.supersede_checked(older.id, result.record.id, actor="learner", operation="merge",
                                     reason=f"merged into [{result.record.id}]") != memory.ALLOWED:
             return "saved", [result.record.id]   # the gate found a reason the checks above did not: both stand
@@ -1159,7 +1168,8 @@ def _said_again(memory: Memory, checked: dict[str, Any], dossier: Dossier, known
     if not dossier.session_id or dossier.session_id in memory.store.said_in_sessions(known.id):
         return "already known", [known.id]
     words = memory.said_again(known, checked["text"], subjects=checked["subjects"], source=checked["source"],
-                              session=dossier.session_id)
+                              session=dossier.session_id, evidence_at=checked.get("said_at"),
+                              undated=checked.get("said_at") is None)
     return "said again", ([words.id, known.id] if words.status == "active" else [known.id, words.id])
 
 

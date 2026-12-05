@@ -224,6 +224,431 @@ class ExchangeTests(TemporaryFolder):
         row = sync.read_row(self.server.connection, sync.table_for("records"), second)
         self.assertEqual((row["status"], row["superseded_by"]), ("superseded", first))
 
+    def test_a_copy_from_another_computer_dates_the_memory_only_by_evidence_as_strong(self) -> None:
+        # F3: folding a copy observes nothing; its own confirmation counts only when it is as strong as the label.
+        records = sync.table_for("records")
+        kept = self.remember(self.a, "The build server is build-1.", source="observed")
+        self.send(self.a, "c-a")
+        later = "2026-10-03T12:00:00Z"
+        self.remember(self.b, "The build server is build-1.", tags=["ci"], now=later)   # an inference, with a tag
+        self.send(self.b, "c-b", now=later)
+        row = sync.read_row(self.server.connection, records, kept)
+        self.assertEqual(("observed", NOW, json.dumps(["ci"])), (row["verification"], row["confirmed_at"], row["tags"]))
+        c = self.computer("c")
+        self.remember(c, "The build server is build-1.", source="observed", now=later)   # observed again
+        self.send(c, "c-c", now="2026-10-04T12:00:00Z")
+        self.assertEqual(later, sync.read_row(self.server.connection, records, kept)["confirmed_at"])
+        d = self.computer("d")
+        guess = self.remember(d, "The mail relay is mx01.")
+        self.send(d, "c-d")
+        e = self.computer("e")
+        self.remember(e, "The mail relay is mx01.", source="observed", now="2026-10-09T12:00:00Z")   # a clock ahead
+        self.send(e, "c-e", now=later)
+        row = sync.read_row(self.server.connection, records, guess)
+        self.assertEqual(("observed", later), (row["verification"], row["confirmed_at"]))
+
+    def test_a_weaker_version_of_the_same_memory_keeps_the_servers_confirmation(self) -> None:
+        # F3: an older computer that still dates a weaker repeat sends its own date with the label it cannot lower.
+        records = sync.table_for("records")
+        record_id = self.remember(self.a, "The build server is build-1.", source="observed")
+        [sent] = self.send(self.a, "c-a")
+        row = sync.read_row(self.server.connection, records, record_id)
+        weaker = {**row, "verification": "unverified", "confirmed_at": "2026-10-03T12:00:00Z",
+                  "updated_at": "2026-10-03T12:00:00Z", "tags": json.dumps(["ci"])}
+        exchange.apply_operations(self.server, "c-b", [
+            {"op_id": "weaker", "table": "records", "key": record_id, "op": "upsert", "row": weaker,
+             "base": sent["seq"]}], now="2026-10-03T12:00:00Z")
+        row = sync.read_row(self.server.connection, records, record_id)
+        self.assertEqual(("observed", NOW, json.dumps(["ci"])), (row["verification"], row["confirmed_at"], row["tags"]))
+
+    def versions(self, text: str):
+        records = sync.table_for("records")
+        record_id = self.remember(self.a, text, source="observed")
+        [sent] = self.send(self.a, "c-a")
+        return records, record_id, sent, sync.read_row(self.server.connection, records, record_id)
+
+    def deliver(self, record_id: str, sent: dict, changes, order: str) -> None:
+        for number, (connection_id, version, at) in enumerate(changes):
+            exchange.apply_operations(self.server, connection_id, [
+                {"op_id": f"{order}-{number}", "table": "records", "key": record_id, "op": "upsert",
+                 "row": version, "base": sent["seq"]}], now=at)
+
+    def test_a_confirmation_survives_an_edit_of_something_else_made_without_it_in_either_order(self) -> None:
+        # Codex review of F3: one computer observed it again, another added a tag without having seen that; the
+        # tag and the confirmation both stand, whichever arrives first.
+        for order in ("confirmation first", "edit first"):
+            with self.subTest(order):
+                records, record_id, sent, row = self.versions(f"The alpha mirror is mirror-1 ({order}).")
+                confirmed = {**row, "confirmed_at": "2026-10-07T12:00:00Z", "updated_at": "2026-10-07T12:00:00Z"}
+                tagged = {**row, "tags": json.dumps(["mirror"]), "updated_at": "2026-10-08T12:00:00Z"}
+                changes = [("c-a", confirmed, "2026-10-07T12:00:00Z"), ("c-b", tagged, "2026-10-08T12:00:00Z")]
+                self.deliver(record_id, sent, changes if order == "confirmation first" else changes[::-1], order)
+                kept = sync.read_row(self.server.connection, records, record_id)
+                self.assertEqual(("2026-10-07T12:00:00Z", json.dumps(["mirror"])), (kept["confirmed_at"], kept["tags"]))
+
+    def test_the_latest_edit_of_the_rest_still_wins_after_a_confirmation_is_merged_in_any_order(self) -> None:
+        # Codex's second review of F3: writing the merged evidence into the kept version must not make its
+        # other columns win over a later edit of them.
+        from itertools import permutations
+
+        for order in permutations(("confirmed", "tagged", "retagged")):
+            with self.subTest(order):
+                records, record_id, sent, row = self.versions(f"The alpha cache is cache-1 ({'-'.join(order)}).")
+                versions = {
+                    "confirmed": ("c-a", {**row, "confirmed_at": "2026-10-02T12:00:00Z",
+                                          "updated_at": "2026-10-02T12:00:00Z"}),
+                    "tagged": ("c-b", {**row, "tags": json.dumps(["b"]), "updated_at": "2026-10-03T12:00:00Z"}),
+                    "retagged": ("c-c", {**row, "tags": json.dumps(["c"]), "updated_at": "2026-10-04T12:00:00Z"}),
+                }
+                self.deliver(record_id, sent, [(*versions[name], f"2026-10-0{5 + number}T12:00:00Z")
+                                               for number, name in enumerate(order)], "-".join(order))
+                kept = sync.read_row(self.server.connection, records, record_id)
+                self.assertEqual(("2026-10-02T12:00:00Z", json.dumps(["c"])), (kept["confirmed_at"], kept["tags"]))
+
+    def test_merged_evidence_keeps_the_arrival_time_that_caps_a_versions_clock(self) -> None:
+        # Codex's third review of F3: B's tags stamped 12:20 arrive at 12:00 and count as 12:05; A's confirmation
+        # merged in at 12:10 must not make them count as 12:15 against C's tags of 12:08.
+        records, record_id, sent, row = self.versions("The alpha proxy is proxy-1.")
+        tagged = {**row, "tags": json.dumps(["b"]), "updated_at": "2026-10-02T12:20:00Z"}
+        confirmed = {**row, "confirmed_at": "2026-10-02T11:59:00Z", "updated_at": "2026-10-02T11:59:00Z"}
+        retagged = {**row, "tags": json.dumps(["c"]), "updated_at": "2026-10-02T12:08:00Z"}
+        self.deliver(record_id, sent, [("c-b", tagged, "2026-10-02T12:00:00Z"),
+                                       ("c-a", confirmed, "2026-10-02T12:10:00Z"),
+                                       ("c-c", retagged, "2026-10-02T12:12:00Z")], "skew")
+        kept = sync.read_row(self.server.connection, records, record_id)
+        self.assertEqual(("2026-10-02T11:59:00Z", json.dumps(["c"])), (kept["confirmed_at"], kept["tags"]))
+
+    def test_a_copy_folded_in_with_only_evidence_does_not_win_over_a_later_edit_in_either_order(self) -> None:
+        # Codex's final review of F3: the fold took the copy's later evidence and stamped the kept memory now, so a
+        # tag edit made before it arrived lost.
+        for order in ("copy first", "edit first"):
+            with self.subTest(order):
+                records, record_id, sent, row = self.versions(f"The alpha registry is reg-1 ({order}).")
+                tagged = {**row, "tags": json.dumps(["ci"]), "updated_at": "2026-10-04T12:00:00Z"}
+                copy = self.computer(f"copy-{order}")
+                self.remember(copy, f"The alpha registry is reg-1 ({order}).", source="observed",
+                              now="2026-10-02T12:00:00Z")
+                steps = [("copy", "2026-10-06T12:00:00Z"), ("edit", "2026-10-07T12:00:00Z")]
+                for name, at in (steps if order == "copy first" else steps[::-1]):
+                    if name == "copy":
+                        exchange.apply_operations(self.server, f"c-{order}", sync.pending_operations(copy), now=at)
+                    else:
+                        self.deliver(record_id, sent, [("c-b", tagged, at)], order)
+                kept = sync.read_row(self.server.connection, records, record_id)
+                self.assertEqual(("2026-10-02T12:00:00Z", json.dumps(["ci"])), (kept["confirmed_at"], kept["tags"]))
+
+    def test_the_users_rule_folded_in_keeps_its_authority_and_its_own_date(self) -> None:
+        # Codex's final review of F3: an undated rule folded into an inferred note became an unverified rule.
+        records = sync.table_for("records")
+        note = self.remember(self.a, "Always tag releases.", kind="note")
+        self.send(self.a, "c-a")
+        b_store = Store.open(self.root / "b-rule.db")
+        self.addCleanup(b_store.close)
+        sync.set_tracking(b_store, True)
+        from knowitall2.importer import import_file
+
+        path = self.root / "rules.jsonl"
+        path.write_text(json.dumps({"text": "Always tag releases.", "kind": "rule", "source": "user"}) + "\n",
+                        encoding="utf-8")
+        import_file(Memory(b_store, agent="import:test", clock=Clock("2026-12-02T12:00:00Z")), path, dry_run=False)
+        exchange.apply_operations(self.server, "c-b", sync.pending_operations(b_store), now="2026-12-02T12:00:00Z")
+        kept = sync.read_row(self.server.connection, records, note)
+        self.assertEqual(("rule", "user_stated", "user", None),
+                         (kept["kind"], kept["verification"], kept["source_kind"], kept["confirmed_at"]))
+
+    def test_a_kept_arrival_time_holds_for_a_later_change_in_the_same_batch(self) -> None:
+        # Codex's release-candidate review: the arrival time was restored only after the batch was decided.
+        records, record_id, sent, row = self.versions("The alpha gateway is gw-1.")
+        tagged = {**row, "tags": json.dumps(["b"]), "updated_at": "2026-10-02T12:20:00Z"}
+        exchange.apply_operations(self.server, "c-b", [{"op_id": "b-tags", "table": "records", "key": record_id,
+                                                        "op": "upsert", "row": tagged, "base": sent["seq"]}],
+                                  now="2026-10-02T12:00:00Z")
+        confirmed = {**row, "confirmed_at": "2026-10-02T11:59:00Z", "updated_at": "2026-10-02T11:59:00Z"}
+        retagged = {**row, "tags": json.dumps(["c"]), "updated_at": "2026-10-02T12:08:00Z"}
+        exchange.apply_operations(self.server, "c-c", [
+            {"op_id": "c-confirm", "table": "records", "key": record_id, "op": "upsert", "row": confirmed,
+             "base": sent["seq"]},
+            {"op_id": "c-retag", "table": "records", "key": record_id, "op": "upsert", "row": retagged,
+             "base": sent["seq"]}], now="2026-10-02T12:10:00Z")
+        kept = sync.read_row(self.server.connection, records, record_id)
+        self.assertEqual(("2026-10-02T11:59:00Z", json.dumps(["c"])), (kept["confirmed_at"], kept["tags"]))
+
+    def test_an_undated_import_on_two_computers_is_no_confirmation(self) -> None:
+        # Codex's third review of F3: the same undated archive imported on another computer later, before that
+        # computer had the first copy, is folded on the server without dating the memory.
+        from knowitall2.importer import import_file
+
+        path = self.root / "archive.jsonl"
+        path.write_text(json.dumps({"text": "The archive host is arch01.", "source": "observed"}) + "\n",
+                        encoding="utf-8")
+        import_file(Memory(self.a, agent="import:test", clock=Clock(NOW)), path, dry_run=False)
+        self.send(self.a, "c-a")
+        import_file(Memory(self.b, agent="import:test", clock=Clock("2026-12-02T12:00:00Z")), path, dry_run=False)
+        [answer] = self.send(self.b, "c-b", now="2026-12-02T12:00:00Z")
+        self.assertEqual("duplicate", answer["result"])
+        kept = sync.read_row(self.server.connection, sync.table_for("records"), answer["kept"])
+        self.assertEqual((NOW, None), (kept["created_at"], kept["confirmed_at"]))
+
+    def test_an_expired_status_does_not_come_back_on_a_weaker_label_with_a_later_date(self) -> None:
+        # Codex's second review of F3: the expiry weighed observed evidence of Sep 20; an unverified version of
+        # Oct 7 sent without it is not later evidence.
+        from knowitall2.learning.maintenance import STATUS_EXPIRY_REASON
+
+        for order in ("expiry first", "edit first"):
+            with self.subTest(order):
+                records = sync.table_for("records")
+                record_id = self.remember(self.a, f"The beta build is temporarily red ({order}).",
+                                          now="2026-10-07T12:00:00Z")
+                [sent] = self.send(self.a, "c-a", now="2026-10-07T12:00:00Z")
+                row = sync.read_row(self.server.connection, records, record_id)
+                raised = {**row, "verification": "observed", "confirmed_at": "2026-09-20T12:00:00Z",
+                          "updated_at": "2026-10-08T12:00:00Z"}
+                [answer] = exchange.apply_operations(self.server, "c-a", [
+                    {"op_id": f"raise-{order}", "table": "records", "key": record_id, "op": "upsert", "row": raised,
+                     "base": sent["seq"]}], now="2026-10-08T12:00:00Z")
+                expired = {**raised, "status": "retired", "retired_reason": STATUS_EXPIRY_REASON,
+                           "updated_at": "2026-10-09T12:00:00Z"}
+                tagged = {**row, "tags": json.dumps(["ci"]), "updated_at": "2026-10-10T12:00:00Z"}
+                changes = [("c-a", expired, answer["seq"]), ("c-b", tagged, sent["seq"])]
+                for number, (connection_id, version, base) in enumerate(
+                        changes if order == "expiry first" else changes[::-1]):
+                    exchange.apply_operations(self.server, connection_id, [
+                        {"op_id": f"{order}-{number}", "table": "records", "key": record_id, "op": "upsert",
+                         "row": version, "base": base}], now=f"2026-10-1{number}T12:00:00Z")
+                self.assertEqual("retired", sync.read_row(self.server.connection, records, record_id)["status"])
+
+    def test_an_expired_status_comes_back_only_on_later_evidence_in_either_order(self) -> None:
+        from knowitall2.learning.maintenance import STATUS_EXPIRY_REASON
+
+        for order in ("expiry first", "edit first"):
+            with self.subTest(order):
+                records, record_id, sent, row = self.versions(f"The alpha build is temporarily red ({order}).")
+                expired = {**row, "status": "retired", "retired_reason": STATUS_EXPIRY_REASON,
+                           "updated_at": "2026-10-09T12:00:00Z"}
+                tagged = {**row, "tags": json.dumps(["ci"]), "updated_at": "2026-10-10T12:00:00Z"}
+                changes = [("c-a", expired, "2026-10-09T12:00:00Z"), ("c-b", tagged, "2026-10-10T12:00:00Z")]
+                self.deliver(record_id, sent, changes if order == "expiry first" else changes[::-1], order)
+                self.assertEqual("retired", sync.read_row(self.server.connection, records, record_id)["status"])
+
+    def test_the_users_rule_from_two_computers_keeps_the_later_confirmation_in_either_order(self) -> None:
+        records = sync.table_for("records")
+        for order in ("later first", "earlier first"):
+            with self.subTest(order):
+                server = open_store(self.root / f"{order}.db")
+                self.addCleanup(server.close)
+                text = f"Always sign release tags ({order})."
+                later, earlier = self.computer(f"{order}-later"), self.computer(f"{order}-earlier")
+                ids = {"later": self.remember(later, text, kind="rule", source="user", now="2026-10-03T12:00:00Z"),
+                       "earlier": self.remember(earlier, text, kind="rule", source="user", now=NOW)}
+                stores = [("later", later), ("earlier", earlier)]
+                for name, store in (stores if order == "later first" else stores[::-1]):
+                    exchange.apply_operations(server, f"c-{name}", sync.pending_operations(store),
+                                              now="2026-10-04T12:00:00Z")
+                kept = next(row for row in (sync.read_row(server.connection, records, key) for key in ids.values())
+                            if row["status"] == "active")
+                self.assertEqual("2026-10-03T12:00:00Z", kept["confirmed_at"])
+
+    def test_a_replacement_waits_for_its_replacement_only_for_a_computer_that_asks(self) -> None:
+        # F8: a computer that sends "transitions" has a memory marked replaced by a missing one sent again later;
+        # an older computer's request is taken as before.
+        records = sync.table_for("records")
+        for transitions in (True, False):
+            with self.subTest(transitions=transitions):
+                record_id = self.remember(self.a, f"The proxy is proxy-1 ({transitions}).")
+                [sent] = self.send(self.a, "c-a")
+                row = sync.read_row(self.server.connection, records, record_id)
+                retired = {**row, "status": "superseded", "superseded_by": "k-missing0001",
+                           "updated_at": "2026-10-02T12:00:00Z"}
+                [answer] = exchange.apply_operations(self.server, "c-a", [
+                    {"op_id": f"retire-{transitions}", "table": "records", "key": record_id, "op": "upsert",
+                     "row": retired, "base": sent["seq"]}], now="2026-10-02T12:00:00Z", parents=True,
+                    transitions=transitions)
+                if transitions:
+                    self.assertEqual(("rejected", "missing_successor", True),
+                                     (answer["result"], answer.get("code"), answer.get("retry")))
+                    self.assertEqual("active", sync.read_row(self.server.connection, records, record_id)["status"])
+                else:
+                    self.assertEqual("applied", answer["result"])
+
+    def test_a_replacement_after_a_change_the_server_did_not_take_is_refused(self) -> None:
+        records = sync.table_for("records")
+        old = self.remember(self.a, "The cache is cache-1.")
+        fuller = self.remember(self.a, "The cache is cache-1 on port 6379.")
+        answers = self.send(self.a, "c-a")
+        rows = {key: sync.read_row(self.server.connection, records, key) for key in (old, fuller)}
+        seq = {answer_key: answer["seq"] for answer_key, answer in zip((old, fuller), answers)}
+        newer = {**rows[fuller], "tags": json.dumps(["b"]), "updated_at": "2026-10-03T12:00:00Z"}
+        exchange.apply_operations(self.server, "c-b", [{"op_id": "b-newer", "table": "records", "key": fuller,
+                                                        "op": "upsert", "row": newer, "base": seq[fuller]}],
+                                  now="2026-10-03T12:00:00Z")
+        stale = {**rows[fuller], "tags": json.dumps(["a"]), "updated_at": "2026-10-02T12:00:00Z"}
+        retired = {**rows[old], "status": "superseded", "superseded_by": fuller, "updated_at": "2026-10-02T12:00:00Z"}
+        stale_answer, retired_answer = exchange.apply_operations(self.server, "c-a", [
+            {"op_id": "a-stale", "table": "records", "key": fuller, "op": "upsert", "row": stale, "base": seq[fuller]},
+            {"op_id": "a-retire", "table": "records", "key": old, "op": "upsert", "row": retired, "base": seq[old],
+             "after": "a-stale"}], now="2026-10-04T12:00:00Z", parents=True, transitions=True)
+        self.assertEqual(("kept_newer", "rejected"), (stale_answer["result"], retired_answer["result"]))
+        self.assertFalse(retired_answer.get("retry"))
+        self.assertEqual("active", sync.read_row(self.server.connection, records, old)["status"])
+
+    def test_a_loop_of_replacements_is_refused_for_every_computer(self) -> None:
+        records = sync.table_for("records")
+        first = self.remember(self.a, "The mail relay is mx01.")
+        second = self.remember(self.a, "The mail relay is mx02.")
+        answers = self.send(self.a, "c-a")
+        rows = {key: sync.read_row(self.server.connection, records, key) for key in (first, second)}
+        seq = dict(zip((first, second), (answer["seq"] for answer in answers)))
+        crossed = [(first, second, "c-a"), (second, first, "c-b")]
+        results = []
+        for number, (key, successor, connection_id) in enumerate(crossed):
+            retired = {**rows[key], "status": "superseded", "superseded_by": successor,
+                       "updated_at": f"2026-10-0{2 + number}T12:00:00Z"}
+            [answer] = exchange.apply_operations(self.server, connection_id, [
+                {"op_id": f"loop-{number}", "table": "records", "key": key, "op": "upsert", "row": retired,
+                 "base": seq[key]}], now=f"2026-10-0{2 + number}T12:00:00Z")
+            results.append(answer["result"])
+        self.assertEqual(["applied", "rejected"], results)
+        self.assertEqual("active", sync.read_row(self.server.connection, records, second)["status"])
+
+    def test_a_replacement_whose_successor_changed_on_the_server_since_is_refused(self) -> None:
+        # Codex's release-candidate review: another computer moved the replacement before the retirement arrived.
+        records = sync.table_for("records")
+        old = self.remember(self.a, "The cache is cache-1.")
+        new = self.remember(self.a, "The cache is cache-2.")
+        answers = self.send(self.a, "c-a")
+        seq = dict(zip((old, new), (answer["seq"] for answer in answers)))
+        rows = {key: sync.read_row(self.server.connection, records, key) for key in (old, new)}
+        said = [rows[new][column] for column in ("text", "kind", "scope", "project_id")]
+        exchange.apply_operations(self.server, "c-b", [
+            {"op_id": "move", "table": "records", "key": new, "op": "upsert", "base": seq[new],
+             "row": {**rows[new], "text": "The cache is cache-2 in the other project.",
+                     "updated_at": "2026-10-02T12:00:00Z"}}], now="2026-10-02T12:00:00Z")
+        [answer] = exchange.apply_operations(self.server, "c-a", [
+            {"op_id": "retire", "table": "records", "key": old, "op": "upsert", "base": seq[old],
+             "successor_content": said,
+             "row": {**rows[old], "status": "superseded", "superseded_by": new,
+                     "updated_at": "2026-10-03T12:00:00Z"}}], now="2026-10-03T12:00:00Z", parents=True,
+            transitions=True)
+        self.assertEqual("rejected", answer["result"])
+        self.assertEqual("active", sync.read_row(self.server.connection, records, old)["status"])
+
+    def test_a_replacement_into_a_chain_whose_end_moved_to_another_project_is_refused(self) -> None:
+        # Codex's release-candidate review: B was replaced by C, and C moved to project Q, before A -> B arrived.
+        records = sync.table_for("records")
+        here = make_repository(self.root / "p-repo", "https://git.example.com/team/p.git")
+        there = make_repository(self.root / "q-repo", "https://git.example.com/team/q.git")
+        memory = Memory(self.a, agent="codex", clock=Clock(NOW))
+        old, middle, end = (memory.remember(text, scope="project", project_path=here).record.id
+                            for text in ("The cache is cache-1.", "The cache is cache-2.", "The cache is cache-3."))
+        elsewhere = memory.remember("The queue is queue-1.", scope="project", project_path=there).record
+        self.send(self.a, "c-a")
+        rows = {key: sync.read_row(self.server.connection, records, key) for key in (old, middle, end)}
+        latest = lambda key: exchange._latest_seq(self.server.connection, "records", key)   # noqa: E731
+        exchange.apply_operations(self.server, "c-b", [
+            {"op_id": "b-to-c", "table": "records", "key": middle, "op": "upsert", "base": latest(middle),
+             "row": {**rows[middle], "status": "superseded", "superseded_by": end,
+                     "updated_at": "2026-10-02T12:00:00Z"}},
+            {"op_id": "c-moved", "table": "records", "key": end, "op": "upsert", "base": latest(end),
+             "row": {**rows[end], "project_id": elsewhere.project_id, "updated_at": "2026-10-02T12:00:00Z"}},
+        ], now="2026-10-02T12:00:00Z")
+        said = [rows[middle][column] for column in ("text", "kind", "scope", "project_id")]
+        [answer] = exchange.apply_operations(self.server, "c-a", [
+            {"op_id": "a-to-b", "table": "records", "key": old, "op": "upsert", "base": latest(old),
+             "successor_content": said,
+             "row": {**rows[old], "status": "superseded", "superseded_by": middle,
+                     "updated_at": "2026-10-03T12:00:00Z"}}], now="2026-10-03T12:00:00Z", parents=True,
+            transitions=True)
+        self.assertEqual("rejected", answer["result"])
+        self.assertEqual("active", sync.read_row(self.server.connection, records, old)["status"])
+
+    def test_a_replacement_queued_before_this_version_is_held_to_its_own_place(self) -> None:
+        # Codex's final release-candidate review: a retirement queued on 0.12.20 has no snapshot of its replacement,
+        # which another computer moved to project Q before the upgraded computer sent it.
+        records = sync.table_for("records")
+        here = make_repository(self.root / "p-repo", "https://git.example.com/team/p.git")
+        there = make_repository(self.root / "q-repo", "https://git.example.com/team/q.git")
+        memory = Memory(self.a, agent="codex", clock=Clock(NOW))
+        old, new = (memory.remember(text, scope="project", project_path=here).record.id
+                    for text in ("The cache is cache-1.", "The cache is cache-2."))
+        elsewhere = memory.remember("The queue is queue-1.", scope="project", project_path=there).record
+        self.send(self.a, "c-a")
+        rows = {key: sync.read_row(self.server.connection, records, key) for key in (old, new)}
+        latest = lambda key: exchange._latest_seq(self.server.connection, "records", key)   # noqa: E731
+        exchange.apply_operations(self.server, "c-b", [
+            {"op_id": "moved", "table": "records", "key": new, "op": "upsert", "base": latest(new),
+             "row": {**rows[new], "project_id": elsewhere.project_id, "updated_at": "2026-10-02T12:00:00Z"}}],
+            now="2026-10-02T12:00:00Z")
+        [answer] = exchange.apply_operations(self.server, "c-a", [
+            {"op_id": "queued", "table": "records", "key": old, "op": "upsert", "base": latest(old),
+             "row": {**rows[old], "status": "superseded", "superseded_by": new,
+                     "updated_at": "2026-10-01T13:00:00Z"}}], now="2026-10-03T12:00:00Z", parents=True,
+            transitions=True)
+        self.assertEqual("rejected", answer["result"])
+        self.assertEqual("active", sync.read_row(self.server.connection, records, old)["status"])
+
+    def test_a_step_waiting_for_its_replacements_move_is_judged_after_it(self) -> None:
+        # Codex's check of 06882b3: the replacement is still in Q on the server while the change that moves it to
+        # P, which the step names, has not arrived: the step waits, and is taken once the move is in.
+        records = sync.table_for("records")
+        here = make_repository(self.root / "p-repo", "https://git.example.com/team/p.git")
+        there = make_repository(self.root / "q-repo", "https://git.example.com/team/q.git")
+        memory = Memory(self.a, agent="codex", clock=Clock(NOW))
+        old = memory.remember("The cache is cache-1.", scope="project", project_path=here).record
+        new = memory.remember("The cache is cache-2.", scope="project", project_path=there).record.id
+        self.send(self.a, "c-a")
+        rows = {key: sync.read_row(self.server.connection, records, key) for key in (old.id, new)}
+        latest = lambda key: exchange._latest_seq(self.server.connection, "records", key)   # noqa: E731
+        retire = {"op_id": "a-retire", "table": "records", "key": old.id, "op": "upsert", "base": latest(old.id),
+                  "after": "a-move", "row": {**rows[old.id], "status": "superseded", "superseded_by": new,
+                                             "updated_at": "2026-10-02T12:00:00Z"}}
+        [waiting] = exchange.apply_operations(self.server, "c-a", [retire], now="2026-10-02T12:00:00Z",
+                                              parents=True, transitions=True)
+        self.assertEqual(("rejected", "missing_successor", True),
+                         (waiting["result"], waiting.get("code"), waiting.get("retry")))
+        move = {"op_id": "a-move", "table": "records", "key": new, "op": "upsert", "base": latest(new),
+                "row": {**rows[new], "project_id": old.project_id, "updated_at": "2026-10-02T12:00:00Z"}}
+        moved, taken = exchange.apply_operations(self.server, "c-a", [move, retire], now="2026-10-02T12:01:00Z",
+                                                 parents=True, transitions=True)
+        self.assertEqual(("applied", "applied"), (moved["result"], taken["result"]))
+        self.assertEqual("superseded", sync.read_row(self.server.connection, records, old.id)["status"])
+
+    def test_a_replacement_into_a_chain_that_ends_out_of_use_is_refused(self) -> None:
+        # Codex's review of F8: another computer forgot the replacement; a computer that had not seen that
+        # retires a memory into it.
+        records = sync.table_for("records")
+        old = self.remember(self.a, "The queue is queue-1.")
+        gone = self.remember(self.a, "The queue is queue-1 on port 5672.")
+        answers = self.send(self.a, "c-a")
+        seq = dict(zip((old, gone), (answer["seq"] for answer in answers)))
+        rows = {key: sync.read_row(self.server.connection, records, key) for key in (old, gone)}
+        exchange.apply_operations(self.server, "c-b", [
+            {"op_id": "forget", "table": "records", "key": gone, "op": "upsert", "base": seq[gone],
+             "row": {**rows[gone], "status": "retired", "retired_reason": "forgotten",
+                     "updated_at": "2026-10-02T12:00:00Z"}}], now="2026-10-02T12:00:00Z")
+        [answer] = exchange.apply_operations(self.server, "c-a", [
+            {"op_id": "retire-into", "table": "records", "key": old, "op": "upsert", "base": seq[old],
+             "row": {**rows[old], "status": "superseded", "superseded_by": gone,
+                     "updated_at": "2026-10-03T12:00:00Z"}}], now="2026-10-03T12:00:00Z", parents=True,
+            transitions=True)
+        self.assertEqual("rejected", answer["result"])
+        self.assertEqual("active", sync.read_row(self.server.connection, records, old)["status"])
+
+    def test_a_loop_longer_than_a_hundred_replacements_is_refused(self) -> None:
+        records = sync.table_for("records")
+        keys = [self.remember(self.a, f"Service {number} listens on port {9000 + number}.") for number in range(105)]
+        answers = self.send(self.a, "c-a")
+        seq = dict(zip(keys, (answer["seq"] for answer in answers)))
+        operations = []
+        for number, key in enumerate(keys):   # keys[0] -> keys[1] -> ... -> keys[104], then keys[104] -> keys[0]
+            successor = keys[number + 1] if number + 1 < len(keys) else keys[0]
+            row = sync.read_row(self.server.connection, records, key)
+            operations.append({"op_id": f"chain-{number}", "table": "records", "key": key, "op": "upsert",
+                               "base": seq[key], "row": {**row, "status": "superseded", "superseded_by": successor,
+                                                         "updated_at": "2026-10-02T12:00:00Z"}})
+        answers = exchange.apply_operations(self.server, "c-a", operations, now="2026-10-02T12:00:00Z")
+        self.assertEqual("applied", answers[0]["result"])
+        self.assertEqual("rejected", answers[-1]["result"])   # the step that closes the loop
+
     def test_a_memory_holding_a_secret_is_refused(self) -> None:
         self.remember(self.a, "The build server is build-1.")
         operation = sync.pending_operations(self.a)[0]

@@ -435,7 +435,8 @@ class LearnerState:
         # its reservation (``budget``; Codex design review, 2026-12-02).
         recorded = {call.get("attempt") for call in [*self.calls, *started] if isinstance(call, dict)}
         try:
-            reserved = [entry for entry in budget.counted(self.path.parent) if entry["attempt"] not in recorded]
+            reservations = budget.counted(self.path.parent)
+            reserved = [entry for entry in reservations if entry["attempt"] not in recorded]
         except budget.Unreadable as exc:
             # What was spent is unknown: every budget counts as spent, so no budgeted call is made until the
             # reservations can be read again (Codex implementation review, 2026-12-02).
@@ -443,11 +444,14 @@ class LearnerState:
             journal.problem("budget", f"the record of model calls could not be read, so no budgeted call is made "
                                       f"until it can: {exc}")
             return BUDGET_UNKNOWN
+        # Each attempt counts from when it was launched (its reservation), whether its entry here was saved yet
+        # or not, so a day's or a week's edge never counts it on one side and later on the other (F6).
+        launched = {entry["attempt"]: entry["at"] for entry in reservations}
         for call in [*self.calls, *started, *reserved]:
             if origins is not None and call_origin(call) not in origins:
                 continue
             try:
-                at = datetime.fromisoformat(call["at"])
+                at = datetime.fromisoformat(launched.get(call.get("attempt")) or call["at"])
                 if moment <= (at if at.tzinfo else at.replace(tzinfo=timezone.utc)):
                     count += 1
             except (KeyError, TypeError, ValueError):
@@ -489,15 +493,19 @@ def chargeable(error: BaseException | None) -> bool:
     """Whether a model call counts toward a budget, for every consumer alike (joint review 2026-11-13).
 
     An answer counts. A failure counts when the engine was launched (``attempted``) and the failure was not
-    the engine itself being unavailable (``blocking``: a usage limit, a sign-in, a timeout, a missing
-    engine), which stops the run without blaming its work. A refusal before launch (a backend pause, a
-    provenance hold) and an unexpected error that is not an engine's answer count nothing. The call ledger
-    still records every one of them, so what ran stays visible whether or not it was charged.
+    the engine itself being unavailable (``blocking``: a usage limit, a sign-in, a missing engine), which
+    stops the run without blaming its work. A timeout stops the run too, but the engine ran until it was
+    stopped and may have used the provider's work, so it counts, as a call stopped by an interrupt does
+    (review finding F6, 2026-12-02). A refusal before launch (a backend pause, a provenance hold) and an
+    unexpected error that is not an engine's answer count nothing. The call ledger still records every one of
+    them, so what ran stays visible whether or not it was charged.
     """
 
     if error is None:
         return True
-    return bool(getattr(error, "attempted", False)) and not getattr(error, "blocking", True)
+    if not getattr(error, "attempted", False):
+        return False
+    return getattr(error, "category", None) == "timeout" or not getattr(error, "blocking", True)
 
 
 OTHER_CALLS_FILE = "other-calls.jsonl"

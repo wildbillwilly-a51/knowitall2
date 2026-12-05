@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 from .. import commands as shell_commands
 from .. import journal
-from ..sync import pending_operations
+from ..sync import capture_turn_writes, forget_turn_writes, stop_capture, turn_outcome
 from ..connected import is_connected, maintenance_turn, renew_maintenance_turn, share_quietly
 from ..memory import Memory
 from ..paths import database_path
@@ -225,6 +225,7 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
                 if synced:
                     still_ours = _turn_check(ours)
                     _turn_call(ours, "working")
+                    capture = capture_turn_writes(store)
                     if settings.maintenance_calls_per_day:
                         # Only the turn's holder expires statuses, each checked again as it goes.
                         expired = retire_old_status(Memory(store, agent=MAINTENANCE_AGENT), still_ours=still_ours)
@@ -262,7 +263,7 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
                     # What this turn changed goes to the server while the turn is still this computer's, so the next
                     # holder plans from it. Unconfirmed, the turn is not let go: it runs out on its own while the
                     # ordinary syncs send it (Codex implementation review, 2026-12-02).
-                    _publish_under(ours, still_ours, store)
+                    _publish_under(ours, still_ours, store, capture)
                 elif not ours:
                     print("Another computer sharing this memory is tidying it up, or the server cannot be "
                           "reached; tidying up is left for later.")
@@ -291,17 +292,46 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
         store.close()
 
 
-def _publish_under(turn: Any, still_ours: Callable[[], bool], store: Store) -> None:
-    """Send what the turn changed while it is still this computer's; let the turn go only when nothing of it is
-    left to send. Otherwise it is kept until it runs out (``connected.Turn``)."""
+def _publish_under(turn: Any, still_ours: Callable[[], bool], store: Store, capture: str | None) -> None:
+    """Send what the turn changed while it is still this computer's, and end the turn by how the server settled
+    the turn's own changes (``capture``; review finding F5): all accepted, published; any still unsettled (the
+    server unreachable, a sync skipped, a change waiting for another), kept until it runs out while the
+    ordinary syncs send them (``connected.Turn``); the rest settled but some refused or overridden by a newer
+    version, let go as a turn that did not publish, reported in maintenance health. Changes made outside the
+    turn, and refusals set aside before it, do not count."""
 
-    if (still_ours() and sync_usable(share_quietly(store))
-            and not (is_connected() and pending_operations(store, limit=1))):
+    stop_capture(store)
+    if not is_connected():
         _turn_call(turn, "published")
+        if capture:
+            forget_turn_writes(store, capture)
         return
-    _turn_call(turn, "hold_until_it_runs_out")
-    journal.problem("maintenance", "what tidying up changed was not confirmed on the server before its turn "
-                                   "ended; the turn is kept until it runs out, and the next sync sends it")
+    if still_ours():
+        share_quietly(store)
+    outcome = turn_outcome(store, capture) if capture else {"pending": 0, "overridden": 0, "refused": 0}
+    if not still_ours():   # asked again after a long sync: another computer may have planned meanwhile
+        _turn_call(turn, "hold_until_it_runs_out")
+        journal.problem("maintenance", "the turn ended before the server confirmed what tidying up changed; the "
+                                       "next sync sends it")
+        return
+    if outcome["pending"]:
+        _turn_call(turn, "hold_until_it_runs_out")
+        journal.problem("maintenance", f"{outcome['pending']} change(s) tidying up made were not confirmed on the "
+                                       "server before its turn ended; the turn is kept until it runs out, and the "
+                                       "next sync sends them")
+        return
+    _turn_call(turn, "published")   # nothing of it is left to send
+    if capture:
+        forget_turn_writes(store, capture)
+    try:
+        health.observe_publication(now=datetime.now(timezone.utc), refused=outcome["refused"],
+                                   overridden=outcome["overridden"])
+    except OSError:
+        pass
+    if outcome["refused"] or outcome["overridden"]:
+        journal.problem("maintenance", f"of the changes tidying up made, the server refused {outcome['refused']} "
+                                       f"and kept newer versions over {outcome['overridden']}; the refused ones are "
+                                       "set aside here (knowitall2 sync --rejections)")
 
 
 def _turn_call(turn: Any, name: str) -> None:
@@ -725,7 +755,12 @@ def run_catalog_command(arguments: argparse.Namespace) -> int:
                 state = LearnerState()
                 store = Store.open(database_path())
                 try:
-                    share_quietly(store)
+                    if not sync_usable(share_quietly(store)):
+                        print("The sync before the catalog failed; try again later.")
+                        return 0
+                    # The catalog changes the shared memory under the turn, as maintenance does (F5).
+                    _turn_call(ours, "working")
+                    capture = capture_turn_writes(store)
                     # The user asked for it now: held back neither by the daily limit nor by upkeep's own calls.
                     if rules_budget is not None:
                         # It prints its own report.
@@ -743,7 +778,7 @@ def run_catalog_command(arguments: argparse.Namespace) -> int:
                         journal.record(store, "catalog", report.describe(),
                                        outcome="stopped" if report.blocked else "ok", agent=CATALOG_AGENT, run=run,
                                        details=report.details())
-                    share_quietly(store)
+                    _publish_under(ours, _turn_check(ours), store, capture)
                 finally:
                     store.close()
     except LockBusy:
@@ -1083,8 +1118,10 @@ def _maintain_now(reviewer, state, settings: LearnerSettings, *, dry_run: bool,
             print("The sync before maintenance failed. No review calls were started; try again later.")
             return 0
         run = None if dry_run else new_run_id()
+        capture = None
         if not dry_run:
             _turn_call(turn, "working")
+            capture = capture_turn_writes(store)
         with ledger.context(mode="user", trigger="maintain command"):
             report = maintain(
                 memory=Memory(store, agent=MAINTENANCE_AGENT), reviewer=reviewer, state=state, budget=budget,
@@ -1106,7 +1143,7 @@ def _maintain_now(reviewer, state, settings: LearnerSettings, *, dry_run: bool,
                 journal.problem("maintenance", f"maintenance stopped: {report.blocked}")
             if settings.maintenance_calls_per_day and not report.turn_lost:
                 _note_maintenance_pressure(store, report, ordinary_left=_upkeep_budget(settings, state, "maintenance"))
-            _publish_under(turn, still_ours or (lambda: True), store)
+            _publish_under(turn, still_ours or (lambda: True), store, capture)
     finally:
         store.close()
     print(report.describe(dry_run=dry_run))
