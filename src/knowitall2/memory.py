@@ -121,6 +121,15 @@ _TOOL_CALL_MARKUP = re.compile(r"</text>|</?parameter\b|</?invoke\b|</?function_
 STRONG_MATCH_SHARE = 0.5
 PARTIAL_MATCH_SHARE = 0.3
 PARTIAL_MATCHES_SHOWN = 3
+# A search that names a catalogued service, server, device or software, by its name or an alias, also shows up to
+# this many of the memories filed under it as how to reach it or where its sign-in is kept, below what matched. An agent that guessed the method ("nas1 ... credentials SMB access") was shown four memories about NFS,
+# and the six that said how to reach the NAS were ranked out (2026-10-04). Adding them below, rather than
+# reordering the results, hides nothing the search showed before.
+WAYS_IN_SHOWN = 6
+# Each named system's ways in are added only until the whole answer shows this many of them.
+WAYS_IN_PER_SYSTEM = 3
+_WAYS_IN_FACETS = ("access", "signin")
+_INFRASTRUCTURE_KINDS = ("service", "server", "device", "software")
 # Word endings recall ignores, so "releases" finds "release" and "deployed" finds "deploy".
 _ENDINGS = ("ing", "ed", "es", "s")
 _STEM_MINIMUM = 4
@@ -653,20 +662,57 @@ class Memory:
             partial = partial[: min(count - len(records), PARTIAL_MATCHES_SHOWN - len(records))]
         if not records and not partial and len(cleaned) >= 3:
             records = self.store.substring_search(cleaned, project_id=project_id, scope=scope, limit=count)
-        found = [row.id for row in records + partial]
+        ways = self._ways_in(cleaned, shown={row.id for row in records + partial}, project_id=project_id,
+                             scope=scope, now=now)
+        found = [row.id for row in [*records, *partial, *(row for _, _, row in ways)]]
         self._log_usage("recall", project, cleaned, found)
-        text = _format_recall(cleaned, records, project, partial=partial, unknown=unknown)
+        text = _format_recall(cleaned, records, project, partial=partial, unknown=unknown, ways=ways)
         if not records:
             if partial:
                 text += "\nRetry with two to four keywords for the specific procedure or capability."
             if scope == "all" and project is not None:
                 text += ("\nThis searched this project and global memories. For a related project's procedures, "
                          "use its project_path or scope 'everywhere'.")
-        text += self._recall_rechecks(records + partial)
+        text += self._recall_rechecks([*records, *partial, *(row for _, _, row in ways)])
         if scope == "all" and project is not None and records:
             text += self._related_recall_pointers(cleaned, records, project.id)
-        offers = self._task_lines(project_id=None, record_ids=found)
+        # An optional request is offered for what the search itself found, as before the added section.
+        offers = self._task_lines(project_id=None, record_ids=[row.id for row in [*records, *partial]])
         return text + ("\n" + "\n".join(offers) if offers else "")
+
+    def _ways_in(self, query: str, *, shown: set[str], project_id: str | None, scope: str,
+                 now: datetime) -> list[tuple[str, str, RecordRow]]:
+        """How to reach the systems a search names: up to ``WAYS_IN_SHOWN`` memories filed under them as how to
+        reach it or where its sign-in is kept, in that order and taking turns between the systems, leaving out what
+        the search already shows. Each comes with its system's name and facet. (How-tos in general are left out:
+        measured on real searches, they added text without reaching more systems, 2026-12-05.)"""
+
+        named = _named_systems(query, self.store.systems_list())
+        if not named:
+            return []
+        names = {system["id"]: system["name"] for system in named}
+        waiting: dict[str, list[tuple[int, float, float, str, RecordRow, str]]] = {system_id: [] for system_id in names}
+        visible = dict.fromkeys(names, 0)
+        for row, system_id, facet in self.store.ways_in(list(names), _WAYS_IN_FACETS, project_id=project_id,
+                                                        scope=scope):
+            if row.id in shown:
+                visible[system_id] += 1
+                continue
+            # How to reach it first, then where the sign-in is kept; the likeliest to hold (verified, recently
+            # confirmed) first, then the most recently confirmed.
+            waiting[system_id].append((_WAYS_IN_FACETS.index(facet), -_score(row, -1.0, project_id, now),
+                                       -_confirmed_moment(row), row.id, row, facet))
+        # A system whose ways in the answer already shows enough of gets no more.
+        queues = [(names[system_id], [(item[5], item[4]) for item in sorted(items, key=lambda item: item[:4])],
+                   max(0, WAYS_IN_PER_SYSTEM - visible[system_id])) for system_id, items in waiting.items()]
+        picked: list[tuple[str, str, RecordRow]] = []
+        while len(picked) < WAYS_IN_SHOWN and any(rows and room for _, rows, room in queues):
+            for index, (name, rows, room) in enumerate(queues):
+                if rows and room and len(picked) < WAYS_IN_SHOWN:
+                    facet, row = rows.pop(0)
+                    picked.append((name, facet, row))
+                    queues[index] = (name, rows, room - 1)
+        return picked
 
     # How many replacements of a replaced memory are followed: far more than any memory has had.
     REPLACEMENT_STEPS = 25
@@ -1926,10 +1972,10 @@ def _freshness(row: RecordRow, now: datetime) -> float:
 
     if row.verification == "user_stated":
         return 1.0
-    try:
-        age = (now - _parse_time(row.confirmed_at or row.created_at)).days   # an edit is no confirmation (F3)
-    except ValueError:
+    confirmed = _stored_moment(row.confirmed_at or row.created_at)   # an edit is no confirmation (F3)
+    if confirmed is None:
         return 1.0
+    age = (now - confirmed).days
     if age <= FRESH_DAYS:
         return 1.0
     return max(FRESHNESS_FLOOR, 1.0 - (age - FRESH_DAYS) / 365 * (1.0 - FRESHNESS_FLOOR))
@@ -1937,6 +1983,19 @@ def _freshness(row: RecordRow, now: datetime) -> float:
 
 def _parse_time(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _stored_moment(value: str | None) -> datetime | None:
+    """A time as stored on a memory, in UTC: one written without a zone is taken as UTC; None when unreadable.
+    The store writes UTC times; this keeps ranking working on one that is not (Codex review, 2026-12-05)."""
+
+    try:
+        moment = _parse_time(value) if value else None
+    except (TypeError, ValueError):
+        return None
+    if moment is not None and moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment
 
 
 def evidence_time(value: str | None, now: str) -> str | None:
@@ -1976,24 +2035,94 @@ def _provenance(row: RecordRow) -> str:
     return f"{row.verification}{via}{';' if ',' in date else ','} {date}{_provisional(row)}"
 
 
+def _contains(tokens: Sequence[str], phrase: tuple[str, ...]) -> bool:
+    """Whether ``phrase`` appears in ``tokens`` as whole words, in order."""
+
+    width = len(phrase)
+    return any(tuple(tokens[index:index + width]) == phrase for index in range(len(tokens) - width + 1))
+
+
+def _system_phrases(system: dict) -> list[tuple[str, ...]]:
+    """A system's name and aliases as words, leaving out any too short or common to name it."""
+
+    phrases: list[tuple[str, ...]] = []
+    for name in [system["name"], *system["aliases"]]:
+        phrase = tuple(_tokens(name))
+        if phrase and len("".join(phrase)) >= 3 and not all(token in _STOPWORDS for token in phrase):
+            if phrase not in phrases:
+                phrases.append(phrase)
+    return phrases
+
+
+def _named_systems(query: str, systems: list[dict]) -> list[dict]:
+    """The catalogued services, servers, devices and software a search names, by name or alias, as whole words.
+
+    A phrase that is one system's name names that system, even when another has it as an alias; an alias two
+    systems share names neither. Where names overlap ("Alpha Console" and "Alpha"), the longest one in the search
+    names its system and the shorter one inside it does not."""
+
+    infrastructure = [system for system in systems if system["kind"] in _INFRASTRUCTURE_KINDS]
+    names: dict[tuple[str, ...], list[dict]] = {}
+    aliases: dict[tuple[str, ...], list[dict]] = {}
+    for system in infrastructure:
+        phrases = _system_phrases(system)
+        own = tuple(_tokens(system["name"]))
+        for phrase in phrases:
+            (names if phrase == own else aliases).setdefault(phrase, []).append(system)
+    words = _tokens(query)
+    spans: list[tuple[int, int, dict]] = []
+    for phrase in {*names, *aliases}:
+        owners = names.get(phrase) or aliases.get(phrase, [])
+        if len(owners) != 1:
+            continue   # shared, so it names no one system
+        width = len(phrase)
+        spans.extend((index, index + width, owners[0]) for index in range(len(words) - width + 1)
+                     if tuple(words[index:index + width]) == phrase)
+    kept = [span for span in spans
+            if not any(other[0] <= span[0] and span[1] <= other[1] and other[1] - other[0] > span[1] - span[0]
+                       for other in spans)]
+    found: dict[str, dict] = {}
+    for _, _, system in sorted(kept, key=lambda span: span[0]):
+        found.setdefault(system["id"], system)
+    return list(found.values())
+
+
+def _confirmed_moment(row: RecordRow) -> float:
+    """When a memory was last confirmed (or saved), as a number to sort by; 0 when the stored time is unreadable."""
+
+    moment = _stored_moment(row.confirmed_at or row.created_at)
+    return moment.timestamp() if moment is not None else 0.0
+
+
 def _format_recall(
     query: str, records: list[RecordRow], project: ProjectIdentity | None, *,
     partial: Sequence[RecordRow] = (), unknown: Sequence[str] = (),
+    ways: Sequence[tuple[str, str, RecordRow]] = (),
 ) -> str:
     missing = f"No memory mentions: {', '.join(unknown)}." if unknown else ""
-    if not records and not partial:
+    if not records and not partial and not ways:
         return "\n".join(part for part in (
             f'No memories match "{query}".', missing,
             "Try fewer keywords, or the name of the system, project, or tool.") if part)
     if records:
         noun = "memory" if len(records) == 1 else "memories"
         lines = [f'{len(records)} {noun} for "{query}":']
-    else:
+    elif partial:
         lines = [f'No memory matches all of "{query}".']
-    for index, row in enumerate([*records, *partial], 1):
+    else:
+        lines = [f'No memories match "{query}".']
+    added = {row.id: (name, facet) for name, facet, row in ways}
+    for index, row in enumerate([*records, *partial, *(row for _, _, row in ways)], 1):
         if partial and index == len(records) + 1:
             lines.append("Partial matches (they share only some of the keywords; check that they fit):")
+        if ways and index == len(records) + len(partial) + 1:
+            names = ", ".join(dict.fromkeys(name for name, _, _ in ways))
+            lines.append(f"How to reach {names}, which the search names (how to reach it, and where its sign-in "
+                         "is kept):")
         details = [row.kind]
+        if index > len(records) + len(partial) and row.id in added:
+            name, facet = added[row.id]
+            details.insert(0, f"where the sign-in for {name} is kept" if facet == "signin" else f"how to reach {name}")
         if row.subjects:
             details.append("about " + ", ".join(row.subjects))
         details.append(_scope_label(row, project))

@@ -1258,6 +1258,24 @@ class Store:
         ).fetchall()
         return [RecordRow.from_row(row) for row in rows]
 
+    def ways_in(
+        self, system_ids: Sequence[str], facets: Sequence[str], *, project_id: str | None, scope: str,
+    ) -> list[tuple[RecordRow, str, str]]:
+        """Active memories in a recall scope that the catalog filed under these systems with these facets (such
+        as how to reach a system), each with its system and facet."""
+
+        where, parameters = _scope_filter(scope, project_id)
+        if where is None or not system_ids or not facets:
+            return []
+        rows = self._connection.execute(
+            f"SELECT {_COLUMNS}, n.system_id AS note_system, n.facet AS note_facet {_FROM} "
+            "JOIN record_notes n ON n.record_id = r.id "
+            f"WHERE r.status = 'active' AND n.system_id IN ({', '.join('?' * len(system_ids))}) "
+            f"AND n.facet IN ({', '.join('?' * len(facets))}) AND {where} ORDER BY r.seq",
+            (*system_ids, *facets, *parameters),
+        ).fetchall()
+        return [(RecordRow.from_row(row), row["note_system"], row["note_facet"]) for row in rows]
+
     def with_facet(self, facet: str) -> list[RecordRow]:
         """Active memories the catalog filed under ``facet``."""
 

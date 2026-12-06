@@ -98,7 +98,8 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "limit": {
                     "type": "integer", "minimum": 1, "maximum": MAX_RECALL_LIMIT,
-                    "description": "Maximum number of results (default 8).",
+                    "description": "Maximum number of results (default 8). A search naming a server, service, "
+                                   "device or software may also list up to 6 memories on how to reach it.",
                 },
                 "scope": {
                     "type": "string", "enum": list(RECALL_SCOPES),

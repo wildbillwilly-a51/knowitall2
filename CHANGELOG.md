@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.13.1 (2026-12-05)
+
+Only the computers change; the server stays as it is.
+
+- **A search that names a system also shows how to reach it.** An agent that
+  searched for a file server's name together with its guess at the method
+  ("credentials", "SMB", "access") was shown memories about another way in,
+  while the memories that said how to reach the server were ranked out, and
+  it asked for credentials it did not need. Now a search that names a
+  catalogued server, service, device or program, by its name or an alias,
+  also lists up to six of the memories filed as how to reach it or where its
+  sign-in is kept, below the results it showed before, which stay exactly as
+  they were. Each added memory says which system it is for. A system gets
+  them only until three are in view, and several systems named take turns.
+  A nickname two systems share names neither of them, and where one name
+  holds another ("Alpha Console" and "Alpha"), the longer one counts. They
+  keep to the search's scope like everything else. On a copy of a store of
+  18,000 memories, replaying 1,500 real searches, those naming a system with
+  such memories showed one 550 times out of 554 (124 before); no search lost
+  or reordered a result it showed; answers grew by about 15% on average.
+  Limits: what the catalog filed as a general how-to, or under another
+  system, is not added, and a memory in another project is not added to a
+  search of this project.
+- **A memory time stored without a time zone no longer breaks a search.** The
+  store writes times in UTC; one that was not is now read as UTC when results
+  are ranked, and one that cannot be read is ranked as recent, as before.
+
 ## 0.13.0 (2026-12-05)
 
 The app, reviewed and redesigned as a dashboard you can use yourself and show

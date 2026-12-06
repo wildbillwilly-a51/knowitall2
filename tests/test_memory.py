@@ -1,4 +1,5 @@
 import json
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -789,6 +790,109 @@ class MemoryTests(unittest.TestCase):
                                  now=self.clock())
         self.store.set_note(record_id, headline=headline, system_id=system_id, facet=facet, written_by="test",
                             now=self.clock())
+
+    def catalog(self, record_id: str, *, system: str, facet: str, kind: str = "server",
+                aliases: tuple[str, ...] = ()) -> None:
+        system_id = "sys-" + system.casefold().replace(" ", "-")
+        self.store.upsert_system(system_id=system_id, name=system, area="Infrastructure", kind=kind,
+                                 aliases=list(aliases), now=self.clock())
+        self.store.set_note(record_id, headline=system + " note", system_id=system_id, facet=facet,
+                            written_by="test", now=self.clock())
+
+    def test_a_search_naming_a_system_also_shows_how_to_reach_it(self) -> None:
+        # 2026-10-04: an agent guessed the method ("nas1 ... credentials SMB access"), was shown memories about
+        # NFS, and the memory saying how to reach the NAS was ranked out.
+        guesses = [self.remember(f"nas1 export {number} serves NFS; SMB access needs credentials there.")
+                   for number in range(4)]
+        route = self.remember("Read files on the backup box through relay: ssh as codex, then sudo -u hermes.",
+                              kind="procedure")
+        self.catalog(route.record.id, system="nas1", facet="access")
+        text = self.recall("nas1 credentials SMB access")
+        shown = re.findall(r"\[(k-[0-9a-f]+)\]", text)
+        # What the search shows by itself comes first, unchanged; how to reach the system follows.
+        self.assertEqual({saved.record.id for saved in guesses}, set(shown[:4]))
+        self.assertEqual([route.record.id], shown[4:])
+        self.assertLess(text.index(shown[3]), text.index("How to reach nas1, which the search names"))
+
+    def test_how_to_reach_a_system_adds_at_most_six_taking_turns_and_stops_at_three_shown(self) -> None:
+        alpha = [self.remember(f"Alpha way {number}: ssh to relay {number} as codex.", kind="procedure")
+                 for number in range(5)]
+        beta = [self.remember(f"Beta way {number}: open the console on port {number}.", kind="procedure")
+                for number in range(5)]
+        for saved in alpha:
+            self.catalog(saved.record.id, system="alphahost", facet="access")
+        for saved in beta:
+            self.catalog(saved.record.id, system="betahost", facet="signin")
+        text = self.recall("alphahost betahost quagga")
+        section = text[text.index("How to reach"):]
+        alpha_shown = [saved.record.id for saved in alpha if saved.record.id in section]
+        beta_shown = [saved.record.id for saved in beta if saved.record.id in section]
+        # At most three of each system's ways in are shown, so the six are three and three.
+        self.assertEqual((3, 3), (len(alpha_shown), len(beta_shown)))
+        # A search naming it and already showing three of its ways in adds none of it.
+        text = self.recall("alphahost way ssh relay codex")
+        self.assertGreaterEqual(sum(saved.record.id in text for saved in alpha), 3)
+        self.assertNotIn("How to reach", text)
+
+    def test_how_to_reach_shows_with_no_match_and_keeps_to_the_scope(self) -> None:
+        route = self.remember("Reach the backup box through relay as hermes.", kind="procedure")
+        elsewhere = self.remember("Reach the backup box from the lab through the jump host.", kind="procedure",
+                                  scope="project", project_path=self.other)
+        hidden = self.remember("Back up the box nightly with the snapshot task.", kind="procedure")
+        self.catalog(route.record.id, system="nas1", facet="access")
+        self.catalog(elsewhere.record.id, system="nas1", facet="access")
+        self.catalog(hidden.record.id, system="nas1", facet="howto")
+        text = self.recall("nas1 quagga")
+        self.assertIn('No memories match "nas1 quagga".', text)
+        self.assertIn(route.record.id, text)
+        self.assertNotIn(elsewhere.record.id, text)   # another project's memory, outside scope 'all'
+        self.assertNotIn(hidden.record.id, text)      # a how-to, not how to reach it
+        self.assertIn(elsewhere.record.id, self.recall("nas1 quagga", scope="everywhere"))
+
+    def test_only_infrastructure_a_search_names_brings_its_ways_in(self) -> None:
+        practice = self.remember("Write the notes in plain words.", kind="procedure")
+        self.catalog(practice.record.id, system="releasing", facet="access", kind="practice")
+        server = self.remember("Reach the box with ssh as deployer.", kind="procedure")
+        self.catalog(server.record.id, system="buildbox", facet="access")
+        self.assertNotIn(practice.record.id, self.recall("releasing quagga"))
+        self.assertNotIn(server.record.id, self.recall("build quagga"))   # a part of the name is not the name
+        self.assertIn(server.record.id, self.recall("buildbox quagga"))
+
+    def test_a_shared_alias_or_a_name_inside_a_longer_one_names_no_other_system(self) -> None:
+        # Codex review: two servers sharing the alias "backup", and "Alpha Console" also naming "Alpha".
+        first = self.remember("Reach the first box through relay one.", kind="procedure")
+        second = self.remember("Reach the second box through relay two.", kind="procedure")
+        self.catalog(first.record.id, system="nasone", facet="access", aliases=("backup",))
+        self.catalog(second.record.id, system="nastwo", facet="access", aliases=("backup",))
+        text = self.recall("backup quagga")
+        self.assertNotIn(first.record.id, text)
+        self.assertNotIn(second.record.id, text)
+        self.assertIn(first.record.id, self.recall("nasone quagga"))
+        console = self.remember("Open the console page through the jump host.", kind="procedure")
+        alpha = self.remember("Reach the alpha box through relay three.", kind="procedure")
+        self.catalog(console.record.id, system="Alpha Console", facet="access")
+        self.catalog(alpha.record.id, system="Alpha", facet="access")
+        text = self.recall("alpha console quagga")
+        self.assertIn(console.record.id, text)
+        self.assertNotIn(alpha.record.id, text)
+        self.assertIn(alpha.record.id, self.recall("alpha quagga"))
+
+    def test_each_added_memory_says_which_system_it_is_for_and_a_bad_date_breaks_nothing(self) -> None:
+        route = self.remember("Reach the box through relay as hermes.", kind="procedure")
+        sign_in = self.remember("The box password is in the vault under storage.")
+        other = self.remember("Mount the box share read-only.", kind="procedure")
+        hit = self.remember("nas1 quagga notes: the box is in rack two.")
+        self.catalog(route.record.id, system="nas1", facet="access")
+        self.catalog(sign_in.record.id, system="nas1", facet="signin")
+        self.catalog(other.record.id, system="nas1", facet="access")
+        # Times as the store never writes them: unreadable, and without a zone (Codex review).
+        self.store.connection.execute("UPDATE records SET confirmed_at = 'unknown' WHERE id = ?", (route.record.id,))
+        self.store.connection.execute("UPDATE records SET confirmed_at = '2026-12-05' WHERE id = ?", (other.record.id,))
+        text = self.recall("nas1 quagga")
+        self.assertIn(hit.record.id, text)
+        self.assertIn(f"[{route.record.id}] how to reach nas1 |", text)
+        self.assertIn(f"[{other.record.id}] how to reach nas1 |", text)
+        self.assertIn(f"[{sign_in.record.id}] where the sign-in for nas1 is kept |", text)
 
     def test_briefing_has_key_points_and_a_table_of_contents_by_system(self) -> None:
         howto = self.remember("Deploy alpha with make ship from the release branch.", kind="procedure",
