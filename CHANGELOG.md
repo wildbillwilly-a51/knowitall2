@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.14.3 (2026-12-06)
+
+The computers and the server both change. Update the server, then the
+computers; a computer works with an older server as before.
+
+- **Nothing is lost when the server is put back from a backup.** Before,
+  a server restored together with its whole volume kept counting from
+  where the backup left off, so a computer that had already seen later
+  changes could miss new ones, and changes the server had accepted after
+  the backup were gone from it. The server now marks every change with a
+  random token, and each computer checks the newest one it saw at every
+  sync. When the server's history no longer matches, the computer stops,
+  fetches everything again and sends back what it has, each memory on the
+  version it was built on, so the server gets back what it lost without
+  undoing anything changed since.
+- After the update, each computer sends everything once at its first sync
+  with the new server. This is expected.
+- Computers on an older version keep syncing as before but are not
+  protected until they are updated. Design, rules and limits are in
+  `docs/restore-detection.md`.
+- The secret filter no longer mistakes code that computes or looks up a
+  value, such as `token = lower(hex(randomblob(16)))` or `token = row[1]`,
+  for a written-down secret.
+
 ## 0.14.2 (2026-12-06)
 
 Only the computers change; the server stays as it is.

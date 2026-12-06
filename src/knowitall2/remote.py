@@ -17,7 +17,8 @@ import platform
 import urllib.error
 import urllib.request
 from typing import Any, Sequence
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
+from .sync import valid_history
 
 from . import __version__
 
@@ -36,6 +37,15 @@ class RemoteError(Exception):
         self.status = status
 
 
+class HistoryChanged(RemoteError):
+    """The server no longer recognizes history this client has already observed."""
+
+
+class HistoryLost(RemoteError):
+    """The server no longer keeps history at all (an older version put back): the computer goes on in the older
+    protocol, keeping what it has, rather than sending everything again without its bases."""
+
+
 class RemoteClient:
     def __init__(
         self, address: str, *, key: str | None = None, agent: str | None = None, computer: str | None = None,
@@ -46,6 +56,8 @@ class RemoteClient:
         self.agent = agent
         self.computer = computer if computer is not None else platform.node()
         self.timeout = timeout
+        self.history_enabled = False  # enabled by the negotiated hello response
+        self._history: dict[str, Any] | None = None
         host = urlsplit(self.address).hostname or ""
         self._open = (direct_opener() if bypasses_proxy(host) else urllib.request.build_opener(NoRedirects())).open
 
@@ -114,16 +126,68 @@ class RemoteClient:
         return found
 
     def hello(self) -> dict[str, Any]:
-        return self._json("GET", "/api/v1/hello")
+        return self._json("GET", "/api/v1/hello?" + urlencode(self._history_query()))
+
+    def use_history(self, witness: dict[str, Any] | None) -> None:
+        self._history = None if witness is None else {"seq": witness["seq"], "token": witness["token"]}
+
+    def _history_query(self) -> dict[str, Any]:
+        if not self.history_enabled:
+            return {}
+        query: dict[str, Any] = {"history": "1"}
+        if self._history is not None:
+            query.update(witness_seq=self._history["seq"], witness_token=self._history["token"])
+        return query
+
+    def _checked_history(self, found: dict[str, Any]) -> dict[str, Any]:
+        if not self.history_enabled:
+            # A witness this computer did not ask for (a server updated since its hello) is never kept: keeping it
+            # at a cursor it does not cover would skip the check made when history begins (F-11, Codex review).
+            for name in ("history", "history_tokens", "history_valid"):
+                found.pop(name, None)
+            return found
+        if found.get("history_valid") is False:
+            raise HistoryChanged("the server's history changed; shared memory must be sent again")
+        if found.get("history_tokens") != 1:
+            raise HistoryLost("the server stopped keeping history during sync")
+        if not valid_history(found.get("history")):
+            raise RemoteError("the server returned an invalid history witness")
+        return found
 
     def changes(self, since: int, *, limit: int = 500) -> dict[str, Any]:
-        return self._json("GET", f"/api/v1/changes?since={int(since)}&limit={int(limit)}")
+        query = {"since": int(since), "limit": int(limit), **self._history_query()}
+        return self._checked_history(self._json("GET", "/api/v1/changes?" + urlencode(query)))
 
     def push(self, operations: Sequence[dict[str, Any]]) -> dict[str, Any]:
         sent = [{name: value for name, value in operation.items() if name != "through"} for operation in operations]
         # "parents": check that each row's parents are on the server; "transitions": a memory newly marked
         # replaced waits for its replacement (``exchange.apply_operations``). An older server ignores both.
-        return self._json("POST", "/api/v1/push", {"operations": sent, "parents": True, "transitions": True})
+        body: dict[str, Any] = {"operations": sent, "parents": True, "transitions": True}
+        if not self.history_enabled:
+            body["operations"] = [{name: value for name, value in operation.items() if name != "lineage"}
+                                  for operation in sent]
+            return self._checked_history(self._json("POST", "/api/v1/push", body))
+        body.update(history_tokens=1, history=self._history)
+        try:
+            # Its own address: a server from before history has none, and applies nothing (F-11, Codex review).
+            return self._checked_history(self._json("POST", "/api/v1/history/push", body))
+        except (HistoryChanged, HistoryLost):
+            raise
+        except RemoteError as exc:
+            if exc.status not in (404, 405):
+                raise
+            # No such address: either the server went back to a version before history (then send everything
+            # again), or something in front of it (a proxy) does not pass this address on, which sending everything
+            # again at every sync would not fix. The server's own hello tells them apart; nothing was applied.
+            try:
+                still = self._json("GET", "/api/v1/hello?" + urlencode(self._history_query())).get("history_tokens")
+            except RemoteError:
+                raise exc from None
+            if still == 1:
+                raise RemoteError(f"the KnowItAll2 server keeps history, but its address for checked changes "
+                                  f"(/api/v1/history/push) is not reachable ({exc.status}); check that a proxy in "
+                                  "front of it passes on every address under /api/", status=exc.status) from None
+            raise HistoryLost("the server no longer keeps history") from None
 
     def usage(self, uses: Sequence[dict[str, Any]]) -> dict[str, Any]:
         return self._json("POST", "/api/v1/usage", {"uses": list(uses)})

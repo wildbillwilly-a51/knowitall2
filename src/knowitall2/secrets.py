@@ -395,6 +395,55 @@ _CODE_REFERENCE = re.compile(
 _IDENTIFIER = re.compile(r"^[A-Za-z_]\w*$")
 # A call, then perhaps fields or subscripts: getpass(), response.json()['access_token'], vault.get('db').value
 _CALL = re.compile(r"^[A-Za-z_][\w.]*\([^()\s]*\)(?:\[[^\[\]\s]*\]|\.[A-Za-z_]\w*)*$")
+# Code that computes or looks up a value: a call whose arguments are names, small numbers,
+# quoted names, lookups or calls, as in lower(hex(randomblob(16))), and a lookup by a small
+# number or a quoted name, as in row[1] or query["witness_token"][0]. Names, quoted or not, are
+# lowercase and have no digits, and numbers have at most three digits, so Welcome[123], MyDog[19] and
+# sk(live(9f8a7b6c)) are still secrets.
+_CODE_WORD = re.compile(r"[a-z_]+(?:\.[a-z_]+)*")
+_CODE_NUMBER = re.compile(r"\d{1,3}(?!\w)")
+_CODE_QUOTED = re.compile(r"\"[a-z_][a-z_.\-]*\"|'[a-z_][a-z_.\-]*'")
+_LOOKUP_KEY = re.compile(r"\[(?:\d{1,2}|\"[a-z_][a-z_.\-]*\"|'[a-z_][a-z_.\-]*')\]")
+
+
+def _code_term(text: str, position: int, depth: int = 0) -> int:
+    """Where a code term starting at position ends, or -1: a name, called or looked up, or a literal."""
+
+    if depth > 8:
+        return -1
+    for literal in (_CODE_NUMBER, _CODE_QUOTED):
+        found = literal.match(text, position)
+        if found:
+            return found.end()
+    word = _CODE_WORD.match(text, position)
+    if word is None:
+        return -1
+    position = word.end()
+    if text.startswith("(", position):
+        position += 1
+        if not text.startswith(")", position):
+            while True:
+                position = _code_term(text, position, depth + 1)
+                if position < 0:
+                    return -1
+                if not text.startswith(",", position):
+                    break
+                position += 1
+        if not text.startswith(")", position):
+            return -1
+        position += 1
+    while (key := _LOOKUP_KEY.match(text, position)) is not None:
+        position = key.end()
+    return position
+
+
+def _is_code_expression(candidate: str) -> bool:
+    """A call or a lookup, as _code_term reads one, and nothing else."""
+
+    if "(" not in candidate and "[" not in candidate:
+        return False
+    return _code_term(candidate, 0) == len(candidate)
+
 _PLAIN_WORDS = re.compile(r"^[a-z]+(?:[-_][a-z]+)*$")
 _QUOTES = "\"'`"
 # Punctuation and closing quotes after a value: "(see the vault)", 'is weak".'
@@ -668,7 +717,10 @@ def _is_placeholder(candidate: str) -> bool:
     code = _CODE_REFERENCE.match(bare)
     if code and (code.group("field") is None or _secret_key(code.group("field"))):
         return True
-    if _CALL.match(candidate.rstrip(".,:;!?" + _QUOTES)):  # password = getpass(), pwd = Path.cwd(): code, not a value
+    code_text = candidate.rstrip(".,:;!?" + _QUOTES)
+    if _CALL.match(code_text):  # password = getpass(), pwd = Path.cwd(): code, not a value
+        return True
+    if _is_code_expression(candidate.rstrip(".,:;!?}" + _QUOTES)):  # row[1]}, lower(hex(x)),
         return True
     return bool(_VARIABLE_NAME.match(bare) or _CONSTANT.match(bare) or _SHELL_VARIABLE.match(bare)
                 or _FORMAT_FIELD.match(bare) or _FETCH_COMMAND.match(bare.removeprefix("(")))

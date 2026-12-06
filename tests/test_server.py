@@ -810,7 +810,10 @@ class ExchangeTests(TemporaryFolder):
 
         seen_by_a = upsert("c-a", "u-1", "2025-01-01T00:00:00Z")
         refreshed = upsert("c-b", "u-2", "2026-10-01T12:00:00Z")
-        exchange.tidy(self.server, now=NOW)  # compaction drops the older change and its authorship
+        # Compaction drops the older change and its authorship once it is past the 30 days a history witness
+        # may still name it.
+        self.server.connection.execute("UPDATE changes SET at = '2026-08-01T00:00:00Z', token_at = '2026-08-01T00:00:00Z'")
+        exchange.tidy(self.server, now=NOW)
         for op_id, base in (("d-1", seen_by_a), ("d-2", None)):
             with self.subTest(base=base):
                 answer = delete(op_id, base)
@@ -873,6 +876,11 @@ class ExchangeTests(TemporaryFolder):
         # Made again by a computer that saw the delete: a new version, which the daily tidy keeps with the delete.
         again = send("c-b", "u-4", "upsert", deleted["seq"])
         self.assertEqual("applied", again["result"])
+        # Within the 30 days a history witness may name a superseded change, the daily tidy keeps them all.
+        exchange.tidy(self.server, now=NOW)
+        self.assertEqual(["upsert", "delete", "upsert"], [row[0] for row in self.server.connection.execute(
+            "SELECT op FROM changes WHERE tbl = 'reviews' AND key = ? ORDER BY seq", (key,))])
+        self.server.connection.execute("UPDATE changes SET at = '2026-08-01T00:00:00Z', token_at = '2026-08-01T00:00:00Z'")
         exchange.tidy(self.server, now=NOW)
         self.assertEqual(["delete", "upsert"], [row[0] for row in self.server.connection.execute(
             "SELECT op FROM changes WHERE tbl = 'reviews' AND key = ? ORDER BY seq", (key,))])
@@ -1034,6 +1042,7 @@ class ExchangeTests(TemporaryFolder):
         self.send(self.a, "c-a")
         Memory(self.a, agent="codex").forget(record_id)
         self.send(self.a, "c-a")
+        self.server.connection.execute("UPDATE changes SET at = '2026-08-01T00:00:00Z', token_at = '2026-08-01T00:00:00Z'")
         exchange.tidy(self.server, now=NOW)
         rows = self.server.connection.execute("SELECT tbl, key FROM changes").fetchall()
         self.assertEqual([tuple(row) for row in rows], [("records", record_id)])

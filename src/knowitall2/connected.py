@@ -50,7 +50,7 @@ from . import journal, sync
 from .files import read_text, write_text_atomic
 from .learning.state import LockBusy, RunLock
 from .paths import data_home, database_path
-from .remote import RemoteClient, RemoteError
+from .remote import HistoryChanged, HistoryLost, RemoteClient, RemoteError
 from .server import API_VERSION
 from .store import SYNCED_TABLES, Store, StoreError
 
@@ -215,6 +215,11 @@ class SyncLock(RunLock):
         super().__init__(folder() / "sync-run.lock")
 
 
+def _history_context(store: Store, remote: RemoteClient) -> None:
+    if callable(getattr(remote, "use_history", None)):
+        remote.use_history(sync.history(store))
+
+
 def pull(store: Store, remote: RemoteClient) -> int:
     """Fetch and apply what changed on the server, leaving rows with unsent changes here alone.
 
@@ -241,6 +246,7 @@ def pull(store: Store, remote: RemoteClient) -> int:
         return item.get("table"), item.get("key")
 
     for _ in range(MAX_PAGES):
+        _history_context(store, remote)
         page = remote.changes(since, limit=BATCH)
         fetched = list(page.get("changes", []))
         newer = {name(item) for item in fetched}
@@ -264,7 +270,8 @@ def pull(store: Store, remote: RemoteClient) -> int:
                   if isinstance(item.get("seq"), int) and not (last or id(item) in again)]
         # What is set aside is saved with the cursor that moves past it.
         received += sync.apply_pulled(store, [item for item in items if id(item) not in waiting],
-                                      cursor=min([since, *behind]), hold=hold, set_aside=list(aside.values()))
+                                      cursor=min([since, *behind]), hold=hold, set_aside=list(aside.values()),
+                                      history=page.get("history"))
         if last:
             break
     return received
@@ -330,6 +337,7 @@ def push(store: Store, remote: RemoteClient, columns: dict[str, list[str]]) -> t
                 sync.acknowledge(store, [operation for operation, _, _ in blocked])
         skipped = {id(operation) for operation, _, _ in blocked} | {id(operation) for operation in held}
         pending = [operation for operation in pending if id(operation) not in skipped]
+        sync.drop_met_after(store, pending)
         operations = _fit(pending, columns)
         if not operations:
             # Only what waits for changes not in this sync is left: it goes at a later sync.
@@ -337,6 +345,7 @@ def push(store: Store, remote: RemoteClient, columns: dict[str, list[str]]) -> t
             if held or blocked:
                 continue
             continue
+        _history_context(store, remote)
         answer = remote.push(operations)
         settled, server_rows, seen, rejected, accepted = [], [], [], [], []
         outcomes: list[tuple[dict[str, Any], str, dict[str, Any] | None]] = []   # how each change settled (F5, F8)
@@ -353,6 +362,16 @@ def push(store: Store, remote: RemoteClient, columns: dict[str, list[str]]) -> t
                 settled.append(operation)
                 rejected.append((operation, f"the server refused the {parent[0]} row it belongs to ({parent[1]})",
                                  parent))
+                continue
+            if (outcome == "rejected" and result.get("retry") and result.get("code") == "missing_successor"
+                    and isinstance(operation.get("row"), dict)
+                    and not sync.successor_present(store, operation["row"])):
+                # The memory that replaces it is not here either, so it can never be sent: retried, it would
+                # wait at every sync for ever (Codex review of F-11).
+                settled.append(operation)
+                refused += 1
+                rejected.append((operation, result.get("reason") or "the memory that replaces it is not on the "
+                                 "server and not here", None))
                 continue
             if outcome == "rejected" and result.get("retry"):
                 # Such as a memory whose project the server does not have yet: the project, when it is here,
@@ -376,25 +395,37 @@ def push(store: Store, remote: RemoteClient, columns: dict[str, list[str]]) -> t
             else:
                 sent += 1
                 accepted.append(operation)
+                if (outcome == "kept_newer" and operation["table"] == "records" and "base" not in operation
+                        and isinstance(operation.get("row"), dict) and isinstance(result.get("row"), dict)
+                        and operation["row"].get("status") == "active" and result["row"].get("status") != "active"):
+                    # Sent with no base it could prove (after the server's history was put back): the server's
+                    # version wins and this copy follows it, so say so; the memory can be brought back.
+                    journal.problem("sync", f"the server kept memory {operation['key']} {result['row'].get('status')} "
+                                            "over this computer's active copy; restore it if it should stay")
                 outcomes.append((operation, "overridden" if outcome == "kept_newer" else "accepted",
                                  result.get("row") if isinstance(result.get("row"), dict) else None))
             if isinstance(result.get("row"), dict):
+                # "applied" with a row: the server took the version sent and holds it normalized (its own use
+                # counts, a stronger label it keeps); it is still that version, built on what it was sent with.
                 server_rows.append({"table": operation["table"], "key": operation["key"], "op": "upsert",
-                                    "row": result["row"], "seq": result.get("seq")})
+                                    "row": result["row"], "seq": result.get("seq"), "token": result.get("token"),
+                                    "sent": outcome == "applied"})
             elif (outcome == "kept_newer" and result.get("deleted") is True and isinstance(result.get("seq"), int)
                   and not isinstance(result["seq"], bool)):
                 # The server deleted the row after the version this change came from: the change belonged to
                 # that version, so the row goes here too (unless changed here again since; that change is
                 # refused the same way until the delete is applied).
                 server_rows.append({"table": operation["table"], "key": operation["key"], "op": "delete",
-                                    "seq": result["seq"]})
+                                    "seq": result["seq"], "token": result.get("token")})
             elif outcome == "applied" and isinstance(result.get("seq"), int) and not isinstance(result["seq"], bool):
                 # The server's number for the version sent (older servers leave it out), so this row's next
                 # change is based on it even when another agent's key sends it.
-                seen.append((operation["table"], operation["key"], result["seq"]))
+                seen.append((operation["table"], operation["key"], result["seq"], result.get("token"),
+                             operation.get("op")))
         # One transaction: a change counts as settled only together with the server's version of it, so a
         # failure between the two never leaves a version here that the server turned down.
         with store.transaction():
+            sync.keep_history(store, answer.get("history"))
             for operation, reason, parent in rejected:
                 sync.quarantine(store, operation, reason, waits_for=parent)
                 sync.settle_turn_writes(store, operation, "refused")
@@ -492,23 +523,45 @@ def sync_now(store: Store, *, agent: str | None = None, remote: RemoteClient | N
     try:
         with SyncLock():
             try:
-                hello = remote.hello()
-                columns = hello.get("columns") or {}
-                if sync.server_went_back(store, hello):
-                    sync.send_everything_again(store)
-                    report.resent = True
-                sync.keep_epoch(store, hello)
-                for _ in range(ROUNDS):
-                    report.received += pull(store, remote)
-                    sent, refused = push(store, remote, columns)
-                    report.sent, report.refused = report.sent + sent, report.refused + refused
-                    if sent:
-                        # A duplicate push can also promote another, canonical
-                        # row. Receive those changes before this sync finishes.
-                        report.received += pull(store, remote)
-                    report.uses += push_usage(store, remote)
-                    if not _again():
+                for recovery in range(ROUNDS):
+                    try:
+                        # Each retry discards in-flight page state and starts
+                        # from the durable witness, including acknowledged pushes.
+                        remote.history_enabled = True
+                        _history_context(store, remote)
+                        hello = remote.hello()
+                        remote.history_enabled = hello.get("history_tokens") == 1
+                        columns = hello.get("columns") or {}
+                        if not remote.history_enabled:
+                            # A server that no longer keeps history (an older version put back) is synced as
+                            # before history, with every base kept; its epoch and newest change still show a
+                            # database put back (fresh Codex review of F-11).
+                            sync.forget_history(store)
+                        if sync.server_went_back(store, hello):
+                            sync.send_everything_again(store, forget_before=_days_ago(30))
+                            report.resent = True
+                        sync.keep_epoch(store, hello)
+                        for _ in range(ROUNDS):
+                            report.received += pull(store, remote)
+                            sent, refused = push(store, remote, columns)
+                            report.sent, report.refused = report.sent + sent, report.refused + refused
+                            if sent:
+                                report.received += pull(store, remote)
+                            report.uses += push_usage(store, remote)
+                            if not _again():
+                                break
                         break
+                    except HistoryLost:
+                        # Nothing was applied: go on as before history, keeping every base.
+                        sync.forget_history(store)
+                        if recovery == ROUNDS - 1:
+                            raise RemoteError("the server stopped keeping history during sync; sync will retry "
+                                              "later") from None
+                    except HistoryChanged:
+                        sync.send_everything_again(store, forget_before=_days_ago(30))
+                        report.resent = True
+                        if recovery == ROUNDS - 1:
+                            raise RemoteError("the server's history kept changing; sync will retry later") from None
             except RemoteError as exc:
                 report.problem, report.status = str(exc), exc.status
                 # A proxy's 502, 503 or 504 says the server itself is not answering.
@@ -784,6 +837,8 @@ def connect(
         store.connection.execute("DELETE FROM meta WHERE key = ?", (sync.SOURCE_KEY,))
         store.connection.execute("DELETE FROM meta WHERE key = ?", (sync.EPOCH_KEY,))
         store.set_meta(sync.CURSOR_KEY, "0")
+        store.connection.execute("DELETE FROM meta WHERE key = ?", (sync.HISTORY_KEY,))
+        store.connection.execute("DELETE FROM sync_replay")
         last_use = store.connection.execute("SELECT COALESCE(MAX(seq), 0) FROM usage").fetchone()[0]
         store.set_meta(USAGE_CURSOR_KEY, str(last_use))
     if replace and not upload:
@@ -799,7 +854,10 @@ def connect(
     write_text_atomic(folder() / "connection.json",
                       json.dumps({"address": address, "connected_at": journal.utc_now()}, indent=2) + "\n")
     try:
-        sent, refused = push(store, remote, remote.hello().get("columns") or {})
+        _history_context(store, remote)
+        hello = remote.hello()
+        remote.history_enabled = hello.get("history_tokens") == 1
+        sent, refused = push(store, remote, hello.get("columns") or {})
         if upload:
             report["uploaded"], report["refused"] = sent, refused
         report["received"] = pull(store, remote)
@@ -941,8 +999,10 @@ def disconnect(store: Store) -> None:
     with store.transaction():
         store.connection.execute("DELETE FROM changes")
         store.connection.execute("DELETE FROM sync_seen")
+        store.connection.execute("DELETE FROM sync_replay")
         sync.archive_rejections(store)
-        store.connection.execute("DELETE FROM meta WHERE key IN (?, ?)", (sync.CURSOR_KEY, USAGE_CURSOR_KEY))
+        store.connection.execute("DELETE FROM meta WHERE key IN (?, ?, ?)",
+                                 (sync.CURSOR_KEY, USAGE_CURSOR_KEY, sync.HISTORY_KEY))
     keys = folder() / "keys"
     for path in keys.glob("*.key"):
         path.unlink(missing_ok=True)

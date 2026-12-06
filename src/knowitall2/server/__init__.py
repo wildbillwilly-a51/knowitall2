@@ -100,12 +100,54 @@ CREATE TABLE IF NOT EXISTS server_reports (
 """
 
 
+# Each change the server numbers gets a random token, so a computer can tell the history it saw from another one
+# reusing the same numbers (a whole volume put back, review finding F-11). Only the server has them: a computer only
+# keeps and echoes the server's (``sync.keep_history``), so its own database and older versions are untouched, and
+# an older server image can still open this one (it keeps writing tokens through the trigger, which it never drops).
+# ``token_at`` is when the change was numbered, for how long a superseded one is kept (``exchange.tidy``); ``at`` can
+# be an earlier time kept from the version it repeats.
+HISTORY_TRIGGER = "server_change_token"
+_HISTORY_TRIGGER_SQL = (
+    f"CREATE TRIGGER IF NOT EXISTS {HISTORY_TRIGGER} AFTER INSERT ON changes BEGIN "
+    "UPDATE changes SET token = lower(hex(randomblob(16))), token_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') "
+    "WHERE seq = NEW.seq; END"
+)
+
+
+def ensure_history_tokens(store: Store) -> None:
+    """Give the server's changes their history tokens, once: the columns, a token for every change without one, and
+    the trigger that gives each new change its own. Nothing is written when they are in place."""
+
+    connection = store.connection
+
+    def in_place() -> bool:
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(changes)")}
+        return {"token", "token_at"} <= columns and connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?", (HISTORY_TRIGGER,)).fetchone() is not None
+
+    if in_place():
+        return
+    with store.transaction():
+        if in_place():   # another request did it first
+            return
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(changes)")}
+        for column in ("token", "token_at"):
+            if column not in columns:
+                connection.execute(f"ALTER TABLE changes ADD COLUMN {column} TEXT")
+        # Changes made while the trigger was missing (a backup from before it put back) get theirs now.
+        connection.execute("UPDATE changes SET token = lower(hex(randomblob(16))) WHERE token IS NULL")
+        connection.execute("UPDATE changes SET token_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') "
+                           "WHERE token_at IS NULL")
+        connection.execute(_HISTORY_TRIGGER_SQL)
+
+
 def open_store(path: Path) -> Store:
-    """Open the server's database: the memory store, its own tables, and change numbering on."""
+    """Open the server's database: the memory store, its own tables, history tokens, and change numbering on."""
 
     store = Store.open(path)
     try:
         store.connection.executescript(_SERVER_SCHEMA)
+        ensure_history_tokens(store)
         # Leases from before grants (0.12.16) gain the column; their turns have no grant.
         columns = {row[1] for row in store.connection.execute("PRAGMA table_info(server_leases)")}
         if "grant_id" not in columns:

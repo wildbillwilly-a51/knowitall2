@@ -12,6 +12,8 @@ Routes, all JSON unless noted:
 - ``GET /api/v1/hello``: the calling connection and the newest change number.
 - ``GET /api/v1/changes?since=N``: rows changed after change N.
 - ``POST /api/v1/push``: this agent's changes; one answer per change.
+- ``POST /api/v1/history/push``: the same, from a computer keeping the server's history: checked against it,
+  and answered with the history after the changes (review finding F-11).
 - ``POST /api/v1/usage``: briefings and recalls made on a computer.
 - ``POST /api/v1/lease``: hold or release a job such as maintenance.
 - ``GET /api/v1/copy``: a full copy of the shared memory (an SQLite file).
@@ -45,7 +47,8 @@ from .. import __version__, journal
 from ..journal import utc_now
 from ..paths import DATABASE_NAME, data_home
 from ..store import Store, StoreError
-from ..sync import SyncError, changes_since
+from ..sync import SyncError, changes_since, history_matches
+from ..sync import history_witness as sync_history_witness
 from . import API_VERSION, accounts, admin, backups, dashboard, devices, exchange, open_store
 
 DEFAULT_PORT = 4191
@@ -54,10 +57,10 @@ MAX_BODY_BYTES = 8 * 1024 * 1024
 SMALL_BODY_BYTES = 256 * 1024
 JOIN_BODY_BYTES = 16 * 1024
 REPORT_BODY_BYTES = devices.MAX_REPORT_BYTES + 16 * 1024
-BODY_LIMITS = {"/api/v1/push": MAX_BODY_BYTES, "/api/v1/usage": MAX_BODY_BYTES, "/api/v1/join": JOIN_BODY_BYTES,
-               "/api/v1/report": REPORT_BODY_BYTES}
+BODY_LIMITS = {"/api/v1/push": MAX_BODY_BYTES, "/api/v1/history/push": MAX_BODY_BYTES, "/api/v1/usage": MAX_BODY_BYTES,
+               "/api/v1/join": JOIN_BODY_BYTES, "/api/v1/report": REPORT_BODY_BYTES}
 # Routes that need an agent's key: it is checked before the body is read.
-KEY_ROUTES = frozenset({"/api/v1/push", "/api/v1/usage", "/api/v1/lease", "/api/v1/report"})
+KEY_ROUTES = frozenset({"/api/v1/push", "/api/v1/history/push", "/api/v1/usage", "/api/v1/lease", "/api/v1/report"})
 # Of a body too large to take, this much is read and dropped before the connection closes, so a caller
 # that sends the whole body before reading the answer still gets its 413.
 DROP_AT_MOST_BYTES = 4 * MAX_BODY_BYTES
@@ -579,10 +582,19 @@ def _join(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, A
 
 def _hello(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, Any]) -> None:
     def work(store: Store) -> dict[str, Any]:
-        connection = handler.authenticated(store)
-        found = exchange.summary(store)
-        return {"connection": connection, "version": __version__, "api": API_VERSION, "latest": found["latest"],
-                "memories": found["memories"], "columns": found["columns"], "epoch": found["epoch"]}
+        connection = handler.authenticated(store)   # it may note the check-in, so before the read below
+        # What it reports, the witness and whether the computer's witness holds come from one read.
+        store.connection.execute("BEGIN")
+        try:
+            found = exchange.summary(store)
+            valid = found["history"] is not None and history_matches(store, _history_query(query))
+        finally:
+            store.connection.execute("COMMIT")
+        answer = {"connection": connection, "version": __version__, "api": API_VERSION, "latest": found["latest"],
+                  "memories": found["memories"], "columns": found["columns"], "epoch": found["epoch"]}
+        if found["history"] is not None:
+            answer.update(history_tokens=1, history=found["history"], history_valid=valid)
+        return answer
 
     _with_store(handler, work)
 
@@ -595,13 +607,25 @@ def _number(query: dict[str, list[str]], name: str, default: int, *, low: int, h
     return min(max(value, low), high)
 
 
+def _history_query(query: dict[str, list[str]]) -> object:
+    if (query.get("history") or [None])[0] != "1":
+        return None
+    if "witness_seq" not in query and "witness_token" not in query:
+        return None
+    try:
+        return {"seq": int(query["witness_seq"][0]), "token": query["witness_token"][0]}
+    except (KeyError, ValueError, IndexError):
+        return {}  # malformed claims are invalid, never treated as a first connection
+
+
 def _changes(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, Any]) -> None:
     since = _number(query, "since", 0, low=0, high=2 ** 62)
     limit = _number(query, "limit", 500, low=1, high=exchange.MAX_OPERATIONS)
 
     def work(store: Store) -> dict[str, Any]:
         handler.authenticated(store)
-        return changes_since(store, since, limit=limit)
+        return changes_since(store, since, limit=limit, witness=_history_query(query),
+                             validate_history=(query.get("history") or [None])[0] == "1")
 
     _with_store(handler, work)
 
@@ -618,6 +642,31 @@ def _push(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, A
                                             parents=body.get("parents") is True,
                                             transitions=body.get("transitions") is True)
         return {"results": answers, "latest": exchange.summary(store)["latest"]}
+
+    _with_store(handler, work)
+
+
+def _history_push(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, Any]) -> None:
+    """A push from a computer keeping the server's history (F-11). Its own address, so a server from before history
+    answers that it has no such address and applies nothing, rather than taking the changes unchecked."""
+
+    operations = body.get("operations")
+    if not isinstance(operations, list) or body.get("history_tokens") != 1:
+        raise RequestError(HTTPStatus.BAD_REQUEST, "send {\"operations\": [...], \"history_tokens\": 1}")
+
+    def work(store: Store) -> dict[str, Any]:
+        connection = handler.authenticated(store)
+        # The check, the writes and the witness given back are one transaction: never a witness read after the
+        # writes committed, nor writes on a history the computer did not see.
+        with store.transaction():
+            if sync_history_witness(store) is None or not history_matches(store, body.get("history")):
+                return {"history_valid": False, "history_tokens": 1}
+            answers = exchange.apply_operations(store, connection["id"], operations, now=handler.server.clock(),
+                                                parents=body.get("parents") is True,
+                                                transitions=body.get("transitions") is True, lineage=True)
+            witness = sync_history_witness(store)
+            return {"results": answers, "latest": witness["seq"], "history": witness, "history_tokens": 1,
+                    "history_valid": True}
 
     _with_store(handler, work)
 
@@ -674,6 +723,7 @@ ROUTES: dict[tuple[str, str], Callable[[ServerHandler, dict[str, list[str]], dic
     ("GET", "/api/v1/hello"): _hello,
     ("GET", "/api/v1/changes"): _changes,
     ("POST", "/api/v1/push"): _push,
+    ("POST", "/api/v1/history/push"): _history_push,
     ("POST", "/api/v1/usage"): _usage,
     ("POST", "/api/v1/lease"): _lease,
     ("POST", "/api/v1/report"): _report,

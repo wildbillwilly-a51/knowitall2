@@ -34,8 +34,8 @@ from typing import Any, Sequence
 from ..quotes import same_statement_text
 from ..store import BY_KEY, SYNCED_TABLES, Store, SyncedTable
 from ..sync import (SyncError, check_key, check_row, delete_row, parent_links, read_row, screen_row, stamp,
-                    table_for, write_row)
-from . import later
+                    table_for, write_row, history_witness, valid_lineage)
+from . import HISTORY_TRIGGER, later
 
 MAX_OPERATIONS = 500
 LEASE_SECONDS = (60, 4 * 60 * 60)
@@ -57,9 +57,9 @@ def begin_run(store: Store, home: Path) -> str:
     differ, or the database has no epoch yet, this database is not the one
     that last ran here, and a new epoch begins. A backup's run id is never
     a running server's (``backups.copy_database``), so a backup put back
-    always begins one. (A whole computer put back, file and database
-    together, is noticed by the computers instead: their next fetch would
-    start past the server's newest change.)
+    always begins one. A whole-volume restore can preserve both markers and
+    reuse change numbers; clients detect that with their durable high-water
+    history witness, not with this epoch alone.
     """
 
     marker = home / RUN_MARKER
@@ -88,7 +88,7 @@ def begin_run(store: Store, home: Path) -> str:
 
 def apply_operations(
     store: Store, connection_id: str, operations: Sequence[object], *, now: str, parents: bool = False,
-    transitions: bool = False,
+    transitions: bool = False, lineage: bool = False,
 ) -> list[dict[str, Any]]:
     """Apply one batch from one connection, in order; one answer per operation.
 
@@ -103,6 +103,12 @@ def apply_operations(
     "missing_successor", sent again); one whose replacement change the server kept a newer version over is
     refused. Only computers that ask get it (review finding F8, 2026-12-02), as for ``parents``. A replacement
     that would make a loop is refused for every computer.
+
+    ``lineage`` (a checked push, F-11): an operation's ``lineage``, the server's versions of the row its sender's
+    copy is built on (newest first, each [number, token]), gives its base: the newest of them this server still
+    has. After the server's history was put back, a change it had accepted on a version it still holds keeps
+    that base; a number it gave out again for something else does not count. Each answer's number comes with
+    its token.
     """
 
     if len(operations) > MAX_OPERATIONS:
@@ -113,15 +119,62 @@ def apply_operations(
     with store.transaction():
         store.set_meta(BY_KEY, connection_id)
         before = connection.execute("SELECT COALESCE(MAX(seq), 0) FROM changes").fetchone()[0]
+        tokens = _has_tokens(connection)
         for operation in operations:
-            answers.append(_apply_one(store, connection_id, operation, now, parents=parents,
-                                      transitions=transitions, kept_arrival=kept_arrival))
+            if lineage and tokens:
+                operation = _base_from_lineage(connection, operation)
+            answer = _apply_one(store, connection_id, operation, now, parents=parents, transitions=transitions,
+                                kept_arrival=kept_arrival)
+            if tokens and isinstance(answer.get("seq"), int) and not isinstance(answer["seq"], bool):
+                token = connection.execute("SELECT token FROM changes WHERE seq = ?", (answer["seq"],)).fetchone()
+                if token is not None and token[0]:
+                    answer["token"] = token[0]
+            answers.append(answer)
         # When the server got each version, by its own clock, for weighing that version's time later; a version
         # that only took in another's evidence keeps the time its own version arrived (F3).
         connection.execute("UPDATE changes SET at = ? WHERE seq > ? AND seq NOT IN (SELECT value FROM json_each(?))",
                            (now, before, json.dumps([seq for seq, _ in kept_arrival])))
         connection.execute("DELETE FROM meta WHERE key = ?", (BY_KEY,))
     return answers
+
+
+def _has_tokens(connection: sqlite3.Connection) -> bool:
+    return "token" in {row[1] for row in connection.execute("PRAGMA table_info(changes)")}
+
+
+def _base_from_lineage(connection: sqlite3.Connection, operation: object) -> object:
+    """The operation with the base its lineage gives (``apply_operations``): the newest version in it whose number
+    this server holds for the same row with the same token (for a delete, only the version it ended). The newest
+    one, sent as the base too and missing but no later than the row's newest change here, was tidied away in this
+    same history and stays the base, as it would without a lineage. None found: no base."""
+
+    if not isinstance(operation, dict) or not valid_lineage(operation.get("lineage")):
+        return operation
+    name, key = operation.get("table"), operation.get("key")
+    if not isinstance(name, str) or not isinstance(key, str):
+        return operation
+    resolved = {field: value for field, value in operation.items() if field not in ("base", "lineage")}
+    newest = _latest_seq(connection, name, key)
+    # A delete counts only on the version it ended: an older one the server holds again is not what it deleted.
+    # Its sender's own delete, noted first, is passed over to that version (Codex's fourth review).
+    pairs = operation["lineage"]
+    if operation.get("op") == "delete":
+        ended = next((pair for pair in pairs if len(pair) == 2), None)
+        pairs = [ended] if ended is not None else []
+    for index, (seq, token, *_) in enumerate(pairs):
+        found = connection.execute("SELECT tbl, key, token FROM changes WHERE seq = ?", (seq,)).fetchone()
+        if found is None:
+            # Tidied away in this same history: only a change based on it here (its base sent with it) keeps it.
+            # A version sent again after a restore has no base, and counts only by its exact token: a number the
+            # restored server gave out again and tidied away proves nothing (Codex's third review).
+            if index == 0 and operation.get("base") == seq and seq <= newest:
+                resolved["base"] = seq
+                break
+            continue
+        if tuple(found) == (name, key, token):
+            resolved["base"] = seq
+            break
+    return resolved
 
 
 def _apply_one(store: Store, connection_id: str, operation: object, now: str, *, parents: bool = False,
@@ -729,6 +782,8 @@ def make_copy(source: Path, target: Path) -> int:
         for name in ("changes", "events", "usage", "usage_totals", "project_paths"):
             copy.execute(f"DELETE FROM {name}")
         copy.execute("DELETE FROM meta WHERE key LIKE 'changes.%' OR key LIKE 'sync.%' OR key LIKE 'server.%'")
+        # History tokens are the server's own (``server.ensure_history_tokens``): a computer never makes them.
+        copy.execute(f"DROP TRIGGER IF EXISTS {HISTORY_TRIGGER}")
         copy.execute("COMMIT")
         copy.execute("VACUUM")
     finally:
@@ -738,7 +793,8 @@ def make_copy(source: Path, target: Path) -> int:
 
 
 def tidy(store: Store, *, now: str) -> None:
-    """Daily housekeeping: keep only each row's newest change and its last delete, and drop old bookkeeping.
+    """Daily housekeeping: keep each row's newest change and its last delete, and 30 days of the
+    changes they superseded (a computer's history witness may name one), and drop old bookkeeping.
 
     Any computer still gets every row changed after the number it asks from
     (``sync.changes_since`` sends each row's newest change only), so dropping
@@ -752,7 +808,9 @@ def tidy(store: Store, *, now: str) -> None:
             "DELETE FROM changes WHERE seq < (SELECT MAX(d.seq) FROM changes d "
             "WHERE d.tbl = changes.tbl AND d.key = changes.key) "
             "AND NOT (op = 'delete' AND seq = (SELECT MAX(d.seq) FROM changes d "
-            "WHERE d.tbl = changes.tbl AND d.key = changes.key AND d.op = 'delete'))",
+            "WHERE d.tbl = changes.tbl AND d.key = changes.key AND d.op = 'delete')) "
+            "AND COALESCE(token_at, at) < ?",
+            (later(now, seconds=-30 * 86400),),
         )
         connection.execute("DELETE FROM server_applied WHERE at < ?", (later(now, seconds=-30 * 86400),))
         connection.execute("DELETE FROM server_conflicts WHERE at < ?", (later(now, seconds=-90 * 86400),))
@@ -775,4 +833,5 @@ def summary(store: Store) -> dict[str, Any]:
         "latest": int(connection.execute("SELECT COALESCE(MAX(seq), 0) FROM changes").fetchone()[0]),
         "columns": {name: list(table.columns) for name, table in SYNCED_TABLES.items()},
         "epoch": store.get_meta(EPOCH_KEY),
+        "history": history_witness(store),
     }

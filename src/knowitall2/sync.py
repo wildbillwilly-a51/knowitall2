@@ -240,7 +240,180 @@ def latest_change(store: Store) -> int:
     return int(store.connection.execute("SELECT COALESCE(MAX(seq), 0) FROM changes").fetchone()[0])
 
 
-def changes_since(store: Store, since: int, *, limit: int = 500) -> dict[str, Any]:
+HISTORY_KEY = "sync.history"
+
+
+def history(store: Store) -> dict[str, Any] | None:
+    raw = store.get_meta(HISTORY_KEY)
+    if raw is None:
+        return None
+    try:
+        value = json.loads(raw)
+        if not valid_history(value):
+            raise ValueError("invalid history witness")
+        return value
+    except (ValueError, TypeError) as exc:
+        raise SyncError("the local server-history witness needs repair; it has been preserved") from exc
+
+
+def valid_history(value: object) -> bool:
+    return (isinstance(value, dict) and isinstance(value.get("seq"), int)
+            and not isinstance(value["seq"], bool) and 0 <= value["seq"] <= 2**62
+            and isinstance(value.get("token"), str)
+            and (value["token"] == "0" if value["seq"] == 0
+                 else re.fullmatch(r"[0-9a-f]{32}", value["token"]) is not None))
+
+
+def history_witness(store: Store) -> dict[str, Any] | None:
+    """The server's newest change number and its token, which a computer keeps and sends back; None for a store
+    without history tokens (only a server has them, ``server.ensure_history_tokens``)."""
+
+    if "token" not in {row[1] for row in store.connection.execute("PRAGMA table_info(changes)")}:
+        return None
+    row = store.connection.execute("SELECT seq, token FROM changes ORDER BY seq DESC LIMIT 1").fetchone()
+    if row is None:
+        return {"seq": 0, "token": "0"}
+    return {"seq": row[0], "token": row[1]} if row[1] is not None else None
+
+
+def history_matches(store: Store, witness: object) -> bool:
+    if witness is None:
+        return True  # first connection or legacy request, with no previous claim
+    if not valid_history(witness):
+        return False
+    if witness["seq"] == 0:
+        return True
+    row = store.connection.execute("SELECT token FROM changes WHERE seq = ?", (witness["seq"],)).fetchone()
+    return row is not None and row[0] == witness["token"]
+
+
+def keep_history(store: Store, witness: dict[str, Any] | None) -> None:
+    """Keep the server's witness, with the cursor it covers (the cursor as it is now, in the same transaction that
+    moves it), so progress an older version here makes without a witness is noticed (``history_uncovered``)."""
+
+    if witness is None:  # legacy server
+        return
+    if not valid_history(witness):
+        raise SyncError("the server returned an invalid history witness")
+    previous = history(store)
+    if previous and (witness["seq"] < previous["seq"] or
+                     (witness["seq"] == previous["seq"] and witness["token"] != previous["token"])):
+        raise SyncError("the server returned inconsistent history; nothing was acknowledged")
+    kept = {"seq": witness["seq"], "token": witness["token"], "cursor": cursor(store)}
+    store.set_meta(HISTORY_KEY, json.dumps(kept, sort_keys=True))
+
+
+# How many of the server's versions of a row a computer keeps, newest first (``sync_seen.lineage``).
+LINEAGE_LIMIT = 8
+_TOKEN = re.compile(r"[0-9a-f]{32}")
+
+
+def valid_lineage(value: object) -> bool:
+    """Each entry [number, token], or [number, token, "delete"] for a version that deleted the row."""
+
+    return (isinstance(value, list) and 0 < len(value) <= LINEAGE_LIMIT and all(
+        isinstance(pair, list) and len(pair) in (2, 3) and isinstance(pair[0], int) and not isinstance(pair[0], bool)
+        and pair[0] > 0 and isinstance(pair[1], str) and _TOKEN.fullmatch(pair[1])
+        and (len(pair) == 2 or pair[2] == "delete") for pair in value))
+
+
+def _lineage(raw: object) -> list[list[Any]]:
+    try:
+        value = json.loads(raw) if isinstance(raw, str) else None
+    except ValueError:
+        return []
+    return value if valid_lineage(value) else []
+
+
+def note_seen(connection: sqlite3.Connection, name: str, key: str, seq: int, token: object, *,
+              sent: bool = False, deleted: bool = False) -> None:
+    """Keep the server's number of the version of a row this computer now holds, and its token, before the
+    versions it was built on, newest first. ``sent``: the version is one sent from here and taken by the server,
+    built on the versions it was sent with (in this history, or kept from the one before a restore). Otherwise it
+    is the server's own (fetched, or kept over the one sent): it follows only what this computer saw of the row in
+    this same history, never the versions of a copy that lost to it (Codex's fourth review). ``deleted``: the
+    version deleted the row, which a delete sent again after a restore passes over to the version it ended. A
+    number lower than the one kept changes nothing."""
+
+    found = connection.execute("SELECT seq, lineage FROM sync_seen WHERE tbl = ? AND key = ?", (name, key)).fetchone()
+    if found is not None and (found[0] > seq or (found[0] == seq and _lineage(found[1]))):
+        # Older, or the same version already noted with its versions (one sent from here, fetched back).
+        return
+    lineage = None
+    if isinstance(token, str) and _TOKEN.fullmatch(token):
+        if found is not None:
+            earlier = _lineage(found[1])
+            if earlier and earlier[0][0] != found[0]:
+                earlier = []   # written by an older version here, which kept the number but not the versions
+        else:
+            earlier = []
+        if deleted and not sent:
+            # A delete fetched from the server ended a version this computer may never have seen (another
+            # computer's later edit): it proves nothing about the versions seen before (fresh Codex review).
+            earlier = []
+        elif found is None:
+            # Not seen in this history yet: a version sent again after a restore descends from the versions it
+            # was sent with, so a second restore of the same backup can still find its base (Codex's third review).
+            # A version fetched keeps them only when it is the very version they start with (the server already
+            # held what was sent); any other is the server's own, and never takes a losing copy's versions.
+            replay = connection.execute("SELECT lineage FROM sync_replay WHERE tbl = ? AND key = ?",
+                                        (name, key)).fetchone()
+            kept = _lineage(replay[0]) if replay is not None else []
+            earlier = kept if sent or (kept and kept[0][:2] == [seq, token]) else []
+        head = [seq, token, "delete"] if deleted else [seq, token]
+        lineage = json.dumps([head, *[pair for pair in earlier if pair[:2] != [seq, token]]][:LINEAGE_LIMIT])
+    connection.execute(
+        "INSERT INTO sync_seen (tbl, key, seq, lineage) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT (tbl, key) DO UPDATE SET seq = excluded.seq, lineage = excluded.lineage",
+        (name, key, seq, lineage))
+    # Seen in this history: what was kept from an earlier one is no longer needed.
+    connection.execute("DELETE FROM sync_replay WHERE tbl = ? AND key = ?", (name, key))
+
+
+def forget_history(store: Store) -> None:
+    """Drop the server's witness, for a server that no longer keeps history (an older version put back). Having
+    had it, fetch everything again from the start, keeping every base: losing it may mean an older volume came
+    back with that version, whose changes after this computer's cursor would otherwise be missed (independent
+    review of F-11). Nothing is sent again."""
+
+    with store.transaction():
+        try:
+            kept = history(store)
+        except SyncError:
+            kept = None
+        if store.get_meta(HISTORY_KEY) is not None:
+            store.connection.execute("DELETE FROM meta WHERE key = ?", (HISTORY_KEY,))
+            if kept is None or kept["seq"] > 0:   # the start of a history (a resend) shows nothing was kept
+                store.set_meta(CURSOR_KEY, "0")
+
+
+def move_cursor(store: Store, value: int) -> None:
+    """Move the fetch cursor and the cursor the witness covers together (inside the caller's transaction or its
+    own), so moving it here is never taken for progress made without the witness."""
+
+    with store.transaction():
+        store.set_meta(CURSOR_KEY, str(int(value)))
+        kept = history(store)
+        if kept is not None:
+            store.set_meta(HISTORY_KEY, json.dumps({**kept, "cursor": int(value)}, sort_keys=True))
+
+
+def history_uncovered(store: Store) -> bool:
+    """Whether this computer moved on in the server's history without its witness: the cursor is not the one the
+    witness covers, or a row is based on a change after it. Only an older version here does that (it syncs without
+    history), and what it fetched or sent may be on a history since put back (F-11, Codex review)."""
+
+    kept = history(store)
+    if kept is None:
+        return False
+    if kept.get("cursor") != cursor(store):
+        return True
+    top = store.connection.execute("SELECT COALESCE(MAX(seq), 0) FROM sync_seen").fetchone()[0]
+    return int(top) > kept["seq"]
+
+
+def changes_since(store: Store, since: int, *, limit: int = 500,
+                  witness: object = None, validate_history: bool = False) -> dict[str, Any]:
     """The rows changed after change ``since``, each once and as it is now, oldest change first.
 
     ``next`` is the number to ask from next time; ``more`` says whether to ask
@@ -250,31 +423,40 @@ def changes_since(store: Store, since: int, *, limit: int = 500) -> dict[str, An
     connection = store.connection
     connection.execute("BEGIN")
     try:
+        if validate_history and (history_witness(store) is None or not history_matches(store, witness)):
+            return {"history_valid": False, "history_tokens": 1}
+        tokens = "c.token" if history_witness(store) is not None else "NULL"
         found = connection.execute(
-            "SELECT c.seq, c.tbl, c.key, c.op FROM changes c WHERE c.seq > ? "
+            f"SELECT c.seq, c.tbl, c.key, c.op, {tokens} FROM changes c WHERE c.seq > ? "
             "AND c.seq = (SELECT MAX(d.seq) FROM changes d WHERE d.tbl = c.tbl AND d.key = c.key) "
             "ORDER BY c.seq LIMIT ?",
             (since, limit + 1),
         ).fetchall()
         more = len(found) > limit
         items: list[dict[str, Any]] = []
-        for seq, name, key, op in found[:limit]:
+        for seq, name, key, op, token in found[:limit]:
             table = SYNCED_TABLES.get(name)
             if table is None:
                 continue
             row = read_row(connection, table, key) if op == "upsert" else None
             item: dict[str, Any] = {"seq": seq, "table": name, "key": key, "op": "upsert" if row else "delete"}
+            if token is not None:
+                item["token"] = token
             if row:
                 item["row"] = row
             items.append(item)
         latest = latest_change(store)
+        confirmed = history_witness(store)
     finally:
         connection.execute("COMMIT")
     if more:
         next_seq = int(found[limit - 1][0])
     else:
         next_seq = max(since, latest)
-    return {"changes": items, "next": next_seq, "latest": latest, "more": more}
+    page = {"changes": items, "next": next_seq, "latest": latest, "more": more}
+    if confirmed is not None:
+        page.update(history_tokens=1, history_valid=True, history=confirmed)
+    return page
 
 
 # A memory's use counts change with every recall; a change to them alone is not news from the server.
@@ -282,7 +464,8 @@ _USE_COUNTS = frozenset({"recall_count", "last_used_at"})
 
 
 def apply_pulled(store: Store, changes: Sequence[dict[str, Any]], *, cursor: int | None = None,
-                 hold: list[int] | None = None, set_aside: Sequence[dict[str, Any]] | None = None) -> int:
+                 hold: list[int] | None = None, set_aside: Sequence[dict[str, Any]] | None = None,
+                 history: dict[str, Any] | None = None) -> int:
     """Apply changes that came from the server to this computer's copy, without noting them as its own.
 
     Returns how many rows here changed (use counts aside). A row with a
@@ -351,13 +534,11 @@ def apply_pulled(store: Store, changes: Sequence[dict[str, Any]], *, cursor: int
                     changed += 1
             seq = item.get("seq")
             if isinstance(seq, int) and not isinstance(seq, bool):
-                connection.execute(
-                    "INSERT INTO sync_seen (tbl, key, seq) VALUES (?, ?, ?) "
-                    "ON CONFLICT (tbl, key) DO UPDATE SET seq = MAX(sync_seen.seq, excluded.seq)",
-                    (table.name, key, seq),
-                )
+                note_seen(connection, table.name, key, seq, item.get("token"), sent=item.get("sent") is True,
+                          deleted=item.get("op") == "delete")
         if cursor is not None:
             store.set_meta(CURSOR_KEY, str(int(min([cursor, *hold]))))
+        keep_history(store, history)
         if set_aside is not None:
             keep_set_aside(store, set_aside)
         connection.execute("DELETE FROM meta WHERE key = ?", (APPLYING_KEY,))
@@ -388,6 +569,14 @@ def successor_of(table: SyncedTable, row: dict[str, Any]) -> str | None:
 
     successor = row.get("superseded_by") if table.name == "records" and row.get("status") == "superseded" else None
     return successor if isinstance(successor, str) and successor else None
+
+
+def successor_present(store: Store, row: dict[str, Any]) -> bool:
+    """Whether the memory that replaces this one (a memory row) is here, so it can be sent."""
+
+    successor = successor_of(SYNCED_TABLES["records"], row)
+    return successor is not None and store.connection.execute(
+        "SELECT 1 FROM records WHERE id = ?", (successor,)).fetchone() is not None
 
 
 def depends_on(table: SyncedTable, row: dict[str, Any]) -> list[tuple[str, str]]:
@@ -630,7 +819,7 @@ def resolve_rejection(store: Store, identifier: str, *, retry: bool = False) -> 
             items = [old for old in items if old not in requeued]
         else:
             # Dismiss means keep the server's version. Re-fetch it even if our pull cursor passed it.
-            store.set_meta(CURSOR_KEY, "0")
+            move_cursor(store, 0)
         store.set_meta(REJECTIONS_KEY, json.dumps([old for old in items if old["id"] != identifier]))
 
 
@@ -659,8 +848,9 @@ def note_all(store: Store, name: str) -> None:
 
     table = table_for(name)
     store.connection.execute(
-        f"INSERT INTO changes (tbl, key, op) SELECT ?, {table.key}, 'upsert' FROM {table.name} ORDER BY rowid",
-        (table.name,),
+        f"INSERT INTO changes (tbl, key, op) SELECT ?, t.{table.key}, 'upsert' FROM {table.name} t "
+        f"WHERE NOT EXISTS (SELECT 1 FROM changes c WHERE c.tbl = ? AND c.key = t.{table.key}) ORDER BY t.rowid",
+        (table.name, table.name),
     )
 
 
@@ -672,6 +862,15 @@ def server_went_back(store: Store, hello: dict[str, Any]) -> bool:
     names its epoch says so when the epoch differs from the one kept here.
     """
 
+    kept_history = history(store)
+    if hello.get("history_valid") is False:
+        return True
+    if hello.get("history_tokens") == 1 and history_uncovered(store):
+        return True
+    previously_seen = (cursor(store) > 0 or store.get_meta(EPOCH_KEY) is not None or
+                       store.connection.execute("SELECT 1 FROM sync_seen LIMIT 1").fetchone() is not None)
+    if hello.get("history_tokens") == 1 and kept_history is None and previously_seen:
+        return True  # upgrade: never adopt an unverified positive cursor
     latest = hello.get("latest")
     if isinstance(latest, int) and not isinstance(latest, bool) and cursor(store) > latest:
         return True
@@ -686,7 +885,7 @@ def keep_epoch(store: Store, hello: dict[str, Any]) -> None:
             store.set_meta(EPOCH_KEY, epoch)
 
 
-def send_everything_again(store: Store) -> None:
+def send_everything_again(store: Store, *, forget_before: str | None = None) -> None:
     """After the server's memory went back: fetch from the start, and note every shared row to be sent again.
 
     The server keeps one copy of a row it already has exactly, settles a
@@ -695,12 +894,67 @@ def send_everything_again(store: Store) -> None:
     longer holds, so nothing sent is based on them.
     """
 
+    connection = store.connection
     with store.transaction():
-        store.connection.execute("DELETE FROM sync_seen")
+        if forget_before is not None:   # waits and settlements past their time go before the waits are reopened
+            forget_settled(store, before=forget_before)
+        refused = {(item["table"], item["key"]) for item in rejections(store)}
+        start = latest_change(store)
+        # The server's versions each row here is built on go with it (``sync_replay``): the server honours the
+        # newest one it still has, so a change it had accepted on a version it still holds keeps its place, such
+        # as an agent bringing back a memory that had run out (Codex's second review of F-11).
+        connection.execute("INSERT OR REPLACE INTO sync_replay (tbl, key, lineage) "
+                           "SELECT tbl, key, lineage FROM sync_seen WHERE lineage IS NOT NULL")
+        # A deleted row (only receipts are deleted) is sent again as a delete, on the version it ended.
+        for name, table in SYNCED_TABLES.items():
+            if table.deletable:
+                connection.execute(
+                    f"INSERT INTO changes (tbl, key, op) SELECT s.tbl, s.key, 'delete' FROM sync_seen s "
+                    f"WHERE s.tbl = ? AND NOT EXISTS (SELECT 1 FROM {table.name} t WHERE t.{table.key} = s.key) "
+                    f"AND NOT EXISTS (SELECT 1 FROM changes c WHERE c.tbl = s.tbl AND c.key = s.key)", (name,))
+        connection.execute("DELETE FROM sync_seen")
         store.set_meta(CURSOR_KEY, "0")
-        store.set_meta(SET_ASIDE_KEY, "[]")  # fetched again from the start
+        # The start of a history, which any server's history matches: the next round does not take the missing
+        # witness for a first contact and send everything again (independent review of F-11).
+        store.set_meta(HISTORY_KEY, json.dumps({"seq": 0, "token": "0", "cursor": 0}, sort_keys=True))
+        # Rows fetched but not yet applied here stay set aside: the server may no longer have them, and fetching
+        # from the start finds again those it has; their numbers belong to the history before, so they go.
+        entries = set_aside(store)
+        for entry in entries:
+            entry["change"].pop("seq", None)
+            entry["change"].pop("token", None)
+        store.set_meta(SET_ASIDE_KEY, json.dumps(entries, ensure_ascii=False))
+        # How the server settled each change belongs to the history that settled it: a change waiting for one
+        # waits for it to be sent again and settled now.
+        connection.execute("DELETE FROM change_settled")
+        # A wait met before stays met if its prerequisite, sent again, is taken by the server, even saying more
+        # than it did then (this computer's own later edit, which the server had taken too); it is set aside only
+        # if the server keeps another version or refuses it (independent review of F-11).
+        connection.execute("UPDATE change_after SET met = 2 WHERE met = 1")
         for name in SYNCED_TABLES:  # parents first
             note_all(store, name)
+        # A refused row stays with the refusals, with what it waits for, until it is resolved: sent again now it
+        # would go without its prerequisites.
+        for table, key in refused:
+            connection.execute("DELETE FROM changes WHERE tbl = ? AND key = ? AND seq > ?", (table, key, start))
+        # A memory retired here and still to go (sent again, or retired since the last sync) goes after the memory
+        # that replaces it: rows are noted oldest first, and a retirement made before the resend kept its earlier
+        # change, so the replacement trigger did not see the replacement's change. The server then checks it
+        # against the replacement as sent again (independent review of F-11).
+        connection.execute(
+            "INSERT OR IGNORE INTO change_after (tbl, key, seq, dep_tbl, dep_key, dep_seq, dep_material, kind) "
+            "SELECT 'records', r.id, (SELECT MAX(c.seq) FROM changes c WHERE c.tbl = 'records' AND c.key = r.id), "
+            "'records', r.superseded_by, "
+            "(SELECT MAX(c.seq) FROM changes c WHERE c.tbl = 'records' AND c.key = r.superseded_by), "
+            "(SELECT json_array(b.status, b.superseded_by, b.retired_reason, b.text, b.kind, b.verification, b.scope, "
+            "b.project_id) FROM records b WHERE b.id = r.superseded_by), 'replacement' "
+            "FROM records r WHERE r.status = 'superseded' AND r.superseded_by IS NOT NULL "
+            "AND EXISTS (SELECT 1 FROM changes c WHERE c.tbl = 'records' AND c.key = r.id) "
+            "AND EXISTS (SELECT 1 FROM changes c WHERE c.tbl = 'records' AND c.key = r.superseded_by)")
+        # A maintenance turn's writes sent again count as unsettled until they are settled now; a write that is
+        # not sent again (refused) keeps how it settled, so the turn can still finish.
+        connection.execute("UPDATE turn_writes SET outcome = NULL WHERE EXISTS (SELECT 1 FROM changes c "
+                           "WHERE c.tbl = turn_writes.tbl AND c.key = turn_writes.key)")
 
 
 def note_parents(store: Store, table: SyncedTable, row: dict[str, Any]) -> None:
@@ -757,9 +1011,10 @@ def pending_operations(
     prefix = source_id(store)
     left_out = json.dumps([f"{name}/{key}" for name, key in skip])
     operations = []
-    for name, key, through, base in connection.execute(
-        "SELECT c.tbl, c.key, MAX(c.seq), s.seq FROM changes c "
+    for name, key, through, base, seen_lineage, replay_lineage in connection.execute(
+        "SELECT c.tbl, c.key, MAX(c.seq), s.seq, s.lineage, r.lineage FROM changes c "
         "LEFT JOIN sync_seen s ON s.tbl = c.tbl AND s.key = c.key "
+        "LEFT JOIN sync_replay r ON r.tbl = c.tbl AND r.key = c.key "
         "WHERE c.tbl || '/' || c.key NOT IN (SELECT value FROM json_each(?)) "
         "GROUP BY c.tbl, c.key ORDER BY MIN(c.seq) LIMIT ?", (left_out, limit),
     ).fetchall():
@@ -774,6 +1029,11 @@ def pending_operations(
         }
         if base is not None:
             operation["base"] = int(base)
+        # The server's versions this copy is built on, for a server whose history was put back (F-11): this
+        # history's when it has seen the row, else what was kept from the history before.
+        lineage = _lineage(seen_lineage) if base is not None else _lineage(replay_lineage)
+        if lineage and (base is None or lineage[0][0] == base):
+            operation["lineage"] = lineage
         if row:
             operation["row"] = row
         operations.append(operation)
@@ -790,6 +1050,24 @@ def _operation_id(connection: sqlite3.Connection, prefix: str, table: SyncedTabl
     row = read_row(connection, table, key)
     digest = hashlib.sha256(json.dumps(row, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:10]
     return f"{prefix}-{through}-{digest}"
+
+
+def drop_met_after(store: Store, operations: Sequence[dict[str, Any]]) -> None:
+    """Take ``after`` off an operation whose replacement wait is met (or gone) now that the waits were weighed
+    (``unmet_dependencies``): the server already holds what it waited for, and a later, unrelated change of the
+    replacement must not be named in its place (Codex's third review of F-11)."""
+
+    connection = store.connection
+    records = SYNCED_TABLES["records"]
+    for operation in operations:
+        if "after" not in operation:
+            continue
+        successor = successor_of(records, operation.get("row") or {})
+        if successor is None or connection.execute(
+                "SELECT 1 FROM change_after WHERE tbl = 'records' AND key = ? AND seq <= ? AND dep_tbl = 'records' "
+                "AND dep_key = ? AND kind = 'replacement' AND met IN (0, 2)",
+                (operation["key"], operation["through"], successor)).fetchone() is None:
+            del operation["after"]
 
 
 def _replacements_after_theirs(connection: sqlite3.Connection, prefix: str,
@@ -812,7 +1090,7 @@ def _replacements_after_theirs(connection: sqlite3.Connection, prefix: str,
         # not refuse the retirement (Codex check, 2026-12-05).
         waited = connection.execute(
             "SELECT 1 FROM change_after WHERE tbl = 'records' AND key = ? AND seq <= ? AND dep_tbl = 'records' "
-            "AND dep_key = ? AND kind = 'replacement'", (operation["key"], operation["through"], successor)
+            "AND dep_key = ? AND kind = 'replacement' AND met IN (0, 2)", (operation["key"], operation["through"], successor)
         ).fetchone()
         after = _operation_id(connection, prefix, records, successor) if waited else None
         if after is None:
@@ -853,6 +1131,11 @@ def capture_turn_writes(store: Store) -> str:
     def depend_within(start: int) -> None:
         # What else the turn wrote with a memory's change in one transaction (a review's receipt, a recheck it
         # deleted) waits for that change: published without it, it would tell the next holder the work was done.
+        # A row written again here waits for this transaction's changes, not for those an earlier write of it did.
+        connection.execute(
+            "DELETE FROM change_after WHERE kind = 'exact' AND EXISTS (SELECT 1 FROM turn_writes d WHERE d.turn = ? "
+            "AND d.seq > ? AND d.tbl != 'records' AND d.tbl = change_after.tbl AND d.key = change_after.key "
+            "AND change_after.seq < d.seq)", (turn, start))
         connection.execute(
             "INSERT OR IGNORE INTO change_after (tbl, key, seq, dep_tbl, dep_key, dep_seq, dep_material) "
             "SELECT d.tbl, d.key, d.seq, 'records', r.key, r.seq, r.material FROM turn_writes d JOIN turn_writes r "
@@ -902,6 +1185,13 @@ def settle_turn_writes(store: Store, operation: dict[str, Any], outcome: str,
             if operation["table"] == "records" and isinstance(row, dict) else None)
     connection.execute("INSERT OR REPLACE INTO change_settled (tbl, key, through, outcome, material) "
                        "VALUES (?, ?, ?, ?, ?)", (operation["table"], operation["key"], through, outcome, sent))
+    if outcome == "accepted" and sent is not None:
+        # The server took this computer's version of a memory others here were replaced by: what they are checked
+        # against on the server is now these words. The check is for another computer changing the replacement,
+        # not this one; after a backup from before a retirement is put back, the retirement goes against them
+        # (independent review of F-11).
+        connection.execute("UPDATE retired_into SET content = ? WHERE successor = ?",
+                           (json.dumps(_content(sent)), operation["key"]))
     turns = outcome
     if outcome == "accepted" and operation["table"] == "records" and isinstance(row, dict):
         # The version sent is the row as it was at the sync: a later change made here (the user restoring it in
@@ -921,8 +1211,15 @@ def settle_turn_writes(store: Store, operation: dict[str, Any], outcome: str,
     connection.execute(
         "UPDATE turn_writes SET outcome = ? WHERE tbl = ? AND key = ? AND seq <= ? AND outcome IS NULL",
         (turns, operation["table"], operation["key"], through))
-    connection.execute("DELETE FROM change_after WHERE tbl = ? AND key = ? AND seq <= ?",
-                       (operation["table"], operation["key"], through))
+    if outcome == "refused":   # set aside, with its waits kept in the refusal (``quarantine``)
+        connection.execute("DELETE FROM change_after WHERE tbl = ? AND key = ? AND seq <= ?",
+                           (operation["table"], operation["key"], through))
+    else:
+        # Settled: its waits stay, met, while it could be sent again after the server's history is put back
+        # (``send_everything_again`` makes them waited for again; ``forget_settled`` lets them go with the
+        # settlement), so a receipt replayed then still waits for its edit (Codex's third review of F-11).
+        connection.execute("UPDATE change_after SET met = 1 WHERE tbl = ? AND key = ? AND seq <= ?",
+                           (operation["table"], operation["key"], through))
 
 
 def forget_settled(store: Store, *, before: str) -> None:
@@ -935,6 +1232,10 @@ def forget_settled(store: Store, *, before: str) -> None:
             if isinstance(needed, list) and len(needed) >= 2:
                 named.add(f"{needed[0]}/{needed[1]}")
     named = sorted(named)
+    # A met wait goes once its own row's settlement is old: a restore older than that replays it without it.
+    store.connection.execute(
+        "DELETE FROM change_after WHERE met = 1 AND EXISTS (SELECT 1 FROM change_settled s WHERE s.tbl = "
+        "change_after.tbl AND s.key = change_after.key AND s.through >= change_after.seq AND s.at < ?)", (before,))
     store.connection.execute(
         "DELETE FROM change_settled WHERE at < ? AND NOT EXISTS (SELECT 1 FROM change_after a "
         "WHERE a.dep_tbl = change_settled.tbl AND a.dep_key = change_settled.key) "
@@ -981,15 +1282,31 @@ def unmet_dependencies(store: Store, operations: Sequence[dict[str, Any]]
         if not isinstance(through, int):
             continue
         waits = connection.execute(
-            "SELECT seq, dep_tbl, dep_key, dep_seq, dep_material, kind FROM change_after WHERE tbl = ? AND key = ? "
-            "AND seq <= ?", (operation["table"], operation["key"], through)).fetchall()
+            "SELECT seq, dep_tbl, dep_key, dep_seq, dep_material, kind, met FROM change_after WHERE tbl = ? "
+            "AND key = ? AND seq <= ? AND met IN (0, 2)", (operation["table"], operation["key"], through)).fetchall()
         verdict = None
-        for seq, dep_tbl, dep_key, dep_seq, dep_material, kind in waits:
+        row = operation.get("row") if isinstance(operation.get("row"), dict) else {}
+        for seq, dep_tbl, dep_key, dep_seq, dep_material, kind, reopened in waits:
+            if kind == "replacement" and not (row.get("status") == "superseded" and row.get("superseded_by") == dep_key):
+                # Its version no longer is replaced by that memory (brought back, or replaced by another): the
+                # wait belonged to the version that made it (Codex's second review of F-11).
+                connection.execute("DELETE FROM change_after WHERE tbl = ? AND key = ? AND seq = ? AND dep_tbl = ? "
+                                   "AND dep_key = ?", (operation["table"], operation["key"], seq, dep_tbl, dep_key))
+                continue
             settled = connection.execute(
                 "SELECT outcome, material FROM change_settled WHERE tbl = ? AND key = ? AND through >= ? "
                 "ORDER BY through", (dep_tbl, dep_key, dep_seq)).fetchall()
             found = settled[0] if settled else None
-            if found is not None and kind == "replacement" and _content(dep_material) is not None:
+            if found is not None and reopened == 2:
+                # Met before the server's history was put back: met again if any version of it sent again was
+                # taken, and for a replacement also if the server holds the same words; otherwise set aside.
+                accepted = [material for outcome, material in settled if outcome == "accepted"]
+                taken = bool(accepted) or (
+                    kind == "replacement" and _content(dep_material) is not None and any(
+                        outcome != "refused" and _content(material) == _content(dep_material)
+                        for outcome, material in settled))
+                found = ("accepted", None) if taken else (found[0] if found[0] != "accepted" else "overridden", None)
+            elif found is not None and kind == "replacement" and _content(dep_material) is not None:
                 # A memory replaced by it needs what it said there in use, however the server holds it (folded
                 # into the same memory saved elsewhere, a newer version saying the same): met when a version the
                 # server took or kept says it; the server checks the chain (Codex check, 2026-12-05).
@@ -1006,14 +1323,20 @@ def unmet_dependencies(store: Store, operations: Sequence[dict[str, Any]]
                         for outcome, material in settled[1:]):
                     found = ("accepted", None)
             if found is None and connection.execute(
-                    "SELECT 1 FROM changes WHERE tbl = ? AND key = ? AND seq <= ?", (dep_tbl, dep_key, dep_seq)
-                    ).fetchone() is not None:
+                    "SELECT 1 FROM changes WHERE tbl = ? AND key = ?", (dep_tbl, dep_key)).fetchone() is not None:
+                # Not settled, and a change of it is still to go: the one waited for, or a later one carrying it
+                # (all of a row's changes go as one), such as everything sent again after the server's history
+                # was put back, when the earlier settlements no longer count.
                 verdict = verdict or ("held", None)
                 continue
             outcome = found[0] if found else ("refused" if (dep_tbl, dep_key) in refused else "accepted")
             if outcome == "accepted":
-                connection.execute("DELETE FROM change_after WHERE tbl = ? AND key = ? AND seq = ? AND dep_tbl = ? "
-                                   "AND dep_key = ?", (operation["table"], operation["key"], seq, dep_tbl, dep_key))
+                # Met: marked, and kept until this change is settled (``settle_turn_writes``), so a history put
+                # back before then makes it waited for again (``send_everything_again``); while met it neither
+                # holds this change nor names a later change of its prerequisite for the server (F-11 reviews).
+                connection.execute("UPDATE change_after SET met = 1 WHERE tbl = ? AND key = ? AND seq = ? "
+                                   "AND dep_tbl = ? AND dep_key = ?",
+                                   (operation["table"], operation["key"], seq, dep_tbl, dep_key))
             else:
                 verdict = ("blocked", (dep_tbl, dep_key, dep_seq))
                 break
@@ -1043,7 +1366,7 @@ def forget_turn_writes(store: Store, turn: str) -> None:
 
 
 def acknowledge(
-    store: Store, operations: Sequence[dict[str, Any]], *, seen: Sequence[tuple[str, str, int]] = (),
+    store: Store, operations: Sequence[dict[str, Any]], *, seen: Sequence[tuple[Any, ...]] = (),
 ) -> None:
     """Forget the local changes the server accepted (or settled) in these operations.
 
@@ -1058,9 +1381,6 @@ def acknowledge(
                 "DELETE FROM changes WHERE tbl = ? AND key = ? AND seq <= ?",
                 (operation["table"], operation["key"], operation["through"]),
             )
-        for name, key, seq in seen:
-            store.connection.execute(
-                "INSERT INTO sync_seen (tbl, key, seq) VALUES (?, ?, ?) "
-                "ON CONFLICT (tbl, key) DO UPDATE SET seq = MAX(sync_seen.seq, excluded.seq)",
-                (name, key, seq),
-            )
+        for name, key, seq, *more in seen:
+            note_seen(store.connection, name, key, seq, more[0] if more else None, sent=True,
+                      deleted=len(more) > 1 and more[1] == "delete")

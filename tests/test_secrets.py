@@ -328,6 +328,11 @@ REFERENCES = [
     "reasons = {'secret': 'it contained a password or key'}",
     "await api('POST', 'setup', { new_password: data.password });",
     "password: process.env.DB_PASSWORD",
+    # Restore detection's history tokens: computed or looked up, never written down.
+    "\"UPDATE changes SET token = lower(hex(randomblob(16))), token_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') \"",
+    'connection.execute("UPDATE changes SET token = lower(hex(randomblob(16))) WHERE token IS NULL")',
+    'return {"seq": int(query["witness_seq"][0]), "token": query["witness_token"][0]}',
+    'return {"seq": row[0], "token": row[1]} if row[1] is not None else None',
     'environment = {"PGPASSWORD": password} if password else {}; run(f"PGPASSWORD={password} psql")',
     'url = f"postgres://app:{password}@db/app"',
     "DB_PASSWORD = os.environ['DB_PASSWORD']",
@@ -521,6 +526,22 @@ class SecretDetectionTests(unittest.TestCase):
         for sample in REFERENCES:
             with self.subTest(sample):
                 self.assertFalse(contains_secret(sample), find_secrets(sample))
+
+    def test_values_shaped_like_code_lookups_are_still_secrets(self) -> None:
+        for sample in ("password = Summer2024[1]", "api_token = AbCd(1234)EfGh5678",
+                       "token = Xk9qLm2Pw7[secret]", "password: hunter2(x y)",
+                       # Review of 3050619: shapes the first version let through.
+                       "password = Welcome[123]!", "password = QWERTY[1234]", "password = Secret[2024]",
+                       "password = MyDog[2019]", "password = MyDog[19]", "password = Welcome[12]!",
+                       "api_key = sk(live(9f8a7b6c5d4e3f2a1b0c))", "password = x(Zq8#mL2$vT9)(1)",
+                       "token = ghp_(abcDEF123456)(x)", "password = Tr0ub4dor(&amp;3)(x)",
+                       "password = Pa(ss(w0rd))",
+                       # Second review: a literal inside a call or a lookup.
+                       "password = strip(str('Winter2025'))", "password = encode(lower('Hunter2-Pass.99'))",
+                       "secret = upper(text('Correct.Horse.Battery.Staple'))",
+                       'password = row["Zq8mL2vT9xK4"][1]'):
+            with self.subTest(sample):
+                self.assertTrue(contains_secret(sample), sample)
 
     def test_redacted_text_is_clean_and_redacting_again_changes_nothing(self) -> None:
         # Learning quotes redacted text as evidence, which is checked for secrets again.

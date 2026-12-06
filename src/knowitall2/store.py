@@ -244,6 +244,12 @@ CREATE TABLE IF NOT EXISTS retired_into (
     successor TEXT NOT NULL,
     content TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS sync_replay (
+    tbl TEXT NOT NULL,
+    key TEXT NOT NULL,
+    lineage TEXT NOT NULL,
+    PRIMARY KEY (tbl, key)
+);
 """
 
 
@@ -426,8 +432,12 @@ END;""",
 _LOCAL_SYNC_COLUMNS = {
     "turn_writes": {"material": "TEXT"},
     "change_after": {"dep_material": "TEXT",
-                     "kind": "TEXT NOT NULL DEFAULT 'exact' CHECK (kind IN ('exact', 'replacement'))"},
+                     "kind": "TEXT NOT NULL DEFAULT 'exact' CHECK (kind IN ('exact', 'replacement'))",
+                     "met": "INTEGER NOT NULL DEFAULT 0"},
     "change_settled": {"material": "TEXT"},
+    # The server's versions of the row this computer's copy is built on, newest first, each [number, token]
+    # (F-11): after the server's history is put back, it finds the newest one it still has.
+    "sync_seen": {"lineage": "TEXT"},
 }
 
 
