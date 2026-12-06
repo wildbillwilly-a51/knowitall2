@@ -1,62 +1,46 @@
-/* Colors are checked for contrast: body and secondary text at least 4.5:1 on their backgrounds, in both themes. */
+/* After Hours: the skin of the Home Remote (its ".after-hours" style), adapted:
+   dark glass on deep indigo, a copper accent with black text on it, 3 px corners, borderless controls with a soft
+   gradient, and a copper glow for what is on or just happened. One look in every system theme, as on the remote.
+   Text colors are checked for at least 4.5:1 contrast on the surfaces they sit on. */
 :root {
-  --bg: #f4f5fa;
-  --surface: #ffffff;
-  --surface-2: #eef0f6;
-  --border: #dde0ea;
-  --text: #171a2b;
-  --muted: #4f566b;
-  --faint: #626a7d;
-  --accent: #4a4fd0;
-  --accent-soft: #e7e7fc;
-  --accent-text: #3a3fb8;
-  --on-accent: #ffffff;
-  --ok: #1b7a44;
-  --ok-soft: #e2f3e8;
-  --warn: #8f5300;
-  --warn-soft: #fbefd9;
-  --bad: #b3302a;
-  --bad-soft: #fbe6e4;
-  --teal: #0f7a82;
-  --teal-soft: #dcf2f3;
-  --agents: #2459b8;   --agents-soft: #e1eafa;
-  --learns: #6d32d6;   --learns-soft: #efe7fd;
-  --remembers: #0d7a70; --remembers-soft: #daf2ef;
-  --helps: #26773a;    --helps-soft: #e0f2e3;
-  --shadow: 0 1px 2px rgba(20, 24, 45, 0.05), 0 2px 10px rgba(20, 24, 45, 0.04);
-  --radius: 12px;
+  --page: #111422;
+  --bg: var(--page);
+  --surface: #1d2135;
+  --edge: #505170;
+  --glow: #303159;
+  --surface-2: color-mix(in srgb, white 4%, var(--surface));
+  --border: color-mix(in srgb, var(--edge) 80%, transparent);
+  --text: #f4f0ff;
+  --muted: #bab8d0;
+  --faint: #9f9db9;
+  --accent: #efa355;
+  --accent-soft: color-mix(in srgb, var(--accent) 22%, var(--surface));
+  --accent-text: #efa355;
+  --on-accent: #000;
+  --ok: #7fd99a;
+  --ok-soft: color-mix(in srgb, var(--ok) 18%, var(--surface));
+  --warn: #f2c067;
+  --warn-soft: color-mix(in srgb, var(--warn) 18%, var(--surface));
+  --bad: #ff9191;
+  --bad-soft: color-mix(in srgb, var(--bad) 18%, var(--surface));
+  --teal: #6fd6c8;
+  --teal-soft: color-mix(in srgb, var(--teal) 18%, var(--surface));
+  /* The four stages: cool blue for agents, lavender for learning, teal for memory, and copper, the remote's own
+     accent, for the moment an agent gets help. */
+  --agents: #95c8f5;   --agents-soft: color-mix(in srgb, var(--agents) 18%, var(--surface));
+  --learns: #c4a6ff;   --learns-soft: color-mix(in srgb, var(--learns) 18%, var(--surface));
+  --remembers: #6fd6c8; --remembers-soft: color-mix(in srgb, var(--remembers) 18%, var(--surface));
+  --helps: #efa355;    --helps-soft: color-mix(in srgb, var(--helps) 22%, var(--surface));
+  --shadow: none;
+  --radius: 3px;
+  --button-fill: linear-gradient(155deg, color-mix(in srgb, white 7%, var(--surface)), var(--surface));
+  --pad-border: color-mix(in srgb, var(--accent) 38%, var(--edge));
+  --pad-fill: radial-gradient(ellipse at 50% 0, color-mix(in srgb, var(--accent) 12%, var(--surface)), var(--surface) 78%);
+  --pad-shadow: inset 0 0 20px color-mix(in srgb, var(--accent) 12%, transparent);
+  --pad-texture: radial-gradient(circle, color-mix(in srgb, var(--pad-border) 55%, transparent) 1px, transparent 1.35px) 0 0 / 12px 12px;
+  --glow-on: 0 0 0 1px var(--accent), 0 0 10px color-mix(in srgb, var(--accent) 52%, transparent);
   --mono: ui-monospace, "Cascadia Mono", "Cascadia Code", Consolas, "DejaVu Sans Mono", monospace;
-  color-scheme: light;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0f1220;
-    --surface: #171b2b;
-    --surface-2: #1f2437;
-    --border: #2c3249;
-    --text: #e8eaf3;
-    --muted: #aeb4cb;
-    --faint: #959cb4;
-    --accent: #8f8cff;
-    --accent-soft: #29285a;
-    --accent-text: #b9b7ff;
-    --on-accent: #12132b;
-    --ok: #63cf8f;
-    --ok-soft: #173325;
-    --warn: #efb45c;
-    --warn-soft: #3a2c15;
-    --bad: #ff8d84;
-    --bad-soft: #3e1d1c;
-    --teal: #55c9d2;
-    --teal-soft: #13343a;
-    --agents: #7aabff;   --agents-soft: #1b2a47;
-    --learns: #bc9bff;   --learns-soft: #2c2249;
-    --remembers: #55d3c4; --remembers-soft: #123432;
-    --helps: #74d382;    --helps-soft: #17331c;
-    --shadow: none;
-    color-scheme: dark;
-  }
+  color-scheme: dark;
 }
 
 * { box-sizing: border-box; }
@@ -468,6 +452,71 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .locked { max-width: 520px; margin: 12vh auto; text-align: center; }
 .locked img { margin-bottom: 14px; }
 .locked p { color: var(--muted); margin-top: 8px; }
+
+/* After Hours: the remote's surfaces, controls and glow */
+
+html { background: var(--page); }
+body { background: radial-gradient(ellipse at 55% 0, var(--glow), transparent 59%) fixed, var(--page); }
+h1 { font-weight: 680; letter-spacing: -0.035em; }
+h2 { font-weight: 700; }
+
+.sidebar { background: color-mix(in srgb, var(--surface) 82%, transparent); border-right-color: var(--border); }
+.nav a { border-radius: var(--radius); }
+.nav a[aria-current="page"] { background: var(--accent-soft); color: var(--text); box-shadow: inset 3px 0 0 var(--accent); }
+.nav a[aria-current="page"] svg { color: var(--accent); }
+.count { border-radius: var(--radius); }
+
+.card, .stage, .system-card, .attn-item, .all-clear, .status, .search, .input, .tabs, .details-box, .notice,
+.funnel .step, .skeleton i, .toast, .card.inner, .quote, .ev .icon, .stage .icon { border-radius: var(--radius); }
+.card { background: color-mix(in srgb, var(--surface) 88%, transparent); }
+.chip { border-radius: var(--radius); }
+
+.btn { background: var(--button-fill); border: 0; border-radius: var(--radius); }
+.btn:hover:not(:disabled) { background: var(--accent-soft); }
+.btn.primary { background: var(--accent); color: var(--on-accent); font-weight: 700; }
+.btn.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 91%, white); filter: none; }
+.btn.primary:focus-visible { outline-color: var(--text); }
+.btn.quiet { border: 1px dashed var(--border); }
+.btn[aria-pressed="true"] { background: var(--accent-soft); }
+.tabs button[aria-selected="true"], .tabs [aria-current="page"] { background: var(--accent-soft); color: var(--text); box-shadow: none; }
+.input, .search { background: color-mix(in srgb, black 18%, var(--surface)); border-color: var(--border); }
+.switch input { background: var(--edge); }
+.switch input::after { background: var(--text); }
+.switch input:checked::after { background: var(--on-accent); }
+
+/* The day's loop sits on the remote's pad: a copper-lit panel with its dotted texture. */
+.flow-card { position: relative; isolation: isolate; background: var(--pad-fill); border-color: var(--pad-border); box-shadow: var(--pad-shadow); }
+.flow-card::before {
+  content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none; border-radius: inherit;
+  background: var(--pad-texture); opacity: 0.41;
+  -webkit-mask: radial-gradient(ellipse, transparent 13%, #000); mask: radial-gradient(ellipse, transparent 13%, #000);
+}
+.stage { background: var(--button-fill); border-color: transparent; }
+.stage.flash { border-color: var(--c); box-shadow: 0 0 0 1px var(--c), 0 0 14px color-mix(in srgb, var(--c) 55%, transparent); }
+.stage .big { font-weight: 680; letter-spacing: -0.035em; }
+.packet { box-shadow: 0 0 8px currentColor; }
+.packet.helps { background: var(--helps); color: var(--helps); }
+.packet.learns { color: var(--learns); }
+.packet.remembers { color: var(--remembers); }
+
+/* What is on, connected or just learned glows, like a light that is on. */
+.status .dot, .connection.online .dot { box-shadow: 0 0 7px var(--ok); }
+.all-clear .ok-icon { box-shadow: 0 0 10px color-mix(in srgb, var(--ok) 45%, transparent); }
+.chip.learns, .chip.helps { text-shadow: 0 0 7px color-mix(in srgb, currentColor 45%, transparent); }
+.ev.new { animation: glowin 1.6s ease-out; }
+@keyframes glowin { from { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); } to { background: transparent; box-shadow: none; } }
+.attn-item .stripe { background: var(--accent); }
+.attn-item.bad .stripe { background: var(--bad); }
+.system-card:hover, a.tile:hover { border-color: var(--pad-border); box-shadow: var(--glow-on); }
+
+.chart .added { fill: var(--learns); }
+.chart .helped { fill: var(--helps); }
+.legend .added::before { background: var(--learns); }
+.legend .helped::before { background: var(--helps); }
+.bar > span { background: var(--accent); box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 50%, transparent); }
+
+.toast { background: var(--text); color: var(--page); font-weight: 600; }
+.skip { background: var(--surface); }
 
 /* Narrower windows */
 

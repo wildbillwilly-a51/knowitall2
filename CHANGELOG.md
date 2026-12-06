@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.13.2 (2026-12-05)
+
+Only the computers change; the server stays as it is.
+
+- **The app wears the Home Remote's After Hours skin**: dark glass on deep
+  indigo, a copper accent with black text on it, square 3 px corners,
+  borderless controls with a soft gradient, the day's loop on a copper-lit
+  panel with the remote's dotted texture, and a copper glow for what is on
+  or just happened. It is one look in every system theme, as on the remote;
+  text keeps at least 4.5:1 contrast.
+
 ## 0.13.1 (2026-12-05)
 
 Only the computers change; the server stays as it is.
