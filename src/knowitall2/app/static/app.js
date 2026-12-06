@@ -1,22 +1,28 @@
 /* KnowItAll2 app: plain JavaScript, no build step. Every view reads the live
    database through the local server; nothing here is precomputed. Words on
-   screen are for someone who is not a developer; technical detail sits
-   behind "Show details". */
+   screen are for someone who is not a developer, including someone watching
+   over the user's shoulder; technical detail, search words and the exact
+   wording of memories sit behind "Details". */
 'use strict';
 
 const REFRESH_MS = 5000;
+const FEED_MS = 3000;
+const SUMMARY_MS = 30000;
 const HEARTBEAT_MS = 30000;
+const TIMES_MS = 15000;
 
 const state = {
   key: null,
   window: Math.random().toString(36).slice(2) + Date.now().toString(36),
   tz: new Date().getTimezoneOffset(),
   view: null,
+  gen: 0,           // which page is showing; an answer meant for an earlier page is dropped
   refresh: null,
   busy: false,
   online: null,
-  expanded: new Set(),
-  period: 'today',
+  updated: null,    // when the page's data last came in
+  timers: [],       // the page's own timers, stopped when it is left
+  traceSkip: 0,
 };
 
 /* ---------- The key, safely ---------- */
@@ -33,14 +39,10 @@ function storageSet(name, value) {
   if (found) {
     state.key = found[1];
     storageSet('knowitall2-key', found[1]);
-    history.replaceState(null, '', location.pathname + '#/overview');
+    history.replaceState(null, '', location.pathname + '#/home');
   } else {
     state.key = storageGet('knowitall2-key');
   }
-  try {
-    const saved = window.localStorage.getItem('knowitall2-period');
-    if (saved === 'today' || saved === 'week') state.period = saved;
-  } catch (e) { /* default */ }
 })();
 
 /* ---------- HTML that is always escaped ---------- */
@@ -65,6 +67,8 @@ function html(strings, ...values) {
 /* ---------- Talking to the server ---------- */
 
 class AppError extends Error {}
+// An answer that arrived after the user moved to another page; it is dropped, not shown.
+class Stale extends Error {}
 
 async function api(path, options = {}) {
   const headers = { 'X-KnowItAll2-Key': state.key || '', 'X-KnowItAll2-Window': state.window };
@@ -85,9 +89,17 @@ async function api(path, options = {}) {
   try { data = await response.json(); } catch (e) { data = {}; }
   if (response.status === 401) {
     showLocked();
-    throw new AppError(data.error || 'This window has no key.');
+    throw new AppError('This window has no key.');
   }
   if (!response.ok) throw new AppError(data.error || `KnowItAll2 answered ${response.status}.`);
+  return data;
+}
+
+// The page's data: dropped when the page was left meanwhile, and marks the page as just updated.
+async function load(token, path, options = {}) {
+  const data = await api(path, options);
+  if (token !== state.gen) throw new Stale();
+  if ((!options.method || options.method === 'GET') && options.fresh !== false) markUpdated();
   return data;
 }
 
@@ -101,8 +113,24 @@ function setOnline(online) {
   const element = document.getElementById('connection');
   element.className = 'connection ' + (online ? 'online' : 'offline');
   element.querySelector('.label').textContent = online ? 'Connected' : 'Not connected';
-  const live = document.querySelector('.pill-live');
-  if (live) live.classList.toggle('stale', !online);
+  updateStatus();
+}
+
+function markUpdated() {
+  state.updated = Date.now();
+  updateStatus();
+}
+
+// "Connected" says the window reaches the app; "updated" says how old the numbers on the page are.
+function updateStatus() {
+  const element = document.getElementById('page-status');
+  if (!element) return;
+  const age = state.updated ? Math.round((Date.now() - state.updated) / 1000) : null;
+  const ago = age === null ? 'loading' : age < 5 ? 'updated just now' : age < 90 ? `updated ${age} s ago` : `updated ${Math.round(age / 60)} min ago`;
+  const stale = state.online === false || (age !== null && age > 90);
+  element.className = 'status' + (stale ? ' stale' : '');
+  element.querySelector('.word').textContent = state.online === false ? 'Not connected' : 'Connected';
+  element.querySelector('.ago').textContent = state.online === false && state.updated ? `showing what it had ${ago.replace('updated ', '')}` : ago;
 }
 
 function heartbeat() {
@@ -123,17 +151,18 @@ const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', '
 const KIND_WORDS = {
   fact: 'Fact', procedure: 'How-to', decision: 'Decision', lesson: 'Lesson learned', rule: 'Your rule', note: 'Note',
 };
+const KIND_NOUNS = {
+  fact: 'fact', procedure: 'how-to', decision: 'decision', lesson: 'lesson', rule: 'rule', note: 'note',
+};
 const VERIFICATION_WORDS = { user_stated: 'You said so', observed: 'Seen in action', unverified: 'Not checked yet' };
 const VERIFICATION_HELP = {
   user_stated: 'Your own words. It does not fade, and only you can change it.',
   observed: 'An agent saw this in the output of something it ran.',
   unverified: 'An agent concluded this without seeing proof. Agents treat it as a lead to check.',
 };
-const ACTIVITY_WORDS = {
-  briefing: 'Session start', recall: 'Search', context: 'Relevant details', remember: 'Saved', forget: 'Forgot', restore: 'Brought back',
-  confirm: 'Confirmed', question: 'Question', answer: 'Your answer', settle: 'Settled', task: 'Request to agents',
-  settings: 'Settings', learning: 'Learning run', candidate: 'Idea', change: 'Tidied up', maintenance: 'Tidy-up',
-  catalog: 'Organizing', move: 'Moved',
+const AGENT_WORDS = {
+  'claude-code': 'Claude Code', codex: 'Codex', app: 'You', cli: 'You', KnowItAll2: 'KnowItAll2', learner: 'Learning',
+  maintenance: 'Tidy-up', catalog: 'Sorting', update: 'Update', 'tool-rules': 'Tool rules',
 };
 const OUTCOME_WORDS = {
   shown: 'gave background', empty: 'nothing to give', found: 'found something', nothing: 'found nothing',
@@ -141,7 +170,7 @@ const OUTCOME_WORDS = {
   rejected: 'turned down', retired: 'forgotten', restored: 'brought back', confirmed: 'confirmed', asked: 'asked',
   ok: 'done', 'nothing new': 'nothing new', stopped: 'stopped', 'partly failed': 'partly failed',
   'waiting for budget': 'waiting for its daily limit', 'merged duplicate': 'merged a duplicate',
-  'replaced outdated': 'replaced an outdated one', 'retired snapshot': 'removed a temporary note',
+  'replaced outdated': 'replaced an outdated one', 'retired snapshot': 'removed a temporary note', combined: 'combined notes',
   'learning on': 'learning turned on', 'learning off': 'learning turned off', limits: 'limits changed',
   check: 'asked to check', 'find out': 'asked to find out', 'catch up': 'catching up', shortcut: 'shortcut',
   use_new: 'newer one kept', keep_mine: 'older one kept', keep_both: 'both kept', make_rule: 'made a rule',
@@ -156,7 +185,7 @@ const REASON_WORDS = {
 const TONES = {
   ok: ['saved', 'found', 'shown', 'ok', 'restored', 'updated', 'learning on', 'confirmed', 'use_new', 'keep_mine',
     'keep_both', 'make_rule', 'keep', 'moved'],
-  accent: ['saved with a question', 'asked', 'merged duplicate', 'replaced outdated', 'retired snapshot', 'check',
+  accent: ['saved with a question', 'asked', 'merged duplicate', 'replaced outdated', 'retired snapshot', 'combined', 'check',
     'find out', 'catch up'],
   bad: ['rejected', 'stopped', 'failed', 'partly failed'],
   warn: ['retired', 'learning off', 'waiting for budget', 'forget'],
@@ -173,6 +202,8 @@ function outcomeChip(outcome) {
   return outcome ? html`<span class="chip ${tone(outcome)}">${OUTCOME_WORDS[outcome] || outcome}</span>` : '';
 }
 function kindWord(kind) { return KIND_WORDS[kind] || kind; }
+function kindNoun(kind) { return KIND_NOUNS[kind] || 'note'; }
+function agentWord(agent) { return AGENT_WORDS[agent] || agent || 'KnowItAll2'; }
 function verificationChip(verification) {
   const shade = verification === 'user_stated' ? 'ok' : verification === 'observed' ? 'accent' : '';
   return html`<span class="chip ${shade}" title="${VERIFICATION_HELP[verification] || ''}">${VERIFICATION_WORDS[verification] || verification}</span>`;
@@ -221,8 +252,14 @@ function tokens(value) {
   if (count >= 1e4) return Math.round(count / 1e3) + ' thousand';
   return count.toLocaleString();
 }
-function percent(part, whole) { return whole ? Math.round((part * 100) / whole) + '%' : '—'; }
 function plural(count, one, many) { return `${number(count)} ${count === 1 ? one : (many || one + 's')}`; }
+function listWords(items, most = 3) {
+  if (!items.length) return '';
+  const shown = items.slice(0, most);
+  const rest = items.length - shown.length;
+  if (rest > 0) return `${shown.join(', ')} and ${plural(rest, 'more', 'more')}`;
+  return shown.length > 1 ? `${shown.slice(0, -1).join(', ')} and ${shown[shown.length - 1]}` : shown[0];
+}
 
 function toast(message, bad = false) {
   const element = document.getElementById('toast');
@@ -233,14 +270,32 @@ function toast(message, bad = false) {
   toast.timer = setTimeout(() => { element.hidden = true; }, bad ? 7000 : 3500);
 }
 
+/* ---------- Icons (decorative; every one sits beside words) ---------- */
+
+const ICONS = {
+  agents: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="m8 9 2 2-2 2M12 13h4M8 21h8"/></svg>',
+  learns: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3a6 6 0 0 0-3.5 10.9V17h7v-3.1A6 6 0 0 0 12 3zM9.5 20h5"/></svg>',
+  remembers: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v6c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12v6c0 1.7 3.1 3 7 3s7-1.3 7-3v-6"/></svg>',
+  helps: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 12h12M12 6l6 6-6 6"/></svg>',
+  problem: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3 2 20h20zM12 10v4M12 17v.5"/></svg>',
+  question: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6V14M12 17.5v.5"/></svg>',
+  you: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>',
+  gap: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 8v5M12 16v.5"/></svg>',
+  tidy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 7h16M7 12h10M10 17h4"/></svg>',
+  ok: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="m5 12 5 5 9-10"/></svg>',
+  loop: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 12a8 8 0 0 1 14-5.3M20 12a8 8 0 0 1-14 5.3M18 3v4h-4M6 21v-4h4"/></svg>',
+};
+function icon(name) { return raw(ICONS[name] || ICONS.agents); }
+
 /* ---------- Views and routing ---------- */
 
 const main = () => document.getElementById('main');
 
-function setMain(content) {
+function setMain(content, token) {
+  if (token !== undefined && token !== state.gen) throw new Stale();
   main().innerHTML = part(content);
   applyWidths(main());
-  bindToggles(main());
+  updateStatus();
 }
 
 // The page's policy forbids inline style attributes; widths are set from script.
@@ -250,28 +305,15 @@ function applyWidths(root) {
   });
 }
 
-// "Show details" links reveal the element named in data-toggle.
-function bindToggles(root) {
-  root.querySelectorAll('[data-toggle]:not([data-bound])').forEach((button) => {
-    button.dataset.bound = '1';
-    button.addEventListener('click', (event) => {
-      event.preventDefault();
-      const target = document.getElementById(button.dataset.toggle);
-      if (!target) return;
-      target.hidden = !target.hidden;
-      button.textContent = target.hidden ? (button.dataset.show || 'Show details') : (button.dataset.hide || 'Hide details');
-    });
-  });
-}
-
-function details(id, content, { show = 'Show details', hide = 'Hide details' } = {}) {
-  return html`<button type="button" class="link-button" data-toggle="${id}" data-show="${show}" data-hide="${hide}">${show}</button>
-    <div id="${id}" class="details-box" hidden>${content}</div>`;
+// Details on request, with the browser's own disclosure: it works with the keyboard and screen readers.
+function details(content, { show = 'Details', open = false, className = '' } = {}) {
+  return html`<details class="disclose ${className}" ${open ? raw('open') : ''}><summary>${show}</summary><div class="details-box">${content}</div></details>`;
 }
 
 function showLocked() {
   state.refresh = null;
-  setMain(html`
+  stopTimers();
+  main().innerHTML = part(html`
     <div class="locked">
       <img src="icon.svg" alt="" width="56" height="56">
       <h1>Open KnowItAll2 from its shortcut</h1>
@@ -280,43 +322,74 @@ function showLocked() {
 }
 
 function showError(error) {
-  setMain(html`<div class="notice bad">${error.message || String(error)}</div>`);
+  main().innerHTML = part(html`<div class="page"><div class="notice bad" role="alert">${error.message || String(error)}</div></div>`);
 }
 
 const VIEWS = {};
+// Old addresses still work.
+const ALIASES = { overview: 'home', '': 'home' };
 
 function currentRoute() {
   const [path, query] = location.hash.replace(/^#\/?/, '').split('?');
   const parts = path.split('/').filter(Boolean).map(decodeURIComponent);
-  return { name: parts[0] || 'overview', args: parts.slice(1), params: new URLSearchParams(query || '') };
+  return { name: parts[0] || '', args: parts.slice(1), params: new URLSearchParams(query || '') };
 }
 
-async function route() {
+// What a page looks like while its data loads: its frame at once, never the page that was there before.
+function skeleton(view) {
+  const titles = { home: 'Home', knowledge: 'What it knows', memories: 'What it knows', questions: 'Questions', learning: 'Learning', activity: 'Activity' };
+  return html`<div class="page" aria-busy="true">
+    <header class="page-head"><div><h1>${titles[view] || ''}</h1><p class="muted">Loading…</p></div></header>
+    <div class="skeleton" aria-hidden="true"><i></i><i></i><i class="short"></i><i></i><i class="short"></i></div>
+  </div>`;
+}
+
+function stopTimers() {
+  state.timers.forEach((timer) => clearInterval(timer));
+  state.timers = [];
+}
+
+async function route({ scroll = true, quiet = false } = {}) {
   const { name, args, params } = currentRoute();
-  const view = VIEWS[name] ? name : 'overview';
-  document.querySelectorAll('.nav a').forEach((link) => link.classList.toggle('active', link.dataset.view === view));
+  if (name in ALIASES) {
+    history.replaceState(null, '', '#/' + ALIASES[name] + location.hash.replace(/^#\/?[^?/]*/, ''));
+    return route({ scroll, quiet });
+  }
+  const view = VIEWS[name] ? name : 'home';
+  const section = view === 'memories' ? 'knowledge' : view;
+  document.querySelectorAll('.nav a').forEach((link) => {
+    if (link.dataset.view === section) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  });
+  const token = ++state.gen;
   state.view = view;
   state.refresh = null;
-  state.expanded.clear();
+  state.updated = null;
+  stopTimers();
+  if (!quiet) setMain(skeleton(view));
+  if (scroll) window.scrollTo(0, 0);
   try {
-    await VIEWS[view](args, params);
-    main().focus({ preventScroll: true });
+    await VIEWS[view](args, params, token);
+    if (token === state.gen && !quiet) main().focus({ preventScroll: true });
   } catch (error) {
+    if (error instanceof Stale || token !== state.gen) return;
     if (!(error instanceof AppError && /key/.test(error.message))) showError(error);
   }
 }
 
-window.addEventListener('hashchange', route);
+window.addEventListener('hashchange', () => route());
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') tick(); });
 
 async function tick() {
   if (!state.refresh || state.busy || document.visibilityState !== 'visible') return;
   state.busy = true;
-  try { await state.refresh(); } catch (e) { /* the connection indicator says it */ } finally { state.busy = false; }
+  try { await state.refresh(); } catch (e) { /* the status says it */ } finally { state.busy = false; }
 }
 
 setInterval(tick, REFRESH_MS);
 setInterval(heartbeat, HEARTBEAT_MS);
+setInterval(() => { refreshTimes(); updateStatus(); }, TIMES_MS);
+setInterval(updateStatus, 1000);
 
 function refreshTimes() {
   document.querySelectorAll('time[datetime]').forEach((element) => { element.textContent = when(element.getAttribute('datetime')); });
@@ -326,285 +399,502 @@ function updateQuestionCount(count) {
   const badge = document.getElementById('question-count');
   badge.hidden = !count;
   badge.textContent = count ? String(count) : '';
+  badge.setAttribute('aria-label', count ? `${count} waiting` : '');
 }
 
-function pageHead(title, sentence, { live = false, back = null } = {}) {
+function statusPill() {
+  return html`<span class="status" id="page-status" aria-live="off"><span class="dot"></span><span class="word">Connected</span><span class="ago">loading</span></span>`;
+}
+
+function pageHead(title, sentence, { back = null, status = true } = {}) {
   return html`<header class="page-head">
       <div>${back ? html`<p class="back"><a href="${back[0]}">← ${back[1]}</a></p>` : ''}<h1>${title}</h1>${sentence ? html`<p>${sentence}</p>` : ''}</div>
-      ${live ? html`<span class="pill-live" title="This page updates by itself"><span class="dot"></span>Live</span>` : ''}
+      ${status ? statusPill() : ''}
     </header>`;
 }
 
-/* ---------- Overview ---------- */
+/* ---------- Plain sentences for what happened ---------- */
 
-VIEWS.overview = async () => {
-  let last = '';
-  const load = async () => {
-    const data = await api(withTz('/api/overview'));
-    const signature = JSON.stringify(data, (key, value) => (key === 'now' ? undefined : value));
-    updateQuestionCount(data.questions);
-    if (signature === last) { refreshTimes(); return; }
-    last = signature;
-    setMain(renderOverview(data));
-    bindOverview();
-  };
-  await load();
-  state.refresh = load;
+// Which of the four stages an event belongs to, so Home can light it up.
+function stageOf(event) {
+  if (event.kind === 'briefing' || event.kind === 'recall' || event.kind === 'context') {
+    return event.outcome === 'empty' || event.outcome === 'nothing' ? 'agents' : 'helps';
+  }
+  if (event.kind === 'learning' || event.kind === 'candidate') return event.outcome === 'stopped' ? 'problem' : 'learns';
+  if (['remember', 'change', 'maintenance', 'catalog', 'forget', 'restore', 'confirm', 'move'].includes(event.kind)) return 'remembers';
+  if (['question', 'task'].includes(event.kind)) return 'question';
+  if (['answer', 'settle', 'settings'].includes(event.kind)) return 'you';
+  return 'agents';
+}
+
+const STAGE_WORDS = {
+  agents: 'Agent at work', learns: 'Learning', remembers: 'Memory', helps: 'Helped an agent',
+  problem: 'Problem', question: 'Question', you: 'Decision',
 };
 
-function summarySentence(data) {
-  const week = data.periods.week;
-  const parts = [];
-  if (week.briefings) parts.push(`gave your agents background ${plural(week.briefings, 'time')}`);
-  if (week.recalls) parts.push(`answered ${plural(week.recalls, 'search', 'searches')}`);
-  if (week.learned) parts.push(`learned ${plural(week.learned, 'new thing')}`);
-  if (!parts.length) return 'KnowItAll2 has not been used yet this week.';
-  const last = parts.pop();
-  return `This week KnowItAll2 ${parts.length ? parts.join(', ') + ', and ' : ''}${last}.`;
+function countIn(summary, pattern) {
+  const found = pattern.exec(summary || '');
+  return found ? Number(found[1]) : 0;
 }
 
-function sharingLine(sharing) {
-  const synced = sharing.last_success ? `last synced ${when(sharing.last_success)}` : 'not synced yet';
-  const waiting = sharing.unsent ? '; some changes made here are waiting to be sent' : '';
-  const refused = sharing.unresolved_rejections ? `; ${sharing.unresolved_rejections} refused changes need review` : '';
-  return `Memory is shared through the KnowItAll2 server at ${sharing.address}: ${synced}${waiting}${refused}.`;
+function inProject(event) {
+  return event.project_name ? html` in <b>${event.project_name}</b>` : '';
 }
 
-function renderOverview(data) {
-  const period = data.periods[state.period];
-  const health = data.health;
-  return html`
-    ${pageHead('Overview', summarySentence(data), { live: true })}
-    <section class="card health ${health.level}">
-      <span class="badge-dot"></span>
-      <div>
-        <h2>${health.headline}</h2>
-        ${health.items.length ? html`<ul>${health.items.map((item) => html`
-          <li class="${item.level}"><span>${item.text}${item.action && item.action.route ? html`<a href="${item.action.route}">${item.action.label}</a>` : ''}
-            ${item.action && item.action.hint ? html`<span class="hint">${item.action.hint}</span>` : ''}</span></li>`)}</ul>`
-          : html`<p class="muted">Your agents are getting background at the start of their sessions, learning is running, and nothing has gone wrong recently.</p>`}
-        ${data.sharing ? html`<p class="muted small mt-8">${sharingLine(data.sharing)}</p>` : ''}
-        ${data.questions_in_progress ? html`<p class="muted small mt-8">${plural(data.questions_in_progress, 'question is', 'questions are')} being looked into by KnowItAll2 or an agent. <a href="#/questions">See them</a></p>` : ''}
-      </div>
-    </section>
-    <div class="period">
-      <h3>${state.period === 'today' ? 'Today' : 'The last 7 days'}</h3>
-      <div class="segmented" role="group" aria-label="Period">
-        <button type="button" data-period="today" class="${state.period === 'today' ? 'on' : ''}">Today</button>
-        <button type="button" data-period="week" class="${state.period === 'week' ? 'on' : ''}">Last 7 days</button>
-      </div>
-    </div>
-    <div class="tiles">
-      ${tile('Session starts', period.briefings, 'agents given background', '#/activity?group=use')}
-      ${tile('Searches', period.recalls, period.recalls ? `${percent(period.recall_hits, period.recalls)} found something` : 'agents looking something up', '#/activity?group=use')}
-      ${tile('Learned', period.learned, 'new things', '#/learning')}
-      ${tile('Turned down', period.rejected, 'ideas that did not pass the checks', '#/learning')}
-      ${tile('Saved by agents', period.saved, 'things agents chose to remember', '#/activity?group=changes')}
-      ${tile('Tidied up', period.changes, 'duplicates and outdated notes', '#/activity?group=learning')}
-    </div>
-    <div class="grid-2">
-      <section class="card">
-        <h3>The last 14 days</h3>
-        ${chart(data.daily)}
-      </section>
-      <section class="card">${learningCard(data.learning, period)}</section>
-    </div>
-    <div class="grid-2 mt-16">
-      <section class="card">${knowsCard(data.memories)}</section>
-      <section class="card">${agentsCard(data.agents)}</section>
-    </div>
-    ${data.problems.length ? html`
-      <section class="card mt-16">
-        <h3>Recent problems <a class="aside" href="#/activity?group=problems">All problems</a></h3>
-        <ul class="list compact">${data.problems.map(problemRow)}</ul>
-      </section>` : ''}
-    <section class="card mt-16">
-      <h3>Recent activity <a class="aside" href="#/activity">All activity</a></h3>
-      ${data.recent.length ? html`<ul class="list compact">${data.recent.map((event) => eventRow(event, { compact: true }))}</ul>`
-        : html`<div class="empty">Activity appears here as your agents use KnowItAll2.</div>`}
-    </section>`;
-}
-
-function bindOverview() {
-  main().querySelectorAll('[data-period]').forEach((button) => {
-    button.addEventListener('click', () => {
-      state.period = button.dataset.period;
-      try { window.localStorage.setItem('knowitall2-period', state.period); } catch (e) { /* this session only */ }
-      route();
-    });
-  });
-  const doctor = main().querySelector('[data-action="doctor"]');
-  if (doctor) doctor.addEventListener('click', runDoctor);
-}
-
-function tile(label, value, sub, link) {
-  return html`<a class="tile" href="${link}"><div class="label">${label}</div><div class="value">${number(value)}</div><div class="sub">${sub}</div></a>`;
-}
-
-function chart(days) {
-  const width = 560; const height = 190; const left = 26; const bottom = 18; const gap = 4;
-  const top1 = 8; const h1 = 84; const top2 = top1 + h1 + 16; const h2 = height - top2 - bottom;
-  const slot = (width - left) / days.length;
-  const added = days.map((day) => day.learner + day.agent + day.user);
-  const used = days.map((day) => day.briefings + day.recalls);
-  const maxAdded = Math.max(1, ...added);
-  const maxUsed = Math.max(1, ...used);
-  const bars = [];
-  days.forEach((day, index) => {
-    const x = left + index * slot + gap;
-    const barWidth = (slot - 2 * gap).toFixed(1);
-    let y = top1 + h1;
-    for (const origin of ['learner', 'agent', 'user']) {
-      const value = day[origin];
-      if (!value) continue;
-      const size = (value / maxAdded) * h1;
-      y -= size;
-      bars.push(`<rect class="${origin}" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barWidth}" height="${size.toFixed(1)}" rx="2"><title>${esc(day.day)}: ${value} ${origin === 'learner' ? 'learned' : origin === 'agent' ? 'saved by agents' : 'from you'}</title></rect>`);
-    }
-    const usedHeight = (used[index] / maxUsed) * h2;
-    const hitHeight = ((day.briefings + day.recall_hits) / maxUsed) * h2;
-    bars.push(`<rect class="use" x="${x.toFixed(1)}" y="${(top2 + h2 - usedHeight).toFixed(1)}" width="${barWidth}" height="${usedHeight.toFixed(1)}" rx="2"><title>${esc(day.day)}: ${day.briefings} session starts, ${day.recalls} searches</title></rect>`);
-    bars.push(`<rect class="use-hit" x="${x.toFixed(1)}" y="${(top2 + h2 - hitHeight).toFixed(1)}" width="${barWidth}" height="${hitHeight.toFixed(1)}" rx="2"><title>${esc(day.day)}: ${day.briefings + day.recall_hits} times it had something to give</title></rect>`);
-    if (index % 2 === days.length % 2 || index === days.length - 1) {
-      const date = new Date(day.day + 'T12:00:00');
-      bars.push(`<text x="${(x + (slot - 2 * gap) / 2).toFixed(1)}" y="${height - 4}" text-anchor="middle">${date.getDate()}</text>`);
-    }
-  });
-  const imported = days.reduce((sum, day) => sum + day.import, 0);
-  return html`
-    <p class="muted small">Top: what KnowItAll2 took in each day. Bottom: how often your agents used it.</p>
-    <svg class="chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="What KnowItAll2 took in and how often agents used it, per day">
-      <text x="0" y="${top1 + 8}">${maxAdded}</text>
-      <line class="axis" x1="${left}" x2="${width}" y1="${top1 + h1}" y2="${top1 + h1}"></line>
-      <text x="0" y="${top2 + 8}">${maxUsed}</text>
-      <line class="axis" x1="${left}" x2="${width}" y1="${top2 + h2}" y2="${top2 + h2}"></line>
-      ${raw(bars.join(''))}
-    </svg>
-    <div class="legend">
-      <span><i class="learner"></i>learned</span><span><i class="agent"></i>saved by agents</span><span><i class="user"></i>from you</span>
-      <span><i class="use-hit"></i>used, and it helped</span><span><i class="use"></i>used</span>
-    </div>
-    ${imported ? html`<p class="faint small mt-6">Not shown: ${plural(imported, 'thing')} brought in from another system.</p>` : ''}`;
-}
-
-function learningCard(learning, period) {
-  const last = learning.last_run;
-  const used = Math.min(100, Math.round((learning.calls_today * 100) / Math.max(1, learning.calls_per_day)));
-  return html`
-    <h3>Learning <a class="aside" href="#/learning">Details</a></h3>
-    <p>
-      ${learning.enabled ? html`<span class="chip ok">On</span>` : html`<span class="chip warn">Off</span>`}
-      ${learning.running && !learning.now ? html`<span class="chip accent">Learning right now</span>` : ''}
-      <span class="muted">using your ${learning.engine} sign-in</span>
-      ${learning.engine_found ? '' : html`<span class="chip bad">${learning.engine} not found</span>`}
-    </p>
-    ${nowLine(learning.now)}
-    ${learning.latest ? html`<p>${timeTag(learning.latest.at)}: ${newsSentence(learning.latest)}</p>`
-      : last ? html`<p>Last ran ${timeTag(last.at)}. <span class="muted">${runSentence(last)}</span></p>`
-      : html`<p class="muted">It has not run yet. It learns when you commit, when a session ends, or when you ask your agent to.</p>`}
-    <div class="stat-line"><span>Model calls in the last 24 hours</span><span class="v">${number(learning.calls_today)} of ${number(learning.calls_per_day)} allowed</span></div>
-    <div class="bar ${used >= 90 ? 'warn' : ''} bar-gap"><span data-width="${used}"></span></div>
-    <p class="faint small mt-8">Each call sends a cleaned-up excerpt of a finished session to your own ${learning.engine} account. Nothing is sent anywhere else.</p>`;
-}
-
-/* What learning is doing, and what each run learned: the same news the agents show in the session. */
-
-function nowLine(now) {
-  if (!now) return '';
-  return html`<p class="now-line"><span class="chip accent">Learning right now</span>
-    ${now.doing}${now.folder ? ` in ${now.folder}` : ''}${now.why ? ` (${now.why})` : ''}
-    <span class="faint small">started ${timeTag(now.since)}</span></p>`;
-}
-
-function newsSentence(item) {
-  const where = item.folders.length ? ` in ${item.folders.join(', ')}` : '';
-  const what = item.reason === 'catch-up'
-    ? `${plural(Math.max(1, item.sessions), 'earlier session')} that ended without being learned` : `a session${where}`;
-  const because = item.why ? ` (${item.why})` : '';
-  if (item.status === 'limit') {
-    return `Not learned yet from ${what}${because}: today's limit${item.limit ? ` of ${number(item.limit)} calls` : ''} is used up.`;
-  }
-  if (item.status === 'stopped') return `Could not learn from ${what}${because}: ${item.problem || 'the model was not available'}.`;
-  const count = item.saved.length + item.updated.length;
-  if (!count) return `Checked ${what}${because}: nothing new to remember.`;
-  return `Learned ${plural(count, 'thing')} from ${what}${because}.`;
-}
-
-function newsItem(item) {
-  const learned = [...item.saved, ...item.updated];
-  const extras = [];
-  if (item.already_known) extras.push(`${number(item.already_known)} already known`);
-  if (item.turned_down.length) extras.push(`${number(item.turned_down.length)} turned down`);
-  if (item.questions) extras.push(`${plural(item.questions, 'question')} for you`);
-  const turnedDown = html`<ul class="plain-list">${item.turned_down.map((idea) => html`
-    <li>${idea.text || 'An idea that held a secret; nothing of it was kept.'} <span class="faint">(${reasonWord(idea.reason)})</span></li>`)}</ul>`;
-  return html`<li class="news-item">
-    <div>${timeTag(item.at)} ${outcomeChip(NEWS_OUTCOMES[item.status] || '')} <span>${newsSentence(item)}</span></div>
-    ${learned.length ? html`<ul class="plain-list mt-6">${learned.map((memory) => html`
-      <li>${memory.id ? html`<a href="#/memories/${memory.id}">${memory.text}</a>` : memory.text}</li>`)}</ul>` : ''}
-    ${extras.length ? html`<p class="faint small mt-6">${extras.join(', ')}.
-      ${item.turned_down.length ? details(`down-${item.id}`, turnedDown, { show: 'Why turned down', hide: 'Hide' }) : ''}</p>` : ''}
-    ${item.partial ? html`<p class="faint small">${item.reason === 'catch-up' ? "The rest of that session waits for today's limit."
-      : 'The rest of that session is learned at its next commit or end.'}</p>` : ''}
-    ${item.can_learn_anyway ? html`<div class="btn-row mt-8">
-      <button type="button" class="btn small" data-anyway="${item.id}">Learn anyway</button>
-      <span class="faint small">${item.status === 'limit' ? "Learns this session now, even though today's limit is used up."
-        : 'Learns the rest of this session now.'}</span></div>` : ''}
-  </li>`;
-}
-const NEWS_OUTCOMES = { limit: 'waiting for budget', stopped: 'stopped' };
-
-function learningNews(data) {
-  return html`
-    <h3>What it just learned</h3>
-    ${nowLine(data.now)}
-    ${data.news.length ? html`<ul class="news-list">${data.news.map(newsItem)}</ul>`
-      : html`<p class="muted">Nothing yet. What KnowItAll2 learns shows here, and in the session itself when a turn ends.</p>`}`;
-}
-
-function runSentence(run) {
-  const d = run.details || {};
+function learningSentence(event) {
+  const d = event.details || {};
   const outcomes = d.outcomes || {};
   const kept = ['saved', 'updated', 'saved with a question'].reduce((sum, name) => sum + (outcomes[name] || 0), 0);
-  const sessions = (d.sessions || []).length;
-  if (run.outcome === 'stopped') return 'It stopped because of a problem.';
-  if (!sessions) return 'There was nothing new to learn from.';
-  if (!d.calls && d.deferred) return `${plural(sessions, 'session is', 'sessions are')} waiting for its daily limit.`;
-  return `It read ${plural(sessions, 'session')} and learned ${plural(kept, 'new thing')}.`;
+  const down = Object.entries(outcomes).filter(([name]) => name.startsWith('rejected')).reduce((sum, [, count]) => sum + count, 0);
+  const chats = (d.sessions || []).length;
+  if (event.outcome === 'stopped') return 'A learning run stopped before it finished.';
+  if (event.outcome === 'waiting for budget' || (!d.calls && d.deferred)) {
+    return `Learning held ${chats ? plural(chats, 'chat') : 'its work'} for later (a daily limit, a retry, or the engine not being available).`;
+  }
+  if (!chats) return 'Learning looked for finished chats and found nothing new to read.';
+  const read = `Read ${plural(chats, 'chat')}`;
+  if (!kept && !down) return `${read}; nothing new to keep.`;
+  return `${read} and kept ${plural(kept, 'new thing')}${down ? `, turning down ${number(down)}` : ''}.`;
 }
 
-function knowsCard(memories) {
-  const kinds = Object.entries(memories.by_kind).sort((a, b) => b[1] - a[1]);
-  const top = Math.max(1, ...kinds.map(([, count]) => count));
-  const verification = memories.by_verification;
+function changeSentence(event) {
+  if (event.outcome === 'merged duplicate') return 'Tidied up: merged two notes that said the same thing.';
+  if (event.outcome === 'replaced outdated') return 'Tidied up: replaced an outdated note with a newer one.';
+  if (event.outcome === 'retired snapshot') return 'Tidied up: put away a short-lived status note that had expired.';
+  if (event.outcome === 'combined') return 'Tidied up: combined related notes into one.';
+  return 'Tidied up a note.';
+}
+
+// One event as a sentence a visitor can follow, with the technical record in its details.
+function plainSentence(event) {
+  const who = agentWord(event.agent);
+  const d = event.details || {};
+  const count = event.record_ids ? event.record_ids.length : 0;
+  switch (event.kind) {
+    case 'briefing':
+      return count ? html`${who} got a briefing${inProject(event)}: ${plural(count, 'thing')} as background.`
+        : html`${who} asked for a briefing${inProject(event)}; there was nothing to give it yet.`;
+    case 'recall':
+      return count ? html`${who} looked something up${inProject(event)} and got ${plural(count, 'match', 'matches')}.`
+        : html`${who} looked something up${inProject(event)}; nothing matched.`;
+    case 'context':
+      return html`${who} was offered ${plural(count, 'related thing')} while working${inProject(event)}.`;
+    case 'remember':
+      return html`${who} ${event.outcome === 'updated' ? 'updated' : 'saved'} a ${kindNoun(d.kind)}${inProject(event)}.`;
+    case 'learning':
+      return learningSentence(event);
+    case 'change':
+      return changeSentence(event);
+    case 'maintenance':
+      return 'Checked memories for duplicates and outdated notes.';
+    case 'catalog': {
+      const filed = d.filed || 0;
+      const described = d.profiled || 0;
+      const waits = d.deferred ? ' Some wait for the daily limit.' : '';
+      if (!filed && !described) return `Sorting new memories by system.${waits}`;
+      return `Sorted ${plural(filed, 'new thing')} by system${described ? ` and described ${plural(described, 'system')}` : ''}.${waits}`;
+    }
+    case 'forget':
+      return html`${who === 'You' ? 'You' : who} put away a memory${inProject(event)}${event.outcome === 'asked the user' ? ' after asking you' : ''}.`;
+    case 'restore':
+      return html`${who} brought back a memory.`;
+    case 'confirm':
+      return html`${who === 'You' ? 'You' : who} confirmed a memory is right.`;
+    case 'move':
+      return html`${who === 'You' ? 'You' : who} moved a memory${d.to ? html` to <b>${d.to}</b>` : ''}.`;
+    case 'question':
+      return d.kind === 'conflict' ? 'KnowItAll2 found two notes that may disagree and asked which is right.'
+        : 'KnowItAll2 asked a question about a memory.';
+    case 'task':
+      return event.outcome === 'find out' ? 'Asked agents to find something out.' : 'Asked the next agent to check which note is right.';
+    case 'answer':
+      return html`${who === 'You' ? 'You' : who} answered a question: ${OUTCOME_WORDS[event.outcome] || event.outcome || 'done'}.`;
+    case 'settle':
+      return html`${who} settled a question: ${OUTCOME_WORDS[event.outcome] || event.outcome || 'done'}.`;
+    case 'settings':
+      return event.summary;
+    default:
+      return event.summary;
+  }
+}
+
+function searchWords(event) {
+  const found = /^Recall "(.*)"(?: for project [^:]*)?: /.exec(event.summary || '');
+  return found ? found[1] : '';
+}
+
+function eventDetails(event) {
+  const d = event.details || {};
+  const rows = [];
+  const add = (label, value) => { if (value !== undefined && value !== null && value !== '' && !(Array.isArray(value) && !value.length)) rows.push(html`<dt>${label}</dt><dd>${value}</dd>`); };
+  add('When', fullTime(event.at));
+  if (event.agent) add('By', agentWord(event.agent));
+  if (event.project_name) add('Project', event.project_name);
+  if (event.kind === 'recall') add('Search words', searchWords(event));
+  if (event.kind === 'learning') {
+    add('Chats read', (d.sessions || []).length ? plural((d.sessions || []).length, 'chat') : 'none');
+    add('Ideas', Object.entries(d.outcomes || {}).map(([name, count]) => `${outcomeWords(name)}: ${count}`).join(', '));
+    add('Took', d.seconds !== undefined ? `${Math.round(d.seconds)} seconds` : '');
+    add('Model calls', d.calls);
+    if (d.maintenance && d.maintenance.calls) add('Tidy-up', `${plural(d.maintenance.calls, 'call')}${Object.keys(d.maintenance.changes || {}).length ? ': ' + Object.entries(d.maintenance.changes).map(([name, count]) => `${OUTCOME_WORDS[name] || name} ${count}`).join(', ') : ''}`);
+    if (d.catalog && d.catalog.calls) add('Sorting', `${plural(d.catalog.filed || 0, 'thing')} sorted, ${plural(d.catalog.profiled || 0, 'system')} described`);
+    if (event.run_id) add('Every idea', html`<a href="#/activity?run=${event.run_id}">See every idea in this run</a>`);
+  } else if (event.kind === 'candidate') {
+    add('Kind', kindWord(d.kind));
+    add('Why', d.reason ? reasonWord(d.reason) : (OUTCOME_WORDS[d.result] || d.result));
+    if (d.evidence) add('What the agent quoted', html`<span class="quote">${d.evidence}</span>`);
+  } else if (event.kind === 'change' || event.kind === 'forget') {
+    add('Why', d.reason);
+    add('Kept', d.kept);
+  }
+  add('Recorded as', event.summary);
+  if (event.record_ids && event.record_ids.length) {
+    add('Memories', raw(event.record_ids.slice(0, 12).map((id) => part(html`<a class="mono" href="#/memories/${id}">${id}</a>`)).join(' ')));
+  }
+  return html`<dl class="kv">${rows}</dl>`;
+}
+
+function eventRow(event, { isNew = false } = {}) {
+  const stage = stageOf(event);
+  return html`<li class="ev ${isNew ? 'new' : ''}" data-stage="${stage}" data-seq="${event.seq}">
+    <span class="icon">${icon(event.kind === 'change' ? 'tidy' : stage)}</span>
+    <div class="s">
+      <div class="sentence">${plainSentence(event)}</div>
+      <div class="meta"><span class="chip">${STAGE_WORDS[stage]}</span>${event.kind === 'candidate' ? outcomeChip(event.outcome) : ''}${details(eventDetails(event))}</div>
+    </div>
+    ${timeTag(event.at)}
+  </li>`;
+}
+
+function problemRow(problem) {
+  return html`<li class="ev" data-stage="problem">
+    <span class="icon">${icon('problem')}</span>
+    <div class="s"><div class="sentence">Something went wrong in ${problem.source}.</div>
+      ${details(html`<p class="exact">${problem.message}</p>`)}</div>
+    ${timeTag(problem.at)}
+  </li>`;
+}
+
+/* ---------- Home ---------- */
+
+VIEWS.home = async (args, params, token) => {
+  const data = await load(token, withTz('/api/overview'));
+  updateQuestionCount(data.questions);
+  setMain(homePage(data), token);
+  bindHome(token);
+  state.latest = data.latest;
+  state.home = data;
+  let lastSummary = Date.now();
+  let summaryDue = false;
+  const summaries = async () => {
+    const fresh = await load(token, withTz('/api/overview'));
+    lastSummary = Date.now();
+    summaryDue = false;
+    state.home = fresh;
+    updateQuestionCount(fresh.questions);
+    updateHome(fresh);
+  };
+  // Home keeps its own pace: the cheap feed every few seconds, the summaries after news or every half minute.
+  const poll = async () => {
+    if (document.visibilityState !== 'visible' || state.busy) return;
+    state.busy = true;
+    try {
+      // The feed does not make the numbers on the page fresh; only the summaries do.
+      const fresh = await load(token, '/api/feed?after=' + encodeURIComponent(state.latest || 0), { fresh: false });
+      updateLearningLive(fresh);
+      state.latest = fresh.latest;
+      if (fresh.events.length) {
+        addToFeed(fresh.events);
+        summaryDue = true;
+      }
+      if ((summaryDue && Date.now() - lastSummary > 8000) || Date.now() - lastSummary > SUMMARY_MS) await summaries();
+    } catch (e) { /* the status says it */ } finally { state.busy = false; }
+  };
+  state.timers.push(setInterval(poll, FEED_MS));
+  loadTrace(token);
+};
+
+function greeting() {
+  const hour = new Date().getHours();
+  return hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
+}
+
+function homePage(data) {
+  return html`<div class="page">
+    ${pageHead(greeting(), 'KnowItAll2 remembers useful things from your coding agents’ work and gives them back when an agent needs them. This page shows it happening.')}
+    <div id="needs-you">${needsYou(data)}</div>
+    <section class="card flow-card" aria-labelledby="flow-title">
+      <div class="card-head"><h2 id="flow-title">How it works, today</h2><span class="sub">Each box lights up when something happens there</span></div>
+      <div class="flow" id="flow">${stages(data)}</div>
+      <p class="loopback">${icon('loop')}It is a loop: what agents learn today is handed back to them tomorrow.</p>
+    </section>
+    <div class="two">
+      <section class="card" aria-labelledby="feed-title">
+        <div class="card-head"><h2 id="feed-title">Happening now</h2><a href="#/activity">All activity</a></div>
+        ${data.recent.length ? html`<ul class="feed" id="feed" aria-live="polite">${data.recent.map((event) => eventRow(event))}</ul>`
+          : html`<ul class="feed" id="feed" aria-live="polite"></ul><p class="muted" id="feed-empty">Activity appears here as your agents use KnowItAll2.</p>`}
+      </section>
+      <div class="stack">
+        <section class="card" aria-labelledby="trace-title">
+          <div class="card-head"><h2 id="trace-title">Follow one memory</h2><button type="button" class="link-button" id="another" hidden>Show another</button></div>
+          <p class="muted small">A real example of the loop, from a chat to the moment an agent was given what was learned.</p>
+          <div id="trace"><div class="skeleton" aria-hidden="true"><i></i><i class="short"></i><i></i></div></div>
+        </section>
+        <section class="card" aria-labelledby="connections-title">
+          <div class="card-head"><h2 id="connections-title">Connections</h2><button type="button" class="btn small" data-action="doctor">Check everything</button></div>
+          <div id="connections">${connections(data)}</div>
+          <div id="doctor-result"></div>
+        </section>
+      </div>
+    </div>
+    <section class="card" aria-labelledby="trend-title">
+      <div class="card-head"><h2 id="trend-title">The last 14 days</h2><span class="sub">What it took in, and how often it helped</span></div>
+      <div id="chart">${chart(data.daily)}</div>
+    </section>
+  </div>`;
+}
+
+function needsYou(data) {
+  const items = data.health.items;
+  if (!items.length) {
+    return html`<section class="all-clear" aria-label="Needs you">
+      <span class="ok-icon">${icon('ok')}</span>
+      <div><strong>Nothing needs you right now.</strong>
+        <span class="muted">Checked: your agents’ connection settings, learning, ${data.sharing ? 'sharing, ' : ''}and problems in the last 7 days.</span></div>
+    </section>`;
+  }
+  return html`<section class="attention" aria-labelledby="attn-title">
+    <h2 id="attn-title">Needs you</h2>
+    ${items.map((item) => html`<div class="attn-item ${item.level === 'problem' ? 'bad' : ''}">
+      <span class="stripe"></span>
+      <div><div class="t">${item.text}</div>${item.detail || (item.action && item.action.hint) ? details(html`
+        ${item.detail ? html`<p class="exact">${item.detail}</p>` : ''}${item.action && item.action.hint ? html`<p class="small">What to do: ${item.action.hint}</p>` : ''}`) : ''}</div>
+      <div class="attn-actions">${item.action && item.action.route ? html`<a class="btn ${item.level === 'problem' ? '' : 'primary'}" href="${item.action.route}">${item.action.label}</a>` : ''}</div>
+    </div>`)}
+  </section>`;
+}
+
+function learningState(learning, waiting) {
+  if (!learning.enabled) return html`<span class="chip warn">Off</span><span class="muted">it only keeps what agents save on purpose</span>`;
+  if (!learning.engine_found) return html`<span class="chip bad">${learning.engine} not found</span>`;
+  if (learning.now) return html`<span class="chip learns">Learning now</span><span class="muted">${learning.now.folder ? `a chat in ${learning.now.folder}` : learning.now.doing}</span>`;
+  if (learning.running) return html`<span class="chip learns">Learning now</span>`;
+  const last = learning.last_run;
+  if (last && last.outcome === 'stopped') return html`<span class="chip bad">Last run stopped</span>`;
+  const waits = waiting && !waiting.error && waiting.ready ? html`<span class="muted">about ${plural(waiting.ready, 'chat')} waiting</span>` : '';
+  if (last && last.outcome === 'waiting for budget') return html`<span class="chip warn">Waiting to continue</span>${waits}`;
+  return html`<span class="chip">Idle</span>${waits}`;
+}
+
+function stages(data) {
+  const s = data.stages;
+  const working = s.agents.working_now;
+  const helped = s.helps.briefing_hits + s.helps.search_hits;
   return html`
-    <h3>What it knows <a class="aside" href="#/knowledge">See it all</a></h3>
-    <p><span class="big-number">${number(memories.active)}</span> <span class="muted">things, about ${plural(memories.systems || 0, 'system')} and project${memories.systems === 1 ? '' : 's'}</span></p>
-    ${memories.unfiled ? html`<p class="faint small">${plural(memories.unfiled, 'new thing is', 'new things are')} still being sorted.</p>` : ''}
-    <div class="kinds">${kinds.map(([kind, count]) => html`
-      <div class="row"><span>${kindWord(kind)}</span><div class="bar"><span data-width="${Math.round((count * 100) / top)}"></span></div><span class="n">${number(count)}</span></div>`)}</div>
-    <div class="mt-12">
-      <div class="stat-line"><span>You said so</span><span class="v">${number(verification.user_stated || 0)}</span></div>
-      <div class="stat-line"><span>Seen in action</span><span class="v">${number(verification.observed || 0)}</span></div>
-      <div class="stat-line"><span>Not checked yet</span><span class="v">${number(verification.unverified || 0)}</span></div>
-      <div class="stat-line"><span>Not used by an agent yet</span><span class="v">${number(memories.never_used)}</span></div>
+    <div class="stage" data-stage="agents">
+      <div class="label"><span class="icon">${icon('agents')}</span>Your agents work</div>
+      <div class="big" data-count="projects">${number(s.agents.projects.length)}</div>
+      <div class="what">${s.agents.projects.length === 1 ? 'project' : 'projects'} your agents worked in today${s.agents.projects.length ? html`: ${listWords(s.agents.projects)}` : ''}</div>
+      <div class="state">${working.length ? html`<span class="chip agents">Active in the last 30 min</span><span class="muted">${listWords(working, 2)}</span>` : html`<span class="chip">None in the last 30 min</span>`}</div>
+    </div>
+    <div class="stage" data-stage="learns">
+      <div class="label"><span class="icon">${icon('learns')}</span>It learns</div>
+      <div class="big" data-count="chats">${number(s.learns.chats)}</div>
+      <div class="what">${s.learns.chats === 1 ? 'chat' : 'chats'} read today, looking for things worth keeping</div>
+      <div class="state" id="learn-state">${learningState(data.learning, s.waiting)}</div>
+    </div>
+    <div class="stage" data-stage="remembers">
+      <div class="label"><span class="icon">${icon('remembers')}</span>It remembers</div>
+      <div class="big" data-count="added">${number(s.remembers.added)}</div>
+      <div class="what">new things today, out of ${number(data.memories.active)} it knows</div>
+      <div class="state">${s.remembers.tidied ? html`<span class="chip">${plural(s.remembers.tidied, 'note')} tidied up</span>` : html`<span class="chip">Nothing tidied today</span>`}</div>
+    </div>
+    <div class="stage" data-stage="helps">
+      <div class="label"><span class="icon">${icon('helps')}</span>Agents get help</div>
+      <div class="big" data-count="helped">${number(helped)}</div>
+      <div class="what">times today an agent got something back</div>
+      <div class="state"><span class="chip helps">${number(s.helps.briefing_hits)} at the start of work</span><span class="chip helps">${number(s.helps.search_hits)} of ${number(s.helps.searches)} look-ups found something</span></div>
     </div>`;
 }
 
-function agentsCard(agents) {
+function connections(data) {
+  const agents = data.agents;
+  const learning = data.learning;
+  const sharing = data.sharing;
+  return html`<ul class="conn">
+    ${agents.map((agent) => html`<li>
+      <span>${agent.name}</span>
+      ${!agent.installed ? html`<span class="chip">not installed</span>`
+        : agent.ok ? html`<span class="chip ok">settings connected</span>` : html`<span class="chip bad">needs attention</span>`}
+    </li>`)}
+    <li><span>Learning</span>${learning.enabled ? html`<span class="chip ok">on, using your ${learning.engine} sign-in</span>` : html`<span class="chip warn">off</span>`}</li>
+    <li><span>Model calls today</span><span class="muted">${number(learning.calls_today)} of ${number(learning.calls_per_day)} allowed for background learning</span></li>
+    ${sharing ? html`<li><span>Sharing with your other computers</span>${sharing.problem ? html`<span class="chip warn">last try failed</span>` : html`<span class="muted">last synced ${timeTag(sharing.last_success)}</span>`}</li>` : ''}
+  </ul>
+  <p class="faint small">The agent checks look at each agent’s settings; “Check everything” also starts KnowItAll2 the way an agent does.</p>`;
+}
+
+function bindHome(token) {
+  const doctor = main().querySelector('[data-action="doctor"]');
+  if (doctor) doctor.addEventListener('click', runDoctor);
+  const another = document.getElementById('another');
+  another.addEventListener('click', () => { state.traceSkip += 1; loadTrace(token); });
+}
+
+// Refresh Home's numbers in place, so opened details and the feed stay as they are.
+function updateHome(data) {
+  const flow = document.getElementById('flow');
+  if (!flow) return;
+  const flashes = [];
+  const old = {};
+  flow.querySelectorAll('[data-count]').forEach((element) => { old[element.dataset.count] = element.textContent; });
+  flow.innerHTML = part(stages(data));
+  flow.querySelectorAll('[data-count]').forEach((element) => {
+    if (old[element.dataset.count] !== undefined && old[element.dataset.count] !== element.textContent) flashes.push(element.closest('.stage'));
+  });
+  flashes.forEach((element) => flash(element));
+  const needs = document.getElementById('needs-you');
+  const fresh = part(needsYou(data));
+  if (needs.innerHTML !== fresh) needs.innerHTML = fresh;
+  document.getElementById('chart').innerHTML = part(chart(data.daily));
+  document.getElementById('connections').innerHTML = part(connections(data));
+}
+
+function updateLearningLive(feed) {
+  if (!state.home) return;
+  const learning = { ...state.home.learning, running: feed.running, now: feed.now };
+  const target = document.getElementById('learn-state');
+  if (target) target.innerHTML = part(learningState(learning, state.home.stages.waiting));
+}
+
+const NEXT_STAGE = { helps: 'agents', learns: 'agents', remembers: 'learns' };
+
+function addToFeed(events) {
+  const list = document.getElementById('feed');
+  if (!list) return;
+  const empty = document.getElementById('feed-empty');
+  if (empty) empty.remove();
+  // Oldest first, so the newest ends on top; at most a few animations at once.
+  const shown = new Set([...list.querySelectorAll('li[data-seq]')].map((row) => row.dataset.seq));
+  const ordered = events.slice().reverse().filter((event) => !shown.has(String(event.seq)));
+  ordered.forEach((event) => {
+    list.insertAdjacentHTML('afterbegin', part(eventRow(event, { isNew: true })));
+  });
+  while (list.children.length > 10) list.lastElementChild.remove();
+  ordered.slice(-4).forEach((event, index) => {
+    const stage = stageOf(event);
+    setTimeout(() => {
+      if (NEXT_STAGE[stage]) travel(NEXT_STAGE[stage], stage);
+      setTimeout(() => flash(document.querySelector(`.stage[data-stage="${stage}"]`)), NEXT_STAGE[stage] ? 600 : 0);
+    }, index * 900);
+  });
+}
+
+function reducedMotion() {
+  return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+function flash(element) {
+  if (!element) return;
+  element.classList.remove('flash');
+  void element.offsetWidth;   // restart the highlight
+  element.classList.add('flash');
+  setTimeout(() => element.classList.remove('flash'), 1400);
+}
+
+// A dot travels from one stage to the next, so a visitor sees the loop move.
+function travel(from, to) {
+  const flow = document.getElementById('flow');
+  if (!flow || reducedMotion() || window.innerWidth <= 1080 || !flow.animate) return;
+  const a = flow.querySelector(`.stage[data-stage="${from}"]`);
+  const b = flow.querySelector(`.stage[data-stage="${to}"]`);
+  if (!a || !b) return;
+  const box = flow.getBoundingClientRect();
+  const start = a.getBoundingClientRect();
+  const end = b.getBoundingClientRect();
+  const dot = document.createElement('span');
+  dot.className = 'packet ' + to;
+  dot.style.left = (start.right - box.left - 5) + 'px';
+  flow.appendChild(dot);
+  const distance = end.left - start.right;
+  dot.animate([
+    { opacity: 0, transform: 'translateX(0)' }, { opacity: 1, offset: 0.2 }, { opacity: 1, offset: 0.8 },
+    { opacity: 0, transform: `translateX(${distance}px)` },
+  ], { duration: 800, easing: 'ease-in-out' }).onfinish = () => dot.remove();
+}
+
+async function loadTrace(token) {
+  const target = document.getElementById('trace');
+  const another = document.getElementById('another');
+  try {
+    const data = await api('/api/trace?skip=' + state.traceSkip);
+    if (token !== state.gen) return;
+    target.innerHTML = part(traceView(data));
+    another.hidden = !data.count || data.count < 2;
+  } catch (error) {
+    if (token === state.gen) target.innerHTML = part(html`<p class="muted">${error.message}</p>`);
+  }
+}
+
+function traceView(data) {
+  const example = data.example;
+  if (!example) {
+    return html`<p class="muted">No memory has been learned from a chat in the last month yet. When one is, this shows its path from the chat to an agent that was given it.</p>`;
+  }
+  const { chat, learned, memory, uses } = example;
+  const agent = agentWord(chat.agent);
+  const kept = learned.outcome === 'updated' ? `updated a ${kindNoun(learned.kind)}` : `kept a new ${kindNoun(learned.kind)}`;
+  return html`<ol class="trace">
+    <li data-stage="agents"><span class="icon">${icon('agents')}</span><div>
+      <div class="when">${timeTag(chat.at)}</div>
+      <div class="what">${agent === 'KnowItAll2' ? 'A chat' : html`${agent} was working in a chat`}${chat.project_name ? html` in <b>${chat.project_name}</b>` : ''}</div></div></li>
+    <li data-stage="learns"><span class="icon">${icon('learns')}</span><div>
+      <div class="when">${timeTag(learned.at)}</div>
+      <div class="what">KnowItAll2 read the chat and ${kept}${memory.system_name ? html` about <b>${memory.system_name}</b>` : ''}</div>
+      ${details(html`${memory.headline ? html`<p><b>${memory.headline}</b></p>` : ''}<p class="exact">${memory.text}</p><p class="small"><a href="#/memories/${memory.id}">Open this memory</a></p>`, { show: 'What it kept' })}</div></li>
+    <li data-stage="remembers"><span class="icon">${icon('remembers')}</span><div>
+      <div class="what">${memory.status === 'active' ? 'It is in memory' : memory.status === 'superseded' ? 'It was later replaced by a newer version' : 'It was put away later'}
+        ${memory.verification ? verificationChip(memory.verification) : ''}</div>
+      ${memory.current_id ? html`<p class="small"><a href="#/memories/${memory.current_id}">See the newer version</a></p>` : ''}</div></li>
+    ${uses.length ? uses.map((use) => html`<li data-stage="helps"><span class="icon">${icon('helps')}</span><div>
+      <div class="when">${timeTag(use.at)}</div>
+      <div class="what">${use.operation === 'briefing'
+        ? html`${agentWord(use.agent)} got a briefing${use.project_name ? html` in <b>${use.project_name}</b>` : ''} that included it`
+        : html`${agentWord(use.agent)} looked something up${use.project_name ? html` in <b>${use.project_name}</b>` : ''} and got it back${use.position ? ` as match ${use.position} of ${use.results}` : ''}`}</div>
+      ${use.query ? details(html`<p>Search words: ${use.query}</p>`) : ''}</div></li>`)
+      : html`<li class="gap"><span class="icon">${icon('gap')}</span><div><div class="what muted">No later use recorded</div></div></li>`}
+    <li class="gap"><span class="icon">${icon('gap')}</span><div><div class="what muted">Whether the agent acted on it is not recorded</div></div></li>
+  </ol>`;
+}
+
+// The last two weeks: what KnowItAll2 took in, and how often an agent got something back.
+function chart(days) {
+  const width = 640; const height = 200; const left = 34; const bottom = 24; const top = 10;
+  const added = days.map((day) => day.learner + day.agent + day.user);
+  const helped = days.map((day) => (day.briefing_hits || 0) + day.recall_hits);
+  const max = Math.max(1, ...added, ...helped);
+  const slot = (width - left - 6) / days.length;
+  const y = (value) => top + (height - top - bottom) * (1 - value / max);
+  const out = [];
+  [0, 0.5, 1].forEach((share) => {
+    const value = Math.round(max * share);
+    out.push(`<line class="grid" x1="${left}" x2="${width - 4}" y1="${y(value).toFixed(1)}" y2="${y(value).toFixed(1)}"></line><text x="${left - 6}" y="${(y(value) + 4).toFixed(1)}" text-anchor="end">${value}</text>`);
+  });
+  days.forEach((day, index) => {
+    const x = left + index * slot + slot * 0.14;
+    const bar = slot * 0.34;
+    const label = new Date(day.day + 'T12:00:00');
+    const name = `${MONTHS[label.getMonth()]} ${label.getDate()}`;
+    out.push(`<rect class="added" x="${x.toFixed(1)}" y="${y(added[index]).toFixed(1)}" width="${bar.toFixed(1)}" height="${(y(0) - y(added[index])).toFixed(1)}" rx="2"><title>${esc(name)}: ${added[index]} new things</title></rect>`);
+    out.push(`<rect class="helped" x="${(x + bar + 2).toFixed(1)}" y="${y(helped[index]).toFixed(1)}" width="${bar.toFixed(1)}" height="${(y(0) - y(helped[index])).toFixed(1)}" rx="2"><title>${esc(name)}: an agent got something back ${helped[index]} times</title></rect>`);
+    if (index % 2 === (days.length - 1) % 2) out.push(`<text x="${(x + bar).toFixed(1)}" y="${height - 6}" text-anchor="middle">${index === days.length - 1 ? 'Today' : esc(name)}</text>`);
+  });
+  const imported = days.reduce((sum, day) => sum + day.import, 0);
   return html`
-    <h3>Your agents <button type="button" class="btn small" data-action="doctor">Check everything</button></h3>
-    ${agents.map((agent) => html`
-      <div class="agent-row">
-        <div>
-          <strong>${agent.name}</strong>
-          ${agent.installed && !agent.ok ? html`<ul class="checks">${agent.checks.filter((check) => !check.ok).map((check) => html`
-            <li><span class="bad">✗</span><span>${check.name}: ${check.detail}${check.fix ? html`<br><span class="faint">${check.fix}</span>` : ''}</span></li>`)}</ul>` : ''}
-        </div>
-        ${!agent.installed ? html`<span class="chip">not installed</span>`
-          : agent.ok ? html`<span class="chip ok">connected</span>` : html`<span class="chip bad">needs attention</span>`}
-      </div>`)}
-    <div id="doctor-result"></div>`;
+    <svg class="chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="Last 14 days: new things it took in, and times an agent got something back, per day">${raw(out.join(''))}</svg>
+    <div class="legend"><span class="added">New things it took in (learned, saved by agents, or from you)</span>
+      <span class="helped">Times an agent got something back: background with something in it, or a look-up that found something</span></div>
+    ${imported ? html`<p class="faint small">Not shown: ${plural(imported, 'thing')} brought in from another system.</p>` : ''}`;
 }
 
 async function runDoctor(event) {
@@ -612,62 +902,231 @@ async function runDoctor(event) {
   const target = document.getElementById('doctor-result');
   button.disabled = true;
   button.textContent = 'Checking…';
-  const pause = state.refresh;
-  state.refresh = null;
   try {
     const result = await api('/api/doctor', { method: 'POST', body: {} });
     target.innerHTML = part(html`
       <p class="mt-10"><strong>${result.ok ? 'Everything checks out.' : 'Some checks failed.'}</strong></p>
       <ul class="checks">${result.checks.map((check) => html`
-        <li><span class="${!check.ok ? 'bad' : check.fix ? 'warn' : 'ok'}">${!check.ok ? '✗' : check.fix ? '!' : '✓'}</span><span>${check.name}: ${check.detail}${check.fix ? html`<br><span class="faint">${check.fix}</span>` : ''}</span></li>`)}</ul>`);
+        <li><span class="${!check.ok ? 'bad' : check.fix ? 'warn' : 'ok'}" aria-hidden="true">${!check.ok ? '✗' : check.fix ? '!' : '✓'}</span><span><span class="sr-only">${!check.ok ? 'Failed: ' : check.fix ? 'Warning: ' : 'Passed: '}</span>${check.name}: ${check.detail}${check.fix ? html`<br><span class="faint">${check.fix}</span>` : ''}</span></li>`)}</ul>`);
   } catch (error) {
     target.innerHTML = part(html`<p class="notice bad mt-10">${error.message}</p>`);
   } finally {
     button.disabled = false;
     button.textContent = 'Check everything';
-    setTimeout(() => { if (state.view === 'overview' && !state.refresh) state.refresh = pause; }, 20000);
   }
 }
 
-/* ---------- What it knows ---------- */
+/* ---------- What it knows: systems, and every memory in one search ---------- */
 
-VIEWS.knowledge = async (args) => {
+const MEMORY_FILTERS = ['q', 'system', 'kind', 'verification', 'origin', 'status', 'sort', 'project'];
+const ORIGINS = { user: 'you', learner: 'learning', agent: 'agents', import: 'another system' };
+const SORTS = { recent: 'Recently confirmed', changed: 'Recently changed', used: 'Most used', unused: 'Never used', oldest: 'Oldest first' };
+
+VIEWS.knowledge = async (args, params, token) => {
   if (args[0]) {
-    await systemProfile(args[0]);
+    await systemProfile(args[0], token);
     return;
   }
-  const data = await api('/api/knowledge');
+  const data = await load(token, '/api/knowledge');
+  const filters = Object.fromEntries(MEMORY_FILTERS.map((name) => [name, params.get(name) || '']));
+  const listing = params.get('list') === '1' || MEMORY_FILTERS.some((name) => filters[name]);
+  setMain(knowledgePage(data, filters, listing), token);
+  bindKnowledge(data, filters, listing, token);
+};
+
+// Old addresses: a memory opens on its own page; a list of memories is What it knows in list mode.
+VIEWS.memories = async (args, params, token) => {
+  if (args[0]) {
+    await memoryDetail(args[0], token);
+    return;
+  }
+  const query = new URLSearchParams(params);
+  query.set('list', '1');
+  history.replaceState(null, '', '#/knowledge?' + query);
+  await VIEWS.knowledge([], query, token);
+};
+
+function knowledgePage(data, filters, listing) {
   const systems = data.areas.flatMap((area) => area.systems);
   const ready = systems.filter((item) => item.status.key === 'ready').length;
   const partial = systems.filter((item) => item.status.key === 'partial').length;
-  setMain(html`
-    ${pageHead('What KnowItAll2 knows', `${plural(systems.length, 'system and project', 'systems and projects')}. ${ready} ready to use, ${partial} partly known.`)}
-    ${data.unfiled ? html`<div class="notice info">${plural(data.unfiled, 'new thing is', 'new things are')} still being sorted in the background.</div>` : ''}
-    <div class="toolbar"><input class="input grow" type="search" id="system-filter" placeholder="Find a system" aria-label="Find a system"></div>
+  const total = systems.reduce((sum, item) => sum + item.memories, 0) + (data.general || 0);
+  return html`<div class="page">
+    ${pageHead('What it knows', `${plural(total, 'thing')} sorted under ${plural(systems.length, 'system and project', 'systems and projects')}: ${ready} ready to use, ${partial} partly known. Looking here never counts as an agent using a memory.`)}
+    <div class="search-row">
+      <label class="sr-only" for="know-search">Search everything it knows</label>
+      <input class="search" type="search" id="know-search" placeholder="Search everything it knows, for example “backup”" value="${filters.q}" autocomplete="off">
+      <button type="button" class="btn" id="browse-all" aria-pressed="${listing ? 'true' : 'false'}">${listing ? 'Show systems' : 'List every memory'}</button>
+    </div>
+    ${data.unfiled ? html`<p class="notice info">${plural(data.unfiled, 'new thing is', 'new things are')} still being sorted in the background.</p>` : ''}
+    <div id="know-body">${listing ? memoriesShell(filters, systems) : systemsView(data)}</div>
+  </div>`;
+}
+
+function systemCard(system) {
+  return html`<a class="system-card" href="#/knowledge/${system.id}" data-name="${system.name.toLowerCase()}">
+    <div class="system-top"><strong>${system.name}</strong><span class="chip ${STATUS_TONES[system.status.key] || ''}">${system.status.label}</span></div>
+    <p class="muted small clamp">${system.summary || 'A summary is being written.'}</p>
+    <p class="faint small">${plural(system.memories, 'thing')} known${system.missing ? ` · ${plural(system.missing, 'gap')}` : ''}</p>
+  </a>`;
+}
+
+function systemsView(data) {
+  return html`
+    <p class="muted small" id="system-match" hidden></p>
     ${data.areas.length ? data.areas.map((area) => html`
       <section class="area" data-area>
         <h2 class="area-title">${area.area}</h2>
-        <div class="system-grid">${area.systems.map((system) => html`
-          <a class="system-card" href="#/knowledge/${system.id}" data-name="${system.name.toLowerCase()}">
-            <div class="system-top"><strong>${system.name}</strong><span class="chip ${STATUS_TONES[system.status.key] || ''}">${system.status.label}</span></div>
-            <p class="muted small">${system.summary || 'A summary is being written.'}</p>
-            <p class="faint small">${plural(system.memories, 'thing')} known${system.missing ? ` · ${plural(system.missing, 'gap')}` : ''}</p>
-          </a>`)}</div>
+        <div class="system-grid">${area.systems.map(systemCard)}</div>
       </section>`) : html`<section class="card"><div class="empty"><h3>Nothing sorted yet</h3>KnowItAll2 sorts what it knows by system in the background, after learning.</div></section>`}
-    ${data.general ? html`<p class="muted mt-16">${plural(data.general, 'thing is', 'things are')} not about any one system. <a href="#/memories?system=none">See them</a></p>` : ''}`);
-  const filter = document.getElementById('system-filter');
-  filter.addEventListener('input', () => {
-    const wanted = filter.value.trim().toLowerCase();
-    main().querySelectorAll('.system-card').forEach((card) => { card.hidden = wanted && !card.dataset.name.includes(wanted); });
-    main().querySelectorAll('[data-area]').forEach((area) => { area.hidden = !area.querySelector('.system-card:not([hidden])'); });
-  });
-};
+    ${data.general ? html`<p class="muted">${plural(data.general, 'thing is', 'things are')} not about any one system. <a href="#/knowledge?system=none">See them</a></p>` : ''}`;
+}
 
-async function systemProfile(id, { keep = null } = {}) {
-  const data = await api('/api/knowledge/' + encodeURIComponent(id));
+function memoriesShell(filters, systems) {
+  const option = (value, label, current) => html`<option value="${value}" ${value === current ? raw('selected') : ''}>${label}</option>`;
+  const sorted = systems.slice().sort((a, b) => a.name.localeCompare(b.name));
+  return html`
+    <div class="toolbar" aria-label="Narrow the list">
+      <select class="input" data-filter="system" aria-label="System">
+        ${option('', 'Every system', filters.system)}
+        ${sorted.map((system) => option(system.id, system.name, filters.system))}
+        ${option('none', 'Not about any one system', filters.system)}
+      </select>
+      <select class="input" data-filter="kind" aria-label="Kind">
+        ${option('', 'Any kind', filters.kind)}${Object.entries(KIND_WORDS).map(([key, label]) => option(key, label, filters.kind))}
+      </select>
+      <select class="input" data-filter="verification" aria-label="How sure">
+        ${option('', 'However sure', filters.verification)}
+        ${Object.entries(VERIFICATION_WORDS).map(([key, label]) => option(key, label, filters.verification))}
+      </select>
+      <select class="input" data-filter="origin" aria-label="Where it came from">
+        ${option('', 'From anywhere', filters.origin)}
+        ${Object.entries(ORIGINS).map(([key, label]) => option(key, `From ${label}`, filters.origin))}
+      </select>
+      <select class="input" data-filter="status" aria-label="Status">
+        ${option('', 'Current', filters.status)}${option('inactive', 'Forgotten or replaced', filters.status)}
+      </select>
+      <select class="input" data-filter="sort" aria-label="Order">
+        ${Object.entries(SORTS).map(([key, label]) => option(key === 'recent' ? '' : key, label, filters.sort))}
+      </select>
+    </div>
+    <section class="card">
+      <p class="muted small" id="memory-summary" role="status">Loading…</p>
+      <ul class="list" id="memory-list"></ul>
+      <div class="more" id="memory-more" hidden><button type="button" class="btn">Show more</button></div>
+    </section>`;
+}
+
+function memoryRow(item) {
+  return html`
+    <li class="memory-row">
+      <a class="text" href="#/memories/${item.id}">${headlineOf(item)}</a>
+      <span class="meta">
+        ${item.system_name ? html`<a class="chip teal" href="#/knowledge/${item.system_id}">${item.system_name}</a>` : ''}
+        <span class="chip">${kindWord(item.kind)}</span>${verificationChip(item.verification)}
+        ${item.status !== 'active' ? html`<span class="chip warn">${item.status === 'superseded' ? 'replaced' : 'forgotten'}</span>` : ''}
+        <span>${item.recall_count ? `given to agents ${plural(item.recall_count, 'time')}` : 'not given to an agent yet'}</span>
+      </span>
+    </li>`;
+}
+
+function bindKnowledge(data, filters, listing, token) {
+  const search = document.getElementById('know-search');
+  const browse = document.getElementById('browse-all');
+  const systems = data.areas.flatMap((area) => area.systems);
+  let mode = listing;
+  let timer = null;
+  let generation = 0;
+  let offset = 0;
+
+  const address = () => {
+    const query = new URLSearchParams();
+    MEMORY_FILTERS.forEach((name) => { if (filters[name]) query.set(name, filters[name]); });
+    if (mode && ![...query.keys()].length) query.set('list', '1');
+    history.replaceState(null, '', '#/knowledge' + (query.toString() ? '?' + query : ''));
+  };
+
+  // A new query replaces the list (and an answer to an older query is dropped); "Show more" waits until
+  // the current query's list is in, so it never adds to the wrong list.
+  const loadList = async (append = false) => {
+    const mine = append ? generation : ++generation;
+    const query = new URLSearchParams();
+    MEMORY_FILTERS.forEach((name) => { if (filters[name]) query.set(name, filters[name]); });
+    if (append) query.set('offset', String(offset));
+    const moreButton = document.querySelector('#memory-more button');
+    if (moreButton) moreButton.disabled = true;
+    const result = await load(token, '/api/memories?' + query);
+    if (mine !== generation) return;
+    const list = document.getElementById('memory-list');
+    const summary = document.getElementById('memory-summary');
+    const more = document.getElementById('memory-more');
+    if (!list) return;
+    more.querySelector('button').disabled = false;
+    offset = result.offset + result.items.length;
+    const rows = part(result.items.map(memoryRow));
+    if (append) list.insertAdjacentHTML('beforeend', rows);
+    else list.innerHTML = rows || part(html`<li><div class="empty">Nothing matches.</div></li>`);
+    const matching = filters.q ? systems.filter((system) => system.name.toLowerCase().includes(filters.q.toLowerCase())) : [];
+    summary.innerHTML = part(html`${number(result.total)} ${result.total === 1 ? 'memory' : 'memories'}${filters.q ? ' match' : ''}${matching.length
+      ? html`. Systems named like this: ${raw(matching.slice(0, 6).map((system) => part(html`<a href="#/knowledge/${system.id}">${system.name}</a>`)).join(', '))}` : ''}`);
+    more.hidden = offset >= result.total;
+  };
+
+  const showList = () => {
+    mode = true;
+    browse.textContent = 'Show systems';
+    browse.setAttribute('aria-pressed', 'true');
+    document.getElementById('know-body').innerHTML = part(memoriesShell(filters, systems));
+    bindFilters();
+    address();
+    return loadList();
+  };
+  const showSystems = () => {
+    mode = false;
+    MEMORY_FILTERS.forEach((name) => { filters[name] = ''; });
+    search.value = '';
+    browse.textContent = 'List every memory';
+    browse.setAttribute('aria-pressed', 'false');
+    document.getElementById('know-body').innerHTML = part(systemsView(data));
+    address();
+  };
+  const bindFilters = () => {
+    main().querySelectorAll('[data-filter]').forEach((control) => {
+      control.addEventListener('change', () => {
+        filters[control.dataset.filter] = control.value;
+        address();
+        loadList().catch((error) => { if (!(error instanceof Stale)) toast(error.message, true); });
+      });
+    });
+    const more = document.getElementById('memory-more');
+    more.querySelector('button').addEventListener('click', () => loadList(true).catch((error) => { if (!(error instanceof Stale)) toast(error.message, true); }));
+  };
+
+  search.addEventListener('input', () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (token !== state.gen) return;   // the user left this page meanwhile
+      filters.q = search.value.trim();
+      if (!filters.q && !MEMORY_FILTERS.some((name) => name !== 'q' && filters[name]) && !mode) return;
+      const run = mode ? (address(), loadList()) : showList();
+      Promise.resolve(run).catch((error) => { if (!(error instanceof Stale)) toast(error.message, true); });
+    }, 250);
+  });
+  browse.addEventListener('click', () => {
+    if (mode) showSystems();
+    else showList().catch((error) => { if (!(error instanceof Stale)) toast(error.message, true); });
+  });
+  if (mode) {
+    bindFilters();
+    loadList().catch((error) => { if (!(error instanceof Stale)) toast(error.message, true); });
+  }
+}
+
+async function systemProfile(id, token, { keep = null } = {}) {
+  const data = await load(token, '/api/knowledge/' + encodeURIComponent(id));
   const facets = data.facets;
   const missing = data.missing;
-  setMain(html`
+  setMain(html`<div class="page">
     ${pageHead(data.name, data.summary || '', { back: ['#/knowledge', 'What it knows'] })}
     <section class="card">
       <div class="profile-top">
@@ -678,48 +1137,49 @@ async function systemProfile(id, { keep = null } = {}) {
       <dl class="profile">
         ${facets.map((facet) => html`
           <dt>${facet.label}</dt>
-          <dd><ul class="plain-list">${facet.memories.map((item, index) => html`
-            <li>${headlineOf(item)} ${details(`m-${item.id}-${index}`, memoryDetails(item), { show: 'details' })}</li>`)}</ul></dd>`)}
-        ${missing.map((item) => html`<dt>${item.label}</dt><dd class="unknown">Not known</dd>`)}
+          <dd><ul class="plain-list">${facet.memories.map((item) => html`
+            <li>${headlineOf(item)} ${details(memoryDetails(item))}</li>`)}</ul></dd>`)}
+        ${missing.map((item) => html`<dt>${item.label}</dt><dd class="unknown">Not known yet</dd>`)}
         ${data.elsewhere.length ? html`
           <dt>Filed under something else, and names it</dt>
-          <dd><ul class="plain-list">${data.elsewhere.map((item, index) => html`
-            <li>${headlineOf(item)} ${details(`e-${item.id}-${index}`, memoryDetails(item), { show: 'details' })}</li>`)}</ul></dd>` : ''}
+          <dd><ul class="plain-list">${data.elsewhere.map((item) => html`
+            <li>${headlineOf(item)} ${details(memoryDetails(item))}</li>`)}</ul></dd>` : ''}
       </dl>
     </section>
     ${(missing.length || data.gaps.length || data.finding) ? html`
-      <section class="card mt-16" id="missing-card">${missingCard(data)}</section>` : ''}
-    <section class="card mt-16">
-      <h3>Tell KnowItAll2 something about ${data.name}</h3>
+      <section class="card" id="missing-card">${missingCard(data)}</section>` : ''}
+    <section class="card">
+      <h2 class="card-title">Tell KnowItAll2 something about ${data.name}</h2>
       <div class="form-grid">
         <label for="tell-facet">Which part</label>
         <select class="input" id="tell-facet">${Object.entries(data.facet_labels).map(([key, label]) => html`<option value="${key}">${label}</option>`)}</select>
         <label for="tell-text">What to remember</label>
-        <textarea class="input" id="tell-text" maxlength="2000" placeholder="For example: the sign-in is in Vaultwarden, in the item named vcenter-admin. Never type the password itself."></textarea>
+        <textarea class="input" id="tell-text" maxlength="2000" placeholder="For example: the sign-in is in the password manager, in the item named after the server. Never type the password itself."></textarea>
       </div>
       <div class="btn-row mt-8"><button type="button" class="btn primary" id="tell-save">Save</button><span class="faint small">Saved as your own words.</span></div>
     </section>
-    <p class="mt-16"><a href="#/memories?system=${data.id}">All ${plural(data.memories, 'thing')} about ${data.name}, one by one</a></p>`);
+    <p><a href="#/knowledge?system=${data.id}">All ${plural(data.memories, 'thing')} about ${data.name}, one by one</a></p>
+  </div>`, token);
   if (keep) {
     // A refresh after a search finished: keep what the user was typing.
     document.getElementById('tell-facet').value = keep.facet;
     document.getElementById('tell-text').value = keep.text;
   }
-  bindSystemActions(data);
+  bindSystemActions(data, token);
   const looking = data.finding && data.finding.status === 'looking';
-  state.refresh = looking ? () => refreshFinding(id) : null;
+  state.refresh = looking ? () => refreshFinding(id, token) : null;
 }
 
 // While an agent looks, only the status line updates; when it is done, the whole profile does.
-async function refreshFinding(id) {
-  const data = await api('/api/knowledge/' + encodeURIComponent(id));
+async function refreshFinding(id, token) {
+  const data = await load(token, '/api/knowledge/' + encodeURIComponent(id));
   if (data.finding && data.finding.status === 'looking') {
     const line = document.getElementById('finding-status');
     if (line) line.innerHTML = part(findingResult(data.finding));
     return;
   }
   const keep = { facet: document.getElementById('tell-facet').value, text: document.getElementById('tell-text').value };
-  await systemProfile(id, { keep });
+  await systemProfile(id, token, { keep });
   toast(data.finding && data.finding.status === 'done' ? 'The agent finished looking.' : 'The search stopped.');
 }
 
@@ -729,7 +1189,7 @@ function missingCard(data) {
   const finding = data.finding;
   const looking = finding && finding.status === 'looking';
   return html`
-    <h3>What's missing</h3>
+    <h2 class="card-title">What’s missing</h2>
     ${labels.length ? html`<ul class="gap-list">${labels.map((label) => html`<li><span>${label}</span></li>`)}</ul>`
       : html`<p class="muted">Nothing is missing now.</p>`}
     ${labels.length ? html`<div class="btn-row mt-12">
@@ -765,7 +1225,7 @@ function findingResult(finding) {
     </div>`;
 }
 
-function bindSystemActions(data) {
+function bindSystemActions(data, token) {
   const facet = document.getElementById('tell-facet');
   const text = document.getElementById('tell-text');
   const find = document.getElementById('find-out');
@@ -775,8 +1235,9 @@ function bindSystemActions(data) {
       try {
         const result = await api(`/api/knowledge/${data.id}/find-out`, { method: 'POST', body: {} });
         toast(result.message);
-        await systemProfile(data.id, { keep: { facet: facet.value, text: text.value } });
+        await systemProfile(data.id, token, { keep: { facet: facet.value, text: text.value } });
       } catch (error) {
+        if (error instanceof Stale) return;
         toast(error.message, true);
         find.disabled = false;
       }
@@ -788,7 +1249,7 @@ function bindSystemActions(data) {
     try {
       const result = await api(`/api/knowledge/${data.id}/tell`, { method: 'POST', body: { facet: facet.value, text: text.value } });
       toast(result.message);
-      route();
+      route({ scroll: false, quiet: true });
     } catch (error) {
       toast(error.message, true);
       button.disabled = false;
@@ -800,120 +1261,17 @@ function memoryDetails(item) {
   return html`
     <p class="exact">${item.text}</p>
     <p class="meta">${kindWord(item.kind)} · ${verificationChip(item.verification)} · ${scopeWord(item)}
-      · learned ${when(item.created_at)}${item.source_agent ? ` via ${item.source_agent}` : ''}
+      · learned ${when(item.created_at)}${item.source_agent ? ` via ${agentWord(item.source_agent)}` : ''}
       · <a href="#/memories/${item.id}">open</a></p>`;
 }
 
-/* ---------- Memories ---------- */
-
-const MEMORY_FILTERS = ['q', 'system', 'kind', 'verification', 'origin', 'status', 'sort', 'project'];
-const ORIGINS = { user: 'you', learner: 'learning', agent: 'agents', import: 'another system' };
-const SORTS = { recent: 'Recently confirmed', changed: 'Recently changed', used: 'Most used', unused: 'Never used', oldest: 'Oldest first' };
-
-VIEWS.memories = async (args, params) => {
-  if (args[0]) {
-    await memoryDetail(args[0]);
-    return;
-  }
-  const filters = Object.fromEntries(MEMORY_FILTERS.map((name) => [name, params.get(name) || '']));
-  const known = await api('/api/knowledge');
-  setMain(memoriesShell(filters, known));
-  const list = document.getElementById('memory-list');
-  const summary = document.getElementById('memory-summary');
-  const more = document.getElementById('memory-more');
-  let offset = 0;
-  let generation = 0;
-
-  const load = async (append = false) => {
-    const mine = ++generation;
-    const query = new URLSearchParams();
-    MEMORY_FILTERS.forEach((name) => { if (filters[name]) query.set(name, filters[name]); });
-    if (append) query.set('offset', String(offset));
-    const data = await api('/api/memories?' + query);
-    if (mine !== generation) return;
-    offset = data.offset + data.items.length;
-    const rows = part(data.items.map(memoryRow));
-    if (append) list.insertAdjacentHTML('beforeend', rows);
-    else list.innerHTML = rows || part(html`<li><div class="empty">Nothing matches.</div></li>`);
-    bindToggles(list);
-    summary.textContent = `${number(data.total)} ${data.total === 1 ? 'thing' : 'things'}${filters.q ? ' match' : ''}`;
-    more.hidden = offset >= data.total;
-    const shown = new URLSearchParams(query);
-    shown.delete('offset');
-    history.replaceState(null, '', '#/memories' + (shown.toString() ? '?' + shown : ''));
-  };
-
-  let timer = null;
-  main().querySelectorAll('[data-filter]').forEach((control) => {
-    const update = () => {
-      filters[control.dataset.filter] = control.value;
-      clearTimeout(timer);
-      timer = setTimeout(() => load().catch((error) => toast(error.message, true)), control.tagName === 'INPUT' ? 250 : 0);
-    };
-    control.addEventListener(control.tagName === 'INPUT' ? 'input' : 'change', update);
-  });
-  more.querySelector('button').addEventListener('click', () => load(true).catch((error) => toast(error.message, true)));
-  await load();
-};
-
-function memoriesShell(filters, known) {
-  const option = (value, label, current) => html`<option value="${value}" ${value === current ? raw('selected') : ''}>${label}</option>`;
-  const systems = known.areas.flatMap((area) => area.systems).sort((a, b) => a.name.localeCompare(b.name));
-  return html`
-    ${pageHead('Memories', 'Each thing KnowItAll2 knows, in a sentence. Looking here never counts as an agent using it.')}
-    <div class="toolbar">
-      <input class="input grow" type="search" placeholder="Search" data-filter="q" value="${filters.q}" aria-label="Search">
-      <select class="input" data-filter="system" aria-label="System">
-        ${option('', 'Every system', filters.system)}
-        ${systems.map((system) => option(system.id, system.name, filters.system))}
-        ${option('none', 'Not about any one system', filters.system)}
-      </select>
-      <select class="input" data-filter="kind" aria-label="Kind">
-        ${option('', 'Any kind', filters.kind)}${Object.entries(KIND_WORDS).map(([key, label]) => option(key, label, filters.kind))}
-      </select>
-      <select class="input" data-filter="verification" aria-label="How sure">
-        ${option('', 'However sure', filters.verification)}
-        ${Object.entries(VERIFICATION_WORDS).map(([key, label]) => option(key, label, filters.verification))}
-      </select>
-      <select class="input" data-filter="origin" aria-label="Where it came from">
-        ${option('', 'From anywhere', filters.origin)}
-        ${Object.entries(ORIGINS).map(([key, label]) => option(key, `From ${label}`, filters.origin))}
-      </select>
-      <select class="input" data-filter="status" aria-label="Status">
-        ${option('', 'Current', filters.status)}${option('inactive', 'Forgotten or replaced', filters.status)}
-      </select>
-      <select class="input" data-filter="sort" aria-label="Order">
-        ${Object.entries(SORTS).map(([key, label]) => option(key === 'recent' ? '' : key, label, filters.sort))}
-      </select>
-    </div>
-    <section class="card">
-      <p class="muted small" id="memory-summary">Loading…</p>
-      <ul class="list" id="memory-list"></ul>
-      <div class="more" id="memory-more" hidden><button type="button" class="btn">Show more</button></div>
-    </section>`;
-}
-
-function memoryRow(item) {
-  return html`
-    <li class="memory-row">
-      <a class="text" href="#/memories/${item.id}">${headlineOf(item)}</a>
-      <span class="meta">
-        ${item.system_name ? html`<a class="chip teal" href="#/knowledge/${item.system_id}">${item.system_name}</a>` : ''}
-        <span class="chip">${kindWord(item.kind)}</span>${verificationChip(item.verification)}
-        ${item.status !== 'active' ? html`<span class="chip warn">${item.status === 'superseded' ? 'replaced' : 'forgotten'}</span>` : ''}
-        <span>${item.recall_count ? `used ${plural(item.recall_count, 'time')}` : 'not used yet'}</span>
-        ${details(`d-${item.id}`, memoryDetails(item), { show: 'details' })}
-      </span>
-    </li>`;
-}
-
-async function memoryDetail(id) {
-  const data = await api('/api/memories/' + encodeURIComponent(id));
+async function memoryDetail(id, token) {
+  const data = await load(token, '/api/memories/' + encodeURIComponent(id));
   const item = data.memory;
   const uses = item.uses || {};
   const active = item.status === 'active';
-  setMain(html`
-    ${pageHead(headlineOf(item), '', { back: ['#/memories', 'Memories'] })}
+  setMain(html`<div class="page">
+    ${pageHead(headlineOf(item), '', { back: ['#/knowledge', 'What it knows'] })}
     <section class="card">
       <p class="muted small">Exact wording</p>
       <div class="memory-text">${item.text}</div>
@@ -925,10 +1283,10 @@ async function memoryDetail(id) {
       </div>
       <div id="memory-form"></div>
     </section>
-    ${data.questions.length ? html`<div class="notice info mt-16">There is an open question about this. <a href="#/questions">See it</a></div>` : ''}
-    <div class="grid-2 mt-16">
+    ${data.questions.length ? html`<div class="notice info">There is an open question about this. <a href="#/questions">See it</a></div>` : ''}
+    <div class="two even">
       <section class="card">
-        <h3>About it</h3>
+        <h2 class="card-title">About it</h2>
         <dl class="kv">
           <dt>Kind</dt><dd>${kindWord(item.kind)}</dd>
           ${item.system_name ? html`<dt>About</dt><dd><a href="#/knowledge/${item.system_id}">${item.system_name}</a>${item.facet_label ? ` (${item.facet_label.toLowerCase()})` : ''}</dd>` : ''}
@@ -940,25 +1298,24 @@ async function memoryDetail(id) {
         </dl>
       </section>
       <section class="card">
-        <h3>Where it came from, and its use</h3>
+        <h2 class="card-title">Where it came from, and its use</h2>
         <dl class="kv">
-          <dt>Learned</dt><dd>${fullTime(item.created_at)}${item.source_agent ? ` via ${item.source_agent}` : ''}${item.source_kind === 'user' ? ' (your words)' : ''}</dd>
+          <dt>Learned</dt><dd>${fullTime(item.created_at)}${item.source_agent ? ` via ${agentWord(item.source_agent)}` : ''}${item.source_kind === 'user' ? ' (your words)' : ''}</dd>
           ${item.confirmed_at && item.confirmed_at !== item.created_at ? html`<dt>Last confirmed</dt><dd>${fullTime(item.confirmed_at)}</dd>` : ''}
-          <dt>Used</dt><dd>${item.recall_count ? `${plural(item.recall_count, 'time')}: ${plural(uses.briefing || 0, 'session start')}, ${plural(uses.recall || 0, 'search', 'searches')}` : 'not given to an agent yet'}</dd>
-          ${item.last_used_at ? html`<dt>Last used</dt><dd>${fullTime(item.last_used_at)}</dd>` : ''}
+          <dt>Given to agents</dt><dd>${item.recall_count ? `${plural(item.recall_count, 'time')}: ${plural(uses.briefing || 0, 'time')} at the start of work, ${plural(uses.recall || 0, 'look-up')}` : 'not given to an agent yet'}</dd>
+          ${item.last_used_at ? html`<dt>Last given</dt><dd>${fullTime(item.last_used_at)}</dd>` : ''}
         </dl>
-        ${details('tech-' + item.id, html`<dl class="kv"><dt>Id</dt><dd class="mono">${item.id}</dd>
-          ${item.source_session ? html`<dt>Session</dt><dd class="mono">${item.source_session}</dd>` : ''}
+        ${details(html`<dl class="kv"><dt>Id</dt><dd class="mono">${item.id}</dd>
+          ${item.source_session ? html`<dt>Chat</dt><dd class="mono">${item.source_session}</dd>` : ''}
           ${item.subjects.length ? html`<dt>Labels</dt><dd>${item.subjects.join(', ')}</dd>` : ''}</dl>`, { show: 'Technical details' })}
       </section>
     </div>
-    <section class="card mt-16">
-      <h3>History</h3>
-      ${data.events.length ? html`<ul class="list" id="events">${data.events.map((event) => eventRow(event))}</ul>`
+    <section class="card">
+      <h2 class="card-title">History</h2>
+      ${data.events.length ? html`<ul class="feed">${data.events.map((event) => eventRow(event))}</ul>`
         : html`<div class="empty">Nothing has happened to it yet.</div>`}
-    </section>`);
-  const list = document.getElementById('events');
-  if (list) bindEvents(list);
+    </section>
+  </div>`, token);
   bindMemoryActions(item);
 }
 
@@ -968,7 +1325,7 @@ function bindMemoryActions(item) {
     const result = await api(`/api/memories/${encodeURIComponent(item.id)}/${action}`, { method: 'POST', body });
     toast(result.message);
     if (result.id && result.id !== item.id) location.hash = '#/memories/' + result.id;
-    else route();
+    else route({ scroll: false, quiet: true });
   };
   document.querySelectorAll('#memory-actions [data-act]').forEach((button) => {
     button.addEventListener('click', async () => {
@@ -991,7 +1348,7 @@ function bindMemoryActions(item) {
       }
       const field = form.querySelector('textarea, input');
       field.focus();
-      form.querySelector('[data-cancel]').addEventListener('click', () => { form.innerHTML = ''; });
+      form.querySelector('[data-cancel]').addEventListener('click', () => { form.innerHTML = ''; button.focus(); });
       form.querySelector('[data-go]').addEventListener('click', async (click) => {
         click.currentTarget.disabled = true;
         try {
@@ -1007,42 +1364,48 @@ function bindMemoryActions(item) {
 
 /* ---------- Questions ---------- */
 
-VIEWS.questions = async () => {
+VIEWS.questions = async (args, params, token) => {
   let last = '';
-  const load = async () => {
-    const data = await api('/api/questions');
+  let tab = params.get('tab') || '';
+  const render = async () => {
+    const data = await load(token, '/api/questions');
     updateQuestionCount(data.for_you.length);
-    const signature = JSON.stringify(data);
+    if (!tab) tab = data.for_you.length ? 'you' : data.in_progress.length ? 'looking' : 'you';
+    const signature = JSON.stringify(data) + tab;
     if (signature === last) { refreshTimes(); return; }
     last = signature;
-    setMain(questionsPage(data));
+    setMain(questionsPage(data, tab), token);
+    main().querySelectorAll('[data-tab]').forEach((button) => {
+      button.addEventListener('click', () => {
+        tab = button.dataset.tab;
+        last = '';
+        render().catch(() => {});
+      });
+    });
     bindQuestions();
   };
-  await load();
-  state.refresh = load;
+  await render();
+  state.refresh = render;
 };
 
-function questionsPage(data) {
-  return html`
-    ${pageHead('Questions', 'KnowItAll2 settles what it can, then asks an agent to check. You only see what is still unclear, or what is yours to decide.', { live: true })}
-    ${data.for_you.length ? html`<div class="stack">${data.for_you.map(questionCard)}</div>`
-      : html`<section class="card"><div class="empty"><h3>Nothing needs you</h3>${data.in_progress.length ? 'The questions below are being looked into.' : 'When something is unclear and only you can settle it, it shows up here.'}</div></section>`}
-    ${data.in_progress.length ? html`
-      <section class="card mt-16">
-        <h3>Being looked into</h3>
-        <ul class="list">${data.in_progress.map((item) => html`
-          <li class="event">${timeTag(item.created_at, 'time')}
-            <div class="body"><div class="summary">${item.plain}</div>
-              <div class="meta"><span class="chip accent">${stageWords(item)}</span>${item.stage === 'unresolved' ? html`<span class="faint small">Nothing shows yet which is right, so both are kept and marked as disputed.</span>` : ''}</div></div></li>`)}</ul>
-      </section>` : ''}
-    ${data.answered.length ? html`
-      <section class="card mt-16">
-        <h3>Recently settled</h3>
-        <ul class="list">${data.answered.map((item) => html`
-          <li class="event">${timeTag(item.answered_at, 'time')}
-            <div class="body"><div class="summary">${item.prompt}</div>
-              <div class="meta"><span class="chip ok">${item.answer_label}</span><span class="faint small">settled by ${item.settled_by}</span></div></div></li>`)}</ul>
-      </section>` : ''}`;
+function questionsPage(data, tab) {
+  const tabButton = (key, label, count) => html`<button type="button" role="tab" data-tab="${key}" aria-selected="${tab === key ? 'true' : 'false'}">${label}<span class="n">${number(count)}</span></button>`;
+  return html`<div class="page">
+    ${pageHead('Questions', 'When KnowItAll2 is unsure, it asks. It settles what it can and asks an agent to check; you only see what is still unclear or yours to decide.')}
+    <div class="tabs" role="tablist" aria-label="Which questions">
+      ${tabButton('you', 'Need your answer', data.for_you.length)}${tabButton('looking', 'Being looked into', data.in_progress.length)}${tabButton('settled', 'Recently settled', data.answered.length)}
+    </div>
+    ${tab === 'you' ? (data.for_you.length ? html`<div class="stack">${data.for_you.map(questionCard)}</div>`
+      : html`<section class="card"><div class="empty"><h3>Nothing needs your answer</h3>${data.in_progress.length ? 'Some questions are being looked into; see the next tab.' : 'When something is unclear and only you can settle it, it shows up here and on Home.'}</div></section>`)
+    : tab === 'looking' ? html`<section class="card">${data.in_progress.length ? html`<ul class="list">${data.in_progress.map((item) => html`
+          <li class="row-item"><div><div>${item.plain}</div>
+            <div class="meta"><span class="chip accent">${stageWords(item)}</span>${item.stage === 'unresolved' ? html`<span class="faint small">Nothing shows yet which is right, so both are kept and marked as disputed.</span>` : ''}</div></div>
+            ${timeTag(item.created_at)}</li>`)}</ul>` : html`<div class="empty">Nothing is being looked into.</div>`}</section>`
+    : html`<section class="card">${data.answered.length ? html`<ul class="list">${data.answered.map((item) => html`
+          <li class="row-item"><div><div>${item.prompt}</div>
+            <div class="meta"><span class="chip ok">${item.answer_label}</span><span class="faint small">settled by ${item.settled_by}</span></div></div>
+            ${timeTag(item.answered_at)}</li>`)}</ul>` : html`<div class="empty">Nothing settled recently.</div>`}</section>`}
+  </div>`;
 }
 
 function stageWords(item) {
@@ -1061,7 +1424,7 @@ function questionCard(question) {
   const choices = question.labels;
   return html`
     <section class="card question" data-question="${question.id}">
-      <div class="line"><span class="kind">${QUESTION_TITLES[question.kind] || 'Question'}</span> <span class="faint small">asked ${when(question.created_at)}</span></div>
+      <div class="line"><h2 class="kind">${QUESTION_TITLES[question.kind] || 'Question'}</h2> <span class="faint small">asked ${when(question.created_at)}</span></div>
       <p class="prompt">${question.plain}</p>
       ${question.context ? html`<p class="faint small">${question.context}</p>` : ''}
       ${question.reason ? html`<p class="muted small">${question.reason}</p>` : ''}
@@ -1069,19 +1432,19 @@ function questionCard(question) {
         ${choices.map((option) => html`<button type="button" class="btn" data-choice="${option.key}">${option.label}</button>`)}
         <button type="button" class="btn quiet" data-choice="not_sure">Not sure: leave things as they are</button>
       </div>
-      ${details('q-' + question.id, html`
-        <div class="${question.memories.length > 1 ? 'grid-2' : ''}">
+      ${details(html`
+        <div class="${question.memories.length > 1 ? 'two even' : ''}">
           ${question.memories.map((memory, index) => html`
             <div class="card inner">
               ${question.kind === 'conflict' ? html`<p class="muted small">${index === 0 ? 'The older note' : 'The newer note'}</p>` : ''}
               <p>${headlineOf(memory)}</p>
               <p class="exact">${memory.text}</p>
               <div class="meta">${verificationChip(memory.verification)}
-                <span class="faint small">learned ${when(memory.created_at)}${memory.source_agent ? ` via ${memory.source_agent}` : ''}</span>
+                <span class="faint small">learned ${when(memory.created_at)}${memory.source_agent ? ` via ${agentWord(memory.source_agent)}` : ''}</span>
                 <a class="small" href="#/memories/${memory.id}">open</a></div>
             </div>`)}
         </div>
-        ${question.findings.length ? html`<p class="muted small mt-8">What was found so far:</p><ul class="plain-list small">${question.findings.map((finding) => html`<li>${finding}</li>`)}</ul>` : ''}`)}
+        ${question.findings.length ? html`<p class="muted small mt-8">What was found so far:</p><ul class="plain-list small">${question.findings.map((finding) => html`<li>${finding}</li>`)}</ul>` : ''}`, { show: 'Show the notes' })}
     </section>`;
 }
 
@@ -1096,7 +1459,7 @@ function bindQuestions() {
           });
           toast('Thanks. ' + (button.dataset.choice === 'not_sure' ? 'Left as it is.' : 'Done.'));
           updateQuestionCount(result.remaining);
-          route();
+          route({ scroll: false, quiet: true });
         } catch (error) {
           toast(error.message, true);
           card.querySelectorAll('button').forEach((other) => { other.disabled = false; });
@@ -1108,78 +1471,164 @@ function bindQuestions() {
 
 /* ---------- Learning ---------- */
 
-VIEWS.learning = async () => {
+VIEWS.learning = async (args, params, token) => {
   let last = '';
-  let openRun = null;
-  const load = async () => {
-    const data = await api('/api/learning');
-    const signature = JSON.stringify([data.runs, data.running, data.waiting, data.calls_today, data.week, data.now,
-      data.news]);
+  const render = async () => {
+    const data = await load(token, '/api/learning');
+    const signature = JSON.stringify([data.runs, data.running, data.waiting, data.calls_today, data.week, data.now, data.news]);
     if (signature === last) { refreshTimes(); return; }
-    const firstRender = !last;
+    const first = !last;
     last = signature;
-    if (firstRender) {
-      setMain(learningPage(data));
+    if (first) {
+      setMain(learningPage(data), token);
       bindLearningSettings(data);
-      loadCatchUp();
+      document.getElementById('catch-up-start').addEventListener('click', () => loadCatchUp(token));
     } else {
+      document.getElementById('learning-now').innerHTML = part(learningNow(data));
+      document.getElementById('learning-limit').innerHTML = part(learningLimit(data));
+      applyWidths(document.getElementById('learning-limit'));
       const news = document.getElementById('learning-news');
+      const open = new Set([...news.querySelectorAll('details[open]')].map((element) => element.dataset.id));
       news.innerHTML = part(learningNews(data));
-      bindToggles(news);
-      document.getElementById('learning-status').innerHTML = part(learningStatus(data));
+      news.querySelectorAll('details[data-id]').forEach((element) => { if (open.has(element.dataset.id)) element.open = true; });
       document.getElementById('learning-week').innerHTML = part(learningWeek(data.week));
       applyWidths(document.getElementById('learning-week'));
       document.getElementById('learning-runs').innerHTML = part(learningRuns(data.runs));
     }
-    bindLearningLive(() => openRun, (run) => { openRun = run; });
-    if (openRun) await showRun(openRun);
+    bindLearningLive(token);
   };
-  await load();
-  state.refresh = load;
+  await render();
+  state.refresh = render;
 };
 
-function learningPage(data) {
-  return html`
-    ${pageHead('Learning', 'KnowItAll2 learns as you work: when you commit, when a session ends, or when you ask your agent to.', { live: true })}
-    <section class="card" id="learning-news">${learningNews(data)}</section>
-    <div class="grid-2 mt-16">
-      <section class="card" id="learning-status">${learningStatus(data)}</section>
-      <section class="card">
-        <h3>How it works</h3>
-        <p class="muted">When a turn ends with a commit, when a Claude Code session ends, or when you ask your agent to learn, KnowItAll2 sends a cleaned-up excerpt of the session (passwords and keys removed) to your own ${data.settings.backend === 'codex-cli' ? 'Codex' : 'Claude Code'} account and asks what is worth remembering. It runs on its own, so your agent never waits, and it tells you in the session what it learned. Sessions that ended without any of those are read a while after they go quiet.</p>
-        <p class="muted">It keeps an idea only if the agent can point to where it saw it, and only your own words become rules. Afterwards it tidies up: merging duplicates, replacing outdated notes, and sorting everything by system.</p>
-      </section>
-    </div>
-    <section class="card mt-16" id="learning-week">${learningWeek(data.week)}</section>
-    <section class="card mt-16"><h3>Recent runs <span class="aside">choose one to see every idea it considered</span></h3><div id="learning-runs">${learningRuns(data.runs)}</div><div id="run-detail"></div></section>
-    <section class="card mt-16" id="catch-up"><h3>Past sessions not learned yet</h3><p class="muted">Looking…</p></section>
-    <section class="card mt-16">${learningSettings(data)}</section>`;
+function engineName(data) {
+  const engine = data.engines[data.settings.backend] || { name: data.settings.backend };
+  return engine.name;
 }
 
-function learningStatus(data) {
+function learningPage(data) {
+  return html`<div class="page">
+    ${pageHead('Learning', `When a chat with an agent ends (or you commit, or ask it to), KnowItAll2 reads it and keeps what will be useful later. It uses your own ${engineName(data)} sign-in, within a daily limit you set.`)}
+    <div class="two even">
+      <section class="card" id="learning-now">${learningNow(data)}</section>
+      <section class="card" id="learning-limit">${learningLimit(data)}</section>
+    </div>
+    <section class="card">
+      <div class="card-head"><h2>Recent reviews</h2><span class="sub">What it kept and turned down, with reasons</span></div>
+      <div id="learning-news">${learningNews(data)}</div>
+    </section>
+    <section class="card" id="learning-week">${learningWeek(data.week)}</section>
+    <section class="card">
+      <div class="card-head"><h2>Every learning run</h2><span class="sub">Open one to see every idea it considered</span></div>
+      <div id="learning-runs">${learningRuns(data.runs)}</div>
+    </section>
+    <section class="card" id="catch-up">
+      <h2 class="card-title">Past chats not learned yet</h2>
+      <p class="muted">Chats from before KnowItAll2 was set up, or skipped because an older system was thought to have learned them. Learning from them costs model calls, so you choose. Looking for them reads every chat file, which can take a while.</p>
+      <div class="btn-row mt-8"><button type="button" class="btn" id="catch-up-start">Look for past chats</button></div>
+    </section>
+    <section class="card">${learningSettings(data)}</section>
+  </div>`;
+}
+
+const STEPS = [['reading', 'Reading the chat'], ['checking', 'Checking each idea'], ['saving', 'Saving the good ones']];
+
+function learningNow(data) {
   const settings = data.settings;
   const engine = data.engines[settings.backend] || { name: settings.backend, found: false };
-  const waiting = data.waiting || {};
   const lastRun = data.runs[0];
-  const used = Math.round((data.calls_today * 100) / Math.max(1, settings.max_calls_per_day));
+  const now = data.now;
+  let chip = html`<span class="chip">Idle</span>`;
+  if (!settings.enabled) chip = html`<span class="chip warn">Off</span>`;
+  else if (!engine.found) chip = html`<span class="chip bad">${engine.name} not found on this computer</span>`;
+  else if (now || data.running) chip = html`<span class="chip learns">Learning now</span>`;
+  else if (lastRun && lastRun.outcome === 'stopped') chip = html`<span class="chip bad">Last run stopped</span>`;
+  else if (lastRun && lastRun.outcome === 'waiting for budget') chip = html`<span class="chip warn">Waiting to continue</span>`;
   return html`
-    <h3>Right now</h3>
-    <p>${settings.enabled ? html`<span class="chip ok">On</span>` : html`<span class="chip warn">Off</span>`}
-      ${data.running ? html`<span class="chip accent">Learning right now</span>` : ''}
-      <span class="muted">using your ${engine.name} sign-in</span>
-      ${engine.found ? '' : html`<span class="chip bad">${engine.name} not found on this computer</span>`}</p>
-    <div class="stat-line"><span>Last run</span><span class="v">${lastRun ? html`${timeTag(lastRun.at)} ${outcomeChip(lastRun.outcome)}` : 'not yet'}</span></div>
-    <div class="stat-line"><span>Sessions ready to read</span><span class="v">${waiting.error ? html`<span class="faint">${waiting.error}</span>` : number(waiting.ready)}</span></div>
-    <div class="stat-line"><span>Sessions still going</span><span class="v">${waiting.error ? '' : number(waiting.active)}</span></div>
-    <div class="stat-line"><span>Final reviews needing retry</span><span class="v">${number((data.review_progress || {}).final_pending)}</span></div>
-    <div class="stat-line"><span>Memories awaiting source review</span><span class="v">${number((data.review_progress || {}).source_pending)}</span></div>
-    ${(data.review_progress || {}).history_holds ? html`<div class="stat-line"><span>History repairs in progress</span><span class="v">${number(data.review_progress.history_holds)}</span></div>` : ''}
-    <div class="stat-line"><span>Model calls in the last 24 hours</span><span class="v">${number(data.calls_today)} of ${number(settings.max_calls_per_day)} allowed</span></div>
-    <div class="bar ${used >= 90 ? 'warn' : ''} bar-gap"><span data-width="${used}"></span></div>
-    <div class="btn-row mt-8">
+    <div class="card-head"><h2>Right now</h2>${chip}</div>
+    ${now ? html`<p>${now.doing}${now.folder ? ` in ${now.folder}` : ''}${now.why ? ` (${now.why})` : ''}. <span class="faint small">Started ${timeTag(now.since)}.</span></p>`
+      : !settings.enabled ? html`<p>Learning is off, so KnowItAll2 only keeps what agents save on purpose. Turn it on in the settings below.</p>`
+      : lastRun ? html`<p>Last run ${timeTag(lastRun.at)}: ${learningSentence(lastRun)}</p>`
+      : html`<p class="muted">It has not run yet. It learns when you commit, when a chat ends, or when you ask your agent to.</p>`}
+    <div class="btn-row mt-12">
       <button type="button" class="btn primary" data-learning="run" ${!settings.enabled || data.running ? raw('disabled') : ''}>Learn now</button>
       <span class="faint small">${settings.enabled ? 'It runs in the background; this page updates as it goes.' : 'Turn learning on below first.'}</span>
     </div>`;
+}
+
+function waitingLine(waiting) {
+  if (!waiting || (!waiting.as_of && waiting.refreshing)) return html`<span class="muted">counting… (it reads every chat file, so it takes a moment)</span>`;
+  if (waiting.error && waiting.ready === undefined) return html`<span class="faint">Could not count: ${waiting.error}</span>`;
+  const note = waiting.refreshing ? '; counting again now'
+    : waiting.failed_at ? '; counting again failed, and it tries again in a few minutes'
+    : waiting.stale ? '; this count is old' : '';
+  return html`About ${plural(waiting.ready || 0, 'chat')} <span class="muted">(an estimate, counted ${timeTag(waiting.as_of)}${note})</span>
+    ${waiting.failed_at && waiting.error ? details(html`<p class="exact">${waiting.error}</p>`) : ''}`;
+}
+
+function learningLimit(data) {
+  const settings = data.settings;
+  const used = Math.round((data.calls_today * 100) / Math.max(1, settings.max_calls_per_day));
+  const progress = data.review_progress || {};
+  const waiting = data.waiting || {};
+  return html`
+    <div class="card-head"><h2>Today’s limit</h2><span class="sub">${number(data.calls_today)} of ${number(settings.max_calls_per_day)} calls used</span></div>
+    <div class="bar ${used >= 90 ? 'warn' : ''}" role="img" aria-label="${number(data.calls_today)} of ${number(settings.max_calls_per_day)} calls used"><span data-width="${Math.min(100, used)}"></span></div>
+    <p class="faint small mt-6">The limit covers background learning. Learning from your own work (a commit, a chat’s end, or when you ask) is never held back.</p>
+    <dl class="kv mt-12">
+      <dt>Waiting to be read</dt><dd>${waitingLine(waiting)}</dd>
+      <dt>Still going</dt><dd>${waiting.active !== undefined ? plural(waiting.active, 'chat') : '—'}</dd>
+      ${progress.final_pending ? html`<dt>Final reviews to retry</dt><dd>${number(progress.final_pending)}</dd>` : ''}
+      ${progress.source_pending ? html`<dt>Memories awaiting a source check</dt><dd>${number(progress.source_pending)}</dd>` : ''}
+      ${progress.history_holds ? html`<dt>History repairs in progress</dt><dd>${number(progress.history_holds)}</dd>` : ''}
+      <dt>What is sent</dt><dd>A cleaned-up excerpt of each chat (passwords and keys removed), to your own ${engineName(data)} account only</dd>
+    </dl>`;
+}
+
+const NEWS_OUTCOMES = { limit: 'waiting for budget', stopped: 'stopped' };
+
+function newsSentence(item) {
+  const where = item.folders.length ? ` in ${item.folders.join(', ')}` : '';
+  const what = item.reason === 'catch-up'
+    ? `${plural(Math.max(1, item.sessions), 'earlier chat')} that ended without being learned` : `a chat${where}`;
+  const because = item.why ? ` (${item.why})` : '';
+  if (item.status === 'limit') {
+    return `Not learned yet from ${what}${because}: today’s limit${item.limit ? ` of ${number(item.limit)} calls` : ''} is used up.`;
+  }
+  if (item.status === 'stopped') return `Could not learn from ${what}${because}: ${item.problem || 'the model was not available'}.`;
+  const count = item.saved.length + item.updated.length;
+  if (!count) return `Read ${what}${because}: nothing new to remember.`;
+  return `Kept ${plural(count, 'thing')} from ${what}${because}.`;
+}
+
+function newsItem(item) {
+  const learned = [...item.saved, ...item.updated];
+  const extras = [];
+  if (item.already_known) extras.push(`${number(item.already_known)} already known`);
+  if (item.turned_down.length) extras.push(`${number(item.turned_down.length)} turned down`);
+  if (item.questions) extras.push(`${plural(item.questions, 'question')} for you`);
+  const inside = html`
+    ${learned.length ? html`<ul class="kept-list">${learned.map((memory) => html`
+      <li><span class="clamp">${memory.text}</span>${memory.id ? html` <a class="small" href="#/memories/${memory.id}">open</a>` : ''}</li>`)}</ul>` : ''}
+    ${item.turned_down.length ? html`<p class="muted small mt-8">Turned down:</p><ul class="kept-list">${item.turned_down.map((idea) => html`
+      <li><span class="clamp">${idea.text || 'An idea that held a secret; nothing of it was kept.'}</span> <span class="faint small">(${reasonWord(idea.reason)})</span></li>`)}</ul>` : ''}
+    ${item.partial ? html`<p class="faint small mt-6">${item.reason === 'catch-up' ? 'The rest of that chat waits for today’s limit.'
+      : 'The rest of that chat is learned at its next commit or end.'}</p>` : ''}`;
+  const hasInside = learned.length || item.turned_down.length || item.partial;
+  return html`<li class="news-item">
+    <div class="news-line"><div><b>${newsSentence(item)}</b>${extras.length ? html` <span class="muted small">${extras.join(', ')}.</span>` : ''}</div>${timeTag(item.at)}</div>
+    ${outcomeChip(NEWS_OUTCOMES[item.status] || '')}
+    ${hasInside ? html`<details class="disclose" data-id="${item.id}"><summary>${learned.length ? 'What it kept' : 'Details'}</summary><div class="details-box">${inside}</div></details>` : ''}
+    ${item.can_learn_anyway ? html`<div class="btn-row mt-8">
+      <button type="button" class="btn small" data-anyway="${item.id}">Learn anyway</button>
+      <span class="faint small">${item.status === 'limit' ? 'Learns this chat now, even though today’s limit is used up.'
+        : 'Learns the rest of this chat now.'}</span></div>` : ''}
+  </li>`;
+}
+
+function learningNews(data) {
+  return data.news.length ? html`<ul class="news-list">${data.news.map(newsItem)}</ul>`
+    : html`<p class="muted">Nothing yet. What KnowItAll2 learns shows here, and in the chat itself when a turn ends.</p>`;
 }
 
 function learningWeek(week) {
@@ -1190,9 +1639,9 @@ function learningWeek(week) {
   const top = Math.max(1, ...reasons.map(([, count]) => count));
   const t = week.tokens;
   return html`
-    <h3>The last 7 days</h3>
+    <h2 class="card-title">The last 7 days</h2>
     <div class="funnel">
-      <div class="step"><div class="value">${number(week.sessions)}</div><div class="label">sessions read</div></div>
+      <div class="step"><div class="value">${number(week.sessions)}</div><div class="label">chats read</div></div>
       <div class="step"><div class="value">${number(kept + rejected + known)}</div><div class="label">ideas considered</div></div>
       <div class="step"><div class="value">${number(kept)}</div><div class="label">kept</div></div>
       <div class="step"><div class="value">${number(known)}</div><div class="label">already known</div></div>
@@ -1202,27 +1651,26 @@ function learningWeek(week) {
       <p class="muted small label-gap">Why ideas were turned down</p>
       <div class="kinds">${reasons.map(([reason, count]) => html`
         <div class="row reason"><span>${reasonWord(reason)}</span><div class="bar warn"><span data-width="${Math.round((count * 100) / top)}"></span></div><span class="n">${number(count)}</span></div>`)}</div>` : ''}
-    ${details('week-usage', html`<p class="muted small">${plural(week.runs, 'run')}, ${plural(week.calls, 'learning call')}${week.review_calls ? `, ${plural(week.review_calls, 'tidy-up call')}` : ''}.
+    ${details(html`<p class="muted small">${plural(week.runs, 'run')}, ${plural(week.calls, 'learning call')}${week.review_calls ? `, ${plural(week.review_calls, 'tidy-up call')}` : ''}.
       Tokens: ${t.total_tokens ? `${tokens(t.total_tokens)} (Codex)` : ''}${t.total_tokens && t.input_tokens ? ', ' : ''}${t.input_tokens ? `${tokens(t.input_tokens)} sent and ${tokens(t.output_tokens)} received` : ''}${!t.total_tokens && !t.input_tokens ? 'none recorded yet' : ''}${t.cost_usd ? `, about $${t.cost_usd.toFixed(2)} at API prices (a subscription is not billed per call)` : ''}.</p>`, { show: 'Usage details' })}`;
 }
 
 function learningRuns(runs) {
   if (!runs.length) return html`<div class="empty">No learning run yet.</div>`;
-  return html`
-    <div class="table-wrap"><table class="table">
-      <thead><tr><th>When</th><th>What happened</th><th class="n">Kept</th><th class="n">Turned down</th></tr></thead>
-      <tbody>${runs.map((run) => {
-        const d = run.details || {};
-        const outcomes = d.outcomes || {};
-        const kept = ['saved', 'updated', 'saved with a question'].reduce((sum, name) => sum + (outcomes[name] || 0), 0);
-        const rejected = Object.entries(outcomes).filter(([name]) => name.startsWith('rejected')).reduce((sum, [, count]) => sum + count, 0);
-        return html`<tr class="link" data-run="${run.run_id || ''}">
-          <td class="nowrap">${timeTag(run.at)}</td><td>${runSentence(run)}</td>
-          <td class="n">${number(kept)}</td><td class="n">${number(rejected)}</td></tr>`;
-      })}</tbody></table></div>`;
+  return html`<ul class="runs">${runs.map((run) => {
+    const d = run.details || {};
+    const outcomes = d.outcomes || {};
+    const kept = ['saved', 'updated', 'saved with a question'].reduce((sum, name) => sum + (outcomes[name] || 0), 0);
+    const rejected = Object.entries(outcomes).filter(([name]) => name.startsWith('rejected')).reduce((sum, [, count]) => sum + count, 0);
+    return html`<li><details class="run" data-run="${run.run_id || ''}">
+      <summary><span class="when">${timeTag(run.at)}</span><span class="what">${learningSentence(run)}</span>
+        <span class="n">${number(kept)} kept</span><span class="n">${number(rejected)} turned down</span></summary>
+      <div class="run-detail" id="run-${run.run_id || run.seq}">${run.run_id ? html`<p class="muted small">Loading…</p>` : html`<p class="muted small">This run has no ideas to show.</p>`}</div>
+    </details></li>`;
+  })}</ul>`;
 }
 
-function bindLearningLive(getOpen, setOpen) {
+function bindLearningLive(token) {
   const run = main().querySelector('[data-learning="run"]');
   if (run && !run.dataset.bound) {
     run.dataset.bound = '1';
@@ -1251,86 +1699,86 @@ function bindLearningLive(getOpen, setOpen) {
       }
     });
   });
-  main().querySelectorAll('#learning-runs tr[data-run]').forEach((row) => {
-    row.addEventListener('click', async () => {
-      const id = row.dataset.run;
-      if (!id) return;
-      if (getOpen() === id) {
-        setOpen(null);
-        document.getElementById('run-detail').innerHTML = '';
-        return;
-      }
-      setOpen(id);
-      await showRun(id);
+  main().querySelectorAll('details.run[data-run]:not([data-bound])').forEach((element) => {
+    element.dataset.bound = '1';
+    element.addEventListener('toggle', () => {
+      if (element.open && element.dataset.run && !element.dataset.loaded) showRun(element, token);
     });
   });
 }
 
-async function showRun(id) {
-  const target = document.getElementById('run-detail');
-  const data = await api('/api/activity?limit=200&run=' + encodeURIComponent(id));
-  const ideas = data.events.filter((event) => event.kind === 'candidate');
-  const changes = data.events.filter((event) => event.kind === 'change');
-  target.innerHTML = part(html`
-    <div class="mt-16">
-      <h3>Ideas in this run</h3>
-      ${ideas.length ? html`<ul class="list mt-8" id="run-events">${ideas.map((event) => eventRow(event))}</ul>`
-        : html`<p class="muted mt-8">This run had no ideas to consider.</p>`}
-      ${changes.length ? html`<p class="muted small label-gap">Tidied up</p><ul class="list">${changes.map((event) => eventRow(event))}</ul>` : ''}
-    </div>`);
-  const list = document.getElementById('run-events');
-  if (list) bindEvents(list);
+async function showRun(element, token) {
+  const target = element.querySelector('.run-detail');
+  try {
+    const data = await api('/api/activity?limit=200&run=' + encodeURIComponent(element.dataset.run));
+    if (token !== state.gen) return;
+    element.dataset.loaded = '1';
+    const ideas = data.events.filter((event) => event.kind === 'candidate');
+    const changes = data.events.filter((event) => event.kind === 'change');
+    target.innerHTML = part(html`
+      ${ideas.length ? html`<ul class="ideas">${ideas.map((event) => html`<li>
+        ${outcomeChip(event.outcome)} <span class="clamp">${event.summary}</span>
+        ${event.details && event.details.reason ? html`<span class="faint small">(${reasonWord(event.details.reason)})</span>` : ''}
+        ${event.record_ids && event.record_ids[0] ? html` <a class="small" href="#/memories/${event.record_ids[0]}">open</a>` : ''}</li>`)}</ul>`
+        : html`<p class="muted small">This run had no ideas to consider.</p>`}
+      ${changes.length ? html`<p class="muted small label-gap">Tidied up</p><ul class="ideas">${changes.map((event) => html`<li>${changeSentence(event)}</li>`)}</ul>` : ''}`);
+  } catch (error) {
+    target.innerHTML = part(html`<p class="notice bad">${error.message}</p>`);
+  }
 }
 
-async function loadCatchUp() {
+async function loadCatchUp(token) {
   const target = document.getElementById('catch-up');
+  const button = document.getElementById('catch-up-start');
+  if (button) { button.disabled = true; button.textContent = 'Looking…'; }
   try {
     const data = await api('/api/learning/catch-up');
+    if (token !== state.gen) return;
     const groups = data.groups.filter((group) => group.folder !== '(unknown folder)');
     target.innerHTML = part(html`
-      <h3>Past sessions not learned yet</h3>
-      <p class="muted">These sessions happened before KnowItAll2 was set up, or were skipped because the old system was thought to have learned them. Learning from them costs model calls, so you choose.</p>
+      <h2 class="card-title">Past chats not learned yet</h2>
+      <p class="muted">Chats from before KnowItAll2 was set up, or skipped because an older system was thought to have learned them. Learning from them costs model calls, so you choose.</p>
       ${groups.length ? html`<div class="table-wrap"><table class="table">
-        <thead><tr><th>Project folder</th><th class="n">Sessions</th><th>Last used</th><th></th></tr></thead>
+        <thead><tr><th scope="col">Project folder</th><th scope="col" class="n">Chats</th><th scope="col">Last used</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
         <tbody>${groups.slice(0, 25).map((group) => html`<tr>
           <td>${shortFolder(group.folder)}</td><td class="n">${number(group.sessions)}</td><td class="nowrap">${when(group.last_active)}</td>
           <td class="nowrap"><span class="btn-row"><button type="button" class="btn small" data-estimate="${group.folder}">How many calls?</button>
             <button type="button" class="btn small" data-catch-up="${group.folder}">Learn these</button></span></td></tr>`)}</tbody></table></div>`
         : html`<p class="muted">Nothing is waiting.</p>`}`);
-    target.querySelectorAll('[data-estimate]').forEach((button) => {
-      button.addEventListener('click', async () => {
-        button.disabled = true;
-        button.textContent = 'Counting…';
+    target.querySelectorAll('[data-estimate]').forEach((estimate) => {
+      estimate.addEventListener('click', async () => {
+        estimate.disabled = true;
+        estimate.textContent = 'Counting…';
         try {
-          const result = await api('/api/learning/catch-up/estimate', { method: 'POST', body: { folder: button.dataset.estimate } });
-          button.textContent = `About ${number(result.calls)} calls`;
+          const result = await api('/api/learning/catch-up/estimate', { method: 'POST', body: { folder: estimate.dataset.estimate } });
+          estimate.textContent = `About ${number(result.calls)} calls`;
         } catch (error) {
           toast(error.message, true);
-          button.disabled = false;
-          button.textContent = 'How many calls?';
+          estimate.disabled = false;
+          estimate.textContent = 'How many calls?';
         }
       });
     });
-    target.querySelectorAll('[data-catch-up]').forEach((button) => {
-      button.addEventListener('click', async () => {
-        if (button.dataset.sure !== '1') {
-          button.dataset.sure = '1';
-          button.textContent = 'Sure? Click again';
+    target.querySelectorAll('[data-catch-up]').forEach((start) => {
+      start.addEventListener('click', async () => {
+        if (start.dataset.sure !== '1') {
+          start.dataset.sure = '1';
+          start.textContent = 'Sure? Click again';
           return;
         }
-        button.disabled = true;
+        start.disabled = true;
         try {
-          const result = await api('/api/learning/catch-up', { method: 'POST', body: { folder: button.dataset.catchUp } });
+          const result = await api('/api/learning/catch-up', { method: 'POST', body: { folder: start.dataset.catchUp } });
           toast(result.message);
-          loadCatchUp();
+          loadCatchUp(token);
         } catch (error) {
           toast(error.message, true);
-          button.disabled = false;
+          start.disabled = false;
         }
       });
     });
   } catch (error) {
-    target.innerHTML = part(html`<h3>Past sessions not learned yet</h3><p class="notice bad">${error.message}</p>`);
+    if (token === state.gen) target.innerHTML = part(html`<h2 class="card-title">Past chats not learned yet</h2><p class="notice bad">${error.message}</p>`);
   }
 }
 
@@ -1346,25 +1794,26 @@ function learningSettings(data) {
     return html`<option value="${key}" ${s.backend === key ? raw('selected') : ''}>${engine.name}${engine.found ? '' : ' (not found on this computer)'}</option>`;
   };
   return html`
-    <h3>Settings</h3>
+    <h2 class="card-title">Settings</h2>
     <div class="form-grid" id="learning-form">
       <label for="learning-enabled">Learning</label>
-      <label class="switch"><input type="checkbox" id="learning-enabled" ${s.enabled ? raw('checked') : ''}><span id="learning-enabled-label">${s.enabled ? 'On' : 'Off'}</span></label>
+      <span class="switch"><input type="checkbox" role="switch" id="learning-enabled" ${s.enabled ? raw('checked') : ''}><span id="learning-enabled-label" aria-hidden="true">${s.enabled ? 'On' : 'Off'}</span></span>
       <label for="learning-backend">Use my account on</label>
       <select class="input" id="learning-backend">${engineOption('claude-cli')}${engineOption('codex-cli')}</select>
     </div>
-    ${details('learning-advanced', html`
-      <div class="form-grid mt-8">
+    ${details(html`
+      <div class="form-grid">
         <label for="learning-model">Model</label>
         <input class="input" id="learning-model" value="${s.model}" placeholder="the default" maxlength="80">
         <label for="learning-run">Most calls in one run</label>
         <input class="input" id="learning-run" type="number" min="1" max="50" value="${s.max_calls_per_run}">
-        <label for="learning-day" title="Learning from your own work (a commit, a session's end, or when you ask) is never held back by this limit.">Most calls per day for background learning</label>
-        <input class="input" id="learning-day" type="number" min="1" max="500" value="${s.max_calls_per_day}">
-        <label for="learning-idle" title="What KnowItAll2 learns during a chat counts as provisional until the chat has been quiet this long; then it reviews the whole stretch.">Wait after a session goes quiet, before the final pass (minutes)</label>
+        <label for="learning-day">Most calls per day for background learning</label>
+        <input class="input" id="learning-day" type="number" min="1" max="500" value="${s.max_calls_per_day}" aria-describedby="learning-day-help">
+        <span></span><span class="faint small" id="learning-day-help">Learning from your own work (a commit, a chat’s end, or when you ask) is never held back by this limit.</span>
+        <label for="learning-idle">Wait after a chat goes quiet, before the final pass (minutes)</label>
         <input class="input" id="learning-idle" type="number" min="15" max="480" value="${s.settle_minutes}">
-      </div>`, { show: 'Advanced settings', hide: 'Hide advanced settings' })}
-    <p class="notice info mt-12" id="learning-consent" ${s.enabled ? raw('hidden') : ''}>Turning learning on is your OK for KnowItAll2 to send cleaned-up excerpts of your finished sessions to your own Claude Code or Codex account. Nothing is sent anywhere else.</p>
+      </div>`, { show: 'Advanced settings' })}
+    <p class="notice info mt-12" id="learning-consent" ${s.enabled ? raw('hidden') : ''}>Turning learning on is your OK for KnowItAll2 to send cleaned-up excerpts of your finished chats to your own Claude Code or Codex account. Nothing is sent anywhere else.</p>
     <div class="btn-row mt-12"><button type="button" class="btn primary" id="learning-save">Save</button></div>`;
 }
 
@@ -1393,7 +1842,7 @@ function bindLearningSettings(data) {
         },
       });
       toast(result.message);
-      route();
+      route({ scroll: false, quiet: true });
     } catch (error) {
       toast(error.message, true);
       button.disabled = false;
@@ -1404,59 +1853,60 @@ function bindLearningSettings(data) {
 /* ---------- Activity ---------- */
 
 const GROUPS = [
-  ['all', 'Everything'], ['use', 'Agents using it'], ['learning', 'Learning'], ['changes', 'Changes'], ['problems', 'Problems'],
+  ['all', 'Everything'], ['use', 'Helping agents'], ['learning', 'Learning'], ['changes', 'Memory changes'], ['problems', 'Problems'],
 ];
 
-VIEWS.activity = async (args, params) => {
+VIEWS.activity = async (args, params, token) => {
   const group = params.get('group') || 'all';
   const run = params.get('run');
   const memory = params.get('memory');
   if (group === 'problems' && !run && !memory) {
-    const data = await api('/api/problems');
-    setMain(html`
+    const data = await load(token, '/api/problems');
+    setMain(html`<div class="page">
       ${activityHead(group)}
-      <section class="card">${data.problems.length ? html`<ul class="list">${data.problems.map(problemRow)}</ul>`
-        : html`<div class="empty"><h3>No problems</h3>If something goes wrong, such as learning failing or an agent not reaching KnowItAll2, it shows up here.</div>`}</section>`);
+      <section class="card">${data.problems.length ? html`<ul class="feed">${data.problems.map(problemRow)}</ul>`
+        : html`<div class="empty"><h3>No problems</h3>If something goes wrong, such as learning failing or an agent not reaching KnowItAll2, it shows up here.</div>`}</section>
+    </div>`, token);
     state.refresh = async () => {
-      const fresh = await api('/api/problems');
-      if (fresh.problems.length !== data.problems.length) route();
+      const fresh = await load(token, '/api/problems');
+      if (fresh.problems.length !== data.problems.length) route({ scroll: false, quiet: true });
     };
     return;
   }
   const query = new URLSearchParams({ group });
   if (run) query.set('run', run);
   if (memory) query.set('memory', memory);
-  const data = await api('/api/activity?' + query);
+  const data = await load(token, '/api/activity?' + query);
   const events = data.events;
   let next = data.next;
-  setMain(html`
+  setMain(html`<div class="page">
     ${activityHead(group, run, memory)}
     <section class="card">
-      ${events.length ? html`<ul class="list" id="events">${events.map((event) => eventRow(event))}</ul>`
-        : html`<div class="empty"><h3>Nothing here yet</h3>KnowItAll2 records what it does from the moment this version was installed.</div>`}
-      <div class="more" id="more" ${next ? '' : 'hidden'}><button type="button" class="btn">Show older</button></div>
-    </section>`);
-  const list = document.getElementById('events');
-  if (list) bindEvents(list);
+      ${events.length ? html`<ul class="feed" id="events">${events.map((event) => eventRow(event))}</ul>`
+        : html`<ul class="feed" id="events"></ul><div class="empty" id="events-empty"><h3>Nothing here yet</h3>KnowItAll2 keeps 90 days of what it did.</div>`}
+      <div class="more" id="more" ${next ? '' : raw('hidden')}><button type="button" class="btn">Show older</button></div>
+    </section>
+  </div>`, token);
   const more = document.getElementById('more');
   more.querySelector('button').addEventListener('click', async () => {
-    const older = await api('/api/activity?' + query + '&before=' + next);
-    next = older.next;
-    const target = document.getElementById('events');
-    target.insertAdjacentHTML('beforeend', part(older.events.map((event) => eventRow(event))));
-    bindEvents(target);
-    more.hidden = !next;
+    try {
+      const older = await load(token, '/api/activity?' + query + '&before=' + next);
+      next = older.next;
+      document.getElementById('events').insertAdjacentHTML('beforeend', part(older.events.map((event) => eventRow(event))));
+      more.hidden = !next;
+    } catch (error) {
+      if (!(error instanceof Stale)) toast(error.message, true);
+    }
   });
   state.refresh = async () => {
-    const fresh = await api('/api/activity?' + query + '&limit=30');
+    const fresh = await load(token, '/api/activity?' + query + '&limit=30');
     const newest = events.length ? events[0].seq : 0;
     const added = fresh.events.filter((event) => event.seq > newest);
     if (!added.length) { refreshTimes(); return; }
-    if (!events.length) { route(); return; }
     events.unshift(...added);
-    const target = document.getElementById('events');
-    target.insertAdjacentHTML('afterbegin', part(added.map((event) => eventRow(event))));
-    bindEvents(target);
+    const empty = document.getElementById('events-empty');
+    if (empty) empty.remove();
+    document.getElementById('events').insertAdjacentHTML('afterbegin', part(added.map((event) => eventRow(event, { isNew: true }))));
   };
 };
 
@@ -1464,92 +1914,18 @@ function activityHead(group, run, memory) {
   if (run) return pageHead('One learning run', 'Every idea it considered, and what was tidied up.', { back: ['#/learning', 'Learning'] });
   if (memory) return pageHead('History of one memory', '', { back: [`#/memories/${memory}`, 'The memory'] });
   return html`
-    ${pageHead('Activity', 'Everything KnowItAll2 did, newest first. It keeps 90 days.', { live: true })}
-    <div class="toolbar"><div class="segmented" role="group" aria-label="Show">
-      ${GROUPS.map(([key, label]) => html`<a href="#/activity?group=${key}" class="${key === group ? 'on' : ''}">${label}</a>`)}
-    </div></div>`;
-}
-
-const eventCache = new Map();
-
-function eventRow(event, options = {}) {
-  eventCache.set(event.seq, event);
-  const expandable = !options.compact;
-  const open = state.expanded.has(event.seq);
-  return html`
-    <li class="event ${expandable ? 'expandable' : ''}" data-seq="${event.seq}">
-      ${timeTag(event.at, 'time')}
-      <div class="body">
-        <div class="line"><span class="kind">${ACTIVITY_WORDS[event.kind] || event.kind}</span>
-          <span class="summary">${event.summary}</span></div>
-        <div class="meta">${outcomeChip(event.outcome)}
-          ${event.kind === 'candidate' && event.details.reason ? html`<span class="chip bad">${reasonWord(event.details.reason)}</span>` : ''}
-          ${event.agent ? html`<span class="chip">${event.agent}</span>` : ''}
-          ${event.project_name ? html`<span class="chip teal">${event.project_name}</span>` : ''}</div>
-        ${expandable && open ? eventDetails(event) : ''}
-      </div>
-    </li>`;
-}
-
-function bindEvents(list) {
-  list.querySelectorAll('.event.expandable:not([data-bound])').forEach((row) => {
-    row.dataset.bound = '1';
-    row.addEventListener('click', (click) => {
-      if (click.target.closest('a, button, .details')) return;
-      const seq = Number(row.dataset.seq);
-      const body = row.querySelector('.body');
-      const existing = body.querySelector('.details');
-      if (existing) {
-        existing.remove();
-        state.expanded.delete(seq);
-        return;
-      }
-      state.expanded.add(seq);
-      const event = eventCache.get(seq);
-      if (event) body.insertAdjacentHTML('beforeend', part(eventDetails(event)));
-    });
-  });
-}
-
-function eventDetails(event) {
-  const d = event.details || {};
-  const rows = [];
-  const add = (label, value) => { if (value !== undefined && value !== null && value !== '' && !(Array.isArray(value) && !value.length)) rows.push(html`<dt>${label}</dt><dd>${value}</dd>`); };
-  add('When', fullTime(event.at));
-  if (event.kind === 'learning') {
-    add('What happened', runSentence(event));
-    add('Sessions read', (d.sessions || []).length ? (d.sessions || []).map((item) => item.session.slice(0, 8)).join(', ') : 'none');
-    add('Ideas', Object.entries(d.outcomes || {}).map(([name, count]) => `${outcomeWords(name)}: ${count}`).join(', '));
-    add('Took', d.seconds !== undefined ? `${Math.round(d.seconds)} seconds` : '');
-    add('Model calls', d.calls);
-    if (d.maintenance && d.maintenance.calls) add('Tidy-up', `${plural(d.maintenance.calls, 'call')}${Object.keys(d.maintenance.changes || {}).length ? ': ' + Object.entries(d.maintenance.changes).map(([name, count]) => `${OUTCOME_WORDS[name] || name} ${count}`).join(', ') : ''}`);
-    if (d.catalog && d.catalog.calls) add('Sorting', `${plural(d.catalog.filed || 0, 'thing')} sorted, ${plural(d.catalog.profiled || 0, 'system')} described`);
-    if (event.run_id) add('Ideas', html`<a href="#/activity?run=${event.run_id}">See every idea in this run</a>`);
-  } else if (event.kind === 'candidate') {
-    add('Kind', kindWord(d.kind));
-    add('Why', d.reason ? reasonWord(d.reason) : (OUTCOME_WORDS[d.result] || d.result));
-    if (d.evidence) add('What the agent quoted', html`<span class="quote">${d.evidence}</span>`);
-  } else if (event.kind === 'change') {
-    add('Why', d.reason);
-    add('Kept', d.kept);
-  } else {
-    Object.entries(d).forEach(([key, value]) => add(key, typeof value === 'object' ? JSON.stringify(value) : value));
-  }
-  if (event.record_ids && event.record_ids.length) {
-    add('Memories', raw(event.record_ids.slice(0, 12).map((id) => part(html`<a class="mono" href="#/memories/${id}">${id}</a>`)).join(' ')));
-  }
-  return html`<dl class="kv details">${rows}</dl>`;
-}
-
-function problemRow(problem) {
-  return html`
-    <li class="event">
-      ${timeTag(problem.at, 'time')}
-      <div class="body"><div class="line"><span class="kind">${problem.source}</span><span class="summary">${problem.message}</span></div></div>
-    </li>`;
+    ${pageHead('Activity', 'Everything KnowItAll2 did, newest first, in plain words. It keeps 90 days.')}
+    <nav class="tabs" aria-label="Show">
+      ${GROUPS.map(([key, label]) => html`<a href="#/activity?group=${key}" ${key === group ? raw('aria-current="page"') : ''}>${label}</a>`)}
+    </nav>`;
 }
 
 /* ---------- Start ---------- */
+
+document.querySelector('.skip').addEventListener('click', (event) => {
+  event.preventDefault();
+  main().focus();
+});
 
 if (!state.key) {
   showLocked();

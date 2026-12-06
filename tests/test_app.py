@@ -33,6 +33,8 @@ class AppTestCase(unittest.TestCase):
         self.environment.start()
         api._agents.clear()
         api._engines.clear()
+        api._knowledge_cache.clear()
+        api._elsewhere_cache.clear()
         self.engines = mock.patch.object(api, "engine_path", return_value=None)
         self.engines.start()
         self.server = server.AppServer(KEY, watch_interval=0.05)
@@ -42,6 +44,7 @@ class AppTestCase(unittest.TestCase):
     def tearDown(self) -> None:
         self.server.stop()
         self.thread.join(timeout=5)
+        api._waiting_count.wait()   # a background count started by a test finishes before its home goes
         self.engines.stop()
         self.environment.stop()
         self.temporary.cleanup()
@@ -223,6 +226,179 @@ class ScreenTests(AppTestCase):
         self.assertEqual(500, status)
         self.assertIn("disk gone", body["error"])
         self.assertIn("GET /api/overview failed", journal.read_problems()[0]["message"])
+
+
+class HomeTests(AppTestCase):
+    def test_home_counts_the_four_stages_from_what_happened_today(self) -> None:
+        store, memory = self.memory()
+        try:
+            project = make_repository(self.root / "alpha", "https://gitlab.example.com/team/alpha.git")
+            saved = memory.remember("The NAS is nas01.", subjects=["NAS"], detect_project=False).record
+            memory.remember("Releases are cut from main.", kind="decision", project_path=project)
+            memory.briefing(project_path=project)
+            memory.recall("nas", project_path=project)
+            memory.recall("printer", project_path=project)
+            journal.record(store, "learning", "Learned from 1 session", outcome="ok", run="r-1", details={
+                "sessions": [{"session": "s-1"}, {"session": "s-2"}, {"session": "s-1"}], "calls": 1})
+            journal.record(store, "candidate", "A learned fact.", outcome="saved", run="r-1", record_ids=[saved.id])
+        finally:
+            store.close()
+        status, data, _ = self.request("GET", "/api/overview?tz=0")
+        self.assertEqual(200, status, data)
+        stages = data["stages"]
+        self.assertEqual(["alpha"], stages["agents"]["projects"])
+        self.assertEqual(["alpha"], stages["agents"]["working_now"])
+        self.assertEqual((2, 1), (stages["learns"]["chats"], stages["learns"]["kept"]))
+        self.assertEqual(2, stages["remembers"]["added"])
+        self.assertEqual({"briefings": 1, "briefing_hits": 1, "searches": 2, "search_hits": 1}, stages["helps"])
+        self.assertIsNone(stages["waiting"])   # Home never starts the slow count itself
+        self.assertNotIn("address", json.dumps(data["health"]))
+        self.assertGreaterEqual(data["latest"], data["recent"][0]["seq"])   # the feed asks for what comes after it
+
+    def test_the_feed_gives_only_what_is_new(self) -> None:
+        store, memory = self.memory()
+        try:
+            memory.remember("The NAS is nas01.")
+            latest = store.latest_event()
+            memory.remember("The printer is prn02.")
+        finally:
+            store.close()
+        status, data, _ = self.request("GET", f"/api/feed?after={latest}")
+        self.assertEqual(200, status, data)
+        self.assertEqual(["remember"], [event["kind"] for event in data["events"]])
+        self.assertEqual(latest + 1, data["latest"])
+        self.assertEqual([], self.request("GET", f"/api/feed?after={data['latest']}")[1]["events"])
+        self.assertEqual(400, self.request("GET", "/api/feed?after=soon")[0])
+
+    def test_a_burst_larger_than_one_answer_comes_whole_over_several(self) -> None:
+        store, memory = self.memory()
+        try:
+            start = store.latest_event()
+            for number in range(api.FEED_LIMIT + 1):
+                journal.record(store, "remember", f"Saved number {number}.", outcome="saved")
+        finally:
+            store.close()
+        _, first, _ = self.request("GET", f"/api/feed?after={start}")
+        _, second, _ = self.request("GET", f"/api/feed?after={first['latest']}")
+        self.assertEqual((True, False), (first["more"], second["more"]))
+        summaries = [event["summary"] for event in reversed(first["events"] + second["events"])]
+        # Newest first in each answer; together, every entry once (the second answer holds the newest).
+        self.assertEqual(sorted(f"Saved number {number}." for number in range(api.FEED_LIMIT + 1)), sorted(summaries))
+        self.assertEqual(api.FEED_LIMIT + 1, len(set(summaries)))
+
+    def test_needs_you_keeps_reasons_and_addresses_in_the_details(self) -> None:
+        learning = {"enabled": True, "engine_found": True, "engine": "Claude Code",
+                    "last_run": {"outcome": "stopped", "summary": "Learning stopped: Not logged in as someone@example.com"}}
+        health = api._health(learning, [], [], [], 0)
+        sharing = {"problem_status": 500, "agents": ["codex"], "problem": "HTTP 500 from https://memory.example.com",
+                   "problem_kind": "server", "address": "https://memory.example.com", "stuck": False}
+        api._add_sharing_health(health, sharing)
+        shown = " ".join(item["text"] for item in health["items"])
+        hidden = " ".join(item["detail"] for item in health["items"])
+        self.assertNotIn("example.com", shown)
+        self.assertIn("someone@example.com", hidden)
+        self.assertIn("https://memory.example.com", hidden)
+
+    def test_one_memory_is_followed_from_its_chat_to_an_agent_given_it(self) -> None:
+        self.assertEqual((None, 0), tuple(self.request("GET", "/api/trace")[1][key] for key in ("example", "count")))
+        store, memory = self.memory()
+        try:
+            project = make_repository(self.root / "alpha", "https://gitlab.example.com/team/alpha.git")
+            older = memory.remember("The printer is prn02.", project_path=project).record
+            used = memory.remember("The NAS is nas01.", subjects=["NAS"], project_path=project).record
+            for record in (older, used):
+                journal.record(store, "candidate", record.text, outcome="saved", run="r-1", agent="codex",
+                               record_ids=[record.id], details={"kind": "fact"})
+            memory.recall("nas", project_path=project)
+        finally:
+            store.close()
+        status, data, _ = self.request("GET", "/api/trace")
+        self.assertEqual(200, status, data)
+        example = data["example"]
+        # The memory an agent was given since is the example; the one never given is not, while one was.
+        self.assertTrue(data["used_examples"])
+        self.assertEqual((1, used.id, "active"), (data["count"], example["memory"]["id"], example["memory"]["status"]))
+        self.assertEqual(("codex", "fact"), (example["chat"]["agent"], example["learned"]["kind"]))
+        self.assertEqual([("recall", "nas", 1)], [(use["operation"], use["query"], use["position"])
+                                                 for use in example["uses"]])
+
+    def test_following_a_memory_stops_at_a_replacement_loop(self) -> None:
+        store, memory = self.memory()
+        try:
+            first = memory.remember("The NAS is nas01.", detect_project=False).record
+            second = memory.remember("The printer is prn02.", detect_project=False).record
+            # Two memories synced out of order that name each other as their replacement.
+            store.connection.execute("UPDATE records SET status = 'superseded', superseded_by = ? WHERE id = ?",
+                                     (second.id, first.id))
+            store.connection.execute("UPDATE records SET status = 'superseded', superseded_by = ? WHERE id = ?",
+                                     (first.id, second.id))
+            store.connection.commit()
+            journal.record(store, "candidate", first.text, outcome="saved", record_ids=[first.id])
+        finally:
+            store.close()
+        status, data, _ = self.request("GET", "/api/trace")
+        self.assertEqual((200, "superseded"), (status, data["example"]["memory"]["status"]))
+
+
+class SlowCountTests(AppTestCase):
+    def test_the_waiting_count_runs_in_the_background_and_is_kept_with_its_age(self) -> None:
+        started, release = threading.Event(), threading.Event()
+
+        def count() -> dict:
+            started.set()
+            release.wait(5)
+            return {"logs": 3, "active": 1, "ready": 2, "characters": 10}
+
+        job = api._Background("test-waiting", 60, count)
+        first = job.get()
+        self.assertTrue(started.wait(5))
+        self.assertEqual((None, True), (first["as_of"], first["refreshing"]))   # the page did not wait
+        self.assertEqual((None, True), (job.get()["as_of"], job.get()["refreshing"]))   # still one count
+        release.set()
+        job.wait()
+        done = job.get()
+        self.assertEqual((2, False), (done["ready"], done["refreshing"]))
+        self.assertIsNotNone(done["as_of"])
+        # A new window (a fresh job) shows the saved count at once, with its age.
+        again = api._Background("test-waiting", 60, count)
+        self.assertEqual(2, again.peek()["ready"])
+        self.assertEqual(done["as_of"], again.peek()["as_of"])
+
+    def test_a_failed_count_keeps_the_last_good_one(self) -> None:
+        answers = [{"ready": 4}]
+
+        def count() -> dict:
+            if not answers:
+                raise RuntimeError("the chats folder is gone")
+            return answers.pop()
+
+        job = api._Background("test-failing", 60, count)
+        job.get()
+        job.wait()
+        job.stale()
+        job.get()
+        job.wait()
+        shown = job.get()
+        self.assertEqual((4, "the chats folder is gone"), (shown["ready"], shown["error"]))
+        self.assertIsNotNone(shown["failed_at"])
+        self.assertFalse(shown["refreshing"])   # it waits before trying again
+
+    def test_a_count_made_before_the_last_learning_run_is_old(self) -> None:
+        counts = []
+
+        def count() -> dict:
+            counts.append(1)
+            return {"ready": len(counts)}
+
+        job = api._Background("test-changed", 3600, count)
+        job.get()
+        job.wait()
+        made = job.get()["as_of"]
+        self.assertEqual(1, len(counts))
+        job.get(changed_at="2999-01-01T00:00:00Z")
+        job.wait()
+        self.assertEqual(2, len(counts))
+        self.assertGreaterEqual(job.get()["as_of"], made)
 
 
 class MemoryScreenTests(AppTestCase):

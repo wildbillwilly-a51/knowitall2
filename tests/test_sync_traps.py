@@ -279,7 +279,7 @@ class HonestHealthTests(TwoComputers):
         [item] = board["items"]
         self.assertEqual("problem", item["level"])
         self.assertNotIn("could not be reached", item["text"])  # the app no longer calls every problem that
-        self.assertIn("unsupported question kind", item["text"])
+        self.assertIn("unsupported question kind", item["detail"])   # the error itself sits behind Details
 
     def test_a_recent_failure_is_shown_but_not_yet_unhealthy(self) -> None:
         self.status(problem="the memory store on this computer failed during the sync: database is locked",
@@ -290,7 +290,8 @@ class HonestHealthTests(TwoComputers):
         self.assertIn("database is locked", text)
         self.assertTrue(check.ok)
         self.assertEqual("attention", board["items"][0]["level"])
-        self.assertIn("did not work: the memory store", board["items"][0]["text"])
+        self.assertIn("did not work", board["items"][0]["text"])
+        self.assertIn("the memory store on this computer failed", board["items"][0]["detail"])
 
     def test_rows_set_aside_are_reported(self) -> None:
         self.status(set_aside=2, last_success="2026-10-27T11:59:00Z")

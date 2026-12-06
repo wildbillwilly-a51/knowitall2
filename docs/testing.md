@@ -94,14 +94,16 @@ in your home folder, and sets it up for the agents you choose. Afterwards:
 5. Open the KnowItAll2 app from its shortcut, which the install added to
    the Start menu or applications menu (or, on Windows, to the desktop
    until you first open it), or with `knowitall2 app`. It shows:
-   - **Overview:** whether KnowItAll2 is working, and how much your agents
-     used it today and this week;
-   - **What it knows:** every system and project, what is known about it,
+   - **Home:** what needs you, the four stages of its work today lighting
+     up as things happen, a live feed in plain words, one memory followed
+     from its chat to an agent that was given it, and the last two weeks;
+   - **What it knows:** one search over every memory, and every system and
+     project, what is known about it,
      what is missing, and ways to fill the gaps: tell KnowItAll2 yourself,
      or press "Ask an agent to find these out" and watch one agent look in
      the project's files (it changes nothing, and takes a minute or two);
-   - **Memories:** each thing it knows in one sentence, with the exact
-     wording on request; confirm, correct, forget, and restore;
+     each memory in one sentence, with the exact wording on request;
+     confirm, correct, forget, and restore;
    - **Questions:** only what is still unclear or yours to decide;
    - **Learning:** what it just learned, each run, every idea it considered
      and why it was or was not kept, settings, Learn now, and catching up on

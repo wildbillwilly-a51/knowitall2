@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.13.0 (2026-12-05)
+
+The app, reviewed and redesigned as a dashboard you can use yourself and show
+to someone else. Only the computers change; the server stays as it is.
+
+- **Home replaces Overview.** It says in one sentence what KnowItAll2 is,
+  then shows what needs you (or that nothing does, and what was checked);
+  its work today in four stages, agents work, it learns, it remembers,
+  agents get help, each lighting up as something happens there; a live feed
+  in plain sentences; one real memory followed from the chat it was learned
+  in to an agent that was given it, with a step that is not recorded shown
+  as not recorded; the last two weeks; and the connections. "Connected" and
+  "updated N seconds ago" are separate, so numbers that stopped coming in
+  look old. The server's address is no longer on screen, and search words,
+  memory text and error details stay behind "Details".
+- **What it knows and Memories are one screen.** One box searches every
+  memory and names the systems that match; the systems stay as cards, and
+  every memory can be listed with the old filters.
+- **Plain words everywhere.** Activity, Learning and a memory's history say
+  what happened in sentences ("Codex looked something up in homelab and got
+  3 matches") instead of internal summaries; Learning shows each review as
+  a short line with what it kept and turned down folded under it, and each
+  run opens to every idea it considered.
+- **The slow screens are fast.** What it knows took 40 to 55 seconds on a
+  database of 18,000 memories: it now reads every filed memory once instead
+  of once per system, and keeps the result until a memory changes (about 3
+  seconds the first time). Learning took about 105 seconds: the count of
+  chats waiting is now made in the background, one at a time, shown with
+  its age and kept between windows; and the learner itself compares chat
+  files about 15 times faster, by remembering each path's identity (a dry
+  run over 2,961 chats went from 4 minutes to 14 seconds), which also
+  shortens every learning run. Where each question's memory came from is
+  remembered too, so Home and Questions no longer re-read the journal for
+  each question every few seconds.
+- **Changing screens shows the new screen's frame at once**, with a loading
+  state, starting at the top; an answer meant for a screen already left is
+  dropped instead of replacing the one on view.
+- **Accessibility.** Faint text and button colors meet 4.5:1 contrast in
+  both themes; every disclosure and learning run opens with the keyboard;
+  the connection status stays visible in a narrow window; times on the
+  page update; a skip link leads to the page.
+
 ## 0.12.21 (2026-12-05)
 
 This release changes both the server and the computers. Update the server

@@ -5,7 +5,7 @@ learn about your projects, systems, and preferences, learns more as you work,
 and gives Codex, Claude Code, and other MCP-capable agents the right context
 when they need it, without you having to manage it.
 
-> **Status:** pre-release, version 0.12.21. Source-available: free to install
+> **Status:** pre-release, version 0.13.0. Source-available: free to install
 > and use on your own computers; see [`NOTICE`](NOTICE). Testers: start with [`docs/testing.md`](docs/testing.md).
 
 ## Installing
@@ -52,8 +52,15 @@ KnowItAll2 keeps working when the server is down.
 - The KnowItAll2 app, installed by `setup` in the Start menu or the
   applications menu (or `knowitall2 app`): a local window, written for people
   who are not developers, with technical detail on request.
-  - Overview: its health and use.
-  - What it knows: every system and project, by area, with a profile of what
+  - Home: what KnowItAll2 is, in one sentence; what needs the user; the
+    loop of its work today in four stages (agents work, it learns, it
+    remembers, agents get help) that light up as things happen; a live feed
+    in plain sentences; one real memory followed from the chat it came from
+    to an agent that was given it; and the last two weeks. Enough for
+    someone watching over the user's shoulder to follow; search words,
+    memory text and error details stay behind "Details".
+  - What it knows: one search over every memory, and every system and
+    project, by area, with a profile of what
     is known (what it is, where, how agents reach it, where the sign-in is
     kept, what agents can do, how-tos, rules, decisions, lessons), a status
     (ready to use, partly known, only mentioned), what is missing, "Tell
@@ -63,8 +70,8 @@ KnowItAll2 keeps working when the server is down.
     answer, as unverified, only if its quote is in the file it names and
     says what the answer says; what it cannot find waits for the agents
     that work with the system later.
-  - Memories: each one as a plain one-line summary, with the exact wording on
-    request; search, filters by system, confirm, correct, forget, restore.
+    Each memory shows as a plain one-line summary, with the exact wording
+    on request; filters by system, confirm, correct, forget, restore.
   - Questions: only what is still unclear or is the user's to decide, in
     plain words, with a "Not sure" choice.
   - Learning: what it just learned (and what it is learning right now), each

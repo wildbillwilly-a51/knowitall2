@@ -121,9 +121,11 @@ def profile_fingerprint(records: list[dict[str, Any]], elsewhere: list[dict[str,
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
-def named_elsewhere(store: Store) -> dict[str, list[dict[str, Any]]]:
+def named_elsewhere(store: Store, *, records: list[dict[str, Any]] | None = None) -> dict[str, list[dict[str, Any]]]:
     """For each system, the active memories filed under something else (another system, a project, or nothing)
-    that name it by its name or one of its own aliases, oldest first, with their notes."""
+    that name it by its name or one of its own aliases, oldest first, with their notes.
+
+    ``records`` is ``store.noted_records()``, when the caller already read it."""
 
     from . import known
 
@@ -131,7 +133,7 @@ def named_elsewhere(store: Store) -> dict[str, list[dict[str, Any]]]:
     found: dict[str, list[dict[str, Any]]] = {}
     if not table:
         return found
-    for item in store.noted_records():
+    for item in store.noted_records() if records is None else records:
         for system_id in known.named(item["text"], table):
             if system_id != item["system_id"]:
                 found.setdefault(system_id, []).append(item)
@@ -139,13 +141,15 @@ def named_elsewhere(store: Store) -> dict[str, list[dict[str, Any]]]:
 
 
 def profile(store: Store, system: dict[str, Any], *, now: datetime | None = None,
-            elsewhere: dict[str, list[dict[str, Any]]] | None = None) -> dict[str, Any]:
+            elsewhere: dict[str, list[dict[str, Any]]] | None = None,
+            records: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """One system's profile: its memories by part, what is missing, its status, and when it was last seen working.
 
-    ``elsewhere`` is ``named_elsewhere(store)``, worked out once when profiling many systems."""
+    ``elsewhere`` is ``named_elsewhere(store)`` and ``records`` the system's own ``store.system_records``, worked
+    out once when profiling many systems."""
 
     moment = now or datetime.now(timezone.utc)
-    records = store.system_records(system["id"])
+    records = store.system_records(system["id"]) if records is None else records
     named = (named_elsewhere(store) if elsewhere is None else elsewhere).get(system["id"], [])
     by_facet: dict[str, list[dict[str, Any]]] = {}
     for item in records:
@@ -193,13 +197,18 @@ def status_of(kind: str, missing: list[str], seen: str | None, count: int, now: 
 def overview(store: Store, *, now: datetime | None = None) -> dict[str, Any]:
     """Every system, grouped by area, with its status and how much is known and missing."""
 
-    counts = store.system_memory_counts()
-    elsewhere = named_elsewhere(store)
+    # One read of every filed memory, grouped by system, instead of one query per system (251 queries took
+    # half a minute on a real database, 2026-12-05).
+    noted = store.noted_records()
+    by_system: dict[str | None, list[dict[str, Any]]] = {}
+    for record in noted:
+        by_system.setdefault(record["system_id"], []).append(record)
+    elsewhere = named_elsewhere(store, records=noted)
     areas: dict[str, list[dict[str, Any]]] = {}
     for system in store.systems_list():
-        if not counts.get(system["id"]):
+        if not by_system.get(system["id"]):
             continue
-        item = profile(store, system, now=now, elsewhere=elsewhere)
+        item = profile(store, system, now=now, elsewhere=elsewhere, records=by_system[system["id"]])
         areas.setdefault(area_for(system["kind"], system["area"]), []).append({
             "id": item["id"], "name": item["name"], "kind": item["kind"], "summary": item["summary"],
             "status": item["status"], "memories": item["memories"],
@@ -208,7 +217,7 @@ def overview(store: Store, *, now: datetime | None = None) -> dict[str, Any]:
     return {
         "areas": [{"area": area, "systems": sorted(areas[area], key=lambda entry: entry["name"].casefold())}
                   for area in AREAS if area in areas],
-        "general": counts.get(None, 0),
+        "general": len(by_system.get(None, ())),
         "unfiled": store.count_unnoted(),
     }
 

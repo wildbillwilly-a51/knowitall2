@@ -9,22 +9,22 @@
   <link rel="stylesheet" href="app.css">
 </head>
 <body>
+  <a class="skip" href="#main">Skip to the page</a>
   <div class="shell">
     <nav class="sidebar" aria-label="Sections">
-      <a class="brand" href="#/overview">
+      <a class="brand" href="#/home">
         <img src="icon.svg" alt="" width="28" height="28">
         <span>KnowItAll2</span>
       </a>
       <ul class="nav">
-        <li><a href="#/overview" data-view="overview">Overview</a></li>
-        <li><a href="#/knowledge" data-view="knowledge">What it knows</a></li>
-        <li><a href="#/memories" data-view="memories">Memories</a></li>
-        <li><a href="#/questions" data-view="questions">Questions <span class="count" id="question-count" hidden></span></a></li>
-        <li><a href="#/learning" data-view="learning">Learning</a></li>
-        <li><a href="#/activity" data-view="activity">Activity</a></li>
+        <li><a href="#/home" data-view="home"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 11 12 4l9 7v9H3z"/></svg>Home</a></li>
+        <li><a href="#/knowledge" data-view="knowledge"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 5h7v14H4zM13 5h7v14h-7z"/></svg>What it knows</a></li>
+        <li><a href="#/questions" data-view="questions"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6V14M12 17.5v.5"/></svg>Questions<span class="count" id="question-count" hidden></span></a></li>
+        <li><a href="#/learning" data-view="learning"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3a6 6 0 0 0-3.5 10.9V17h7v-3.1A6 6 0 0 0 12 3zM9.5 20h5"/></svg>Learning</a></li>
+        <li><a href="#/activity" data-view="activity"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>Activity</a></li>
       </ul>
       <div class="sidebar-foot">
-        <span class="connection" id="connection"><span class="dot"></span><span class="label">Connecting</span></span>
+        <span class="connection" id="connection" role="status"><span class="dot"></span><span class="label">Connecting</span></span>
         <span class="version" id="version"></span>
       </div>
     </nav>

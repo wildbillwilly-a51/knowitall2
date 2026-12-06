@@ -447,6 +447,12 @@ def computer_name() -> str | None:
     name = platform.node().strip()
     return name[:80] or None
 
+# Store.candidate_origin's answers: (database, memory) -> (when, (agent, project) or None for "none found").
+_ORIGINS: dict[tuple[str, str], tuple[float, tuple[str | None, str | None] | None]] = {}
+_ORIGINS_KEPT = 50_000
+_ORIGIN_SECONDS = 1800
+_NO_ORIGIN_SECONDS = 300
+
 _COLUMNS = (
     "r.id, r.kind, r.text, r.subjects, r.tags, r.scope, r.project_id, p.name AS project_name, "
     "r.status, r.verification, r.source_kind, r.source_agent, r.source_session, "
@@ -1653,8 +1659,27 @@ class Store:
         self._connection.execute("DELETE FROM project_paths WHERE project_id = ?", (old_id,))
 
     def candidate_origin(self, record_id: str) -> tuple[str | None, str | None]:
-        """The agent and project of the chat a memory was learned from, from its learning candidate."""
+        """The agent and project of the chat a memory was learned from, from its learning candidate.
 
+        Each lookup reads every candidate in the journal (about a tenth of a second on a real database), and the
+        app asks for it for each open question every few seconds, so an answer is remembered for a while: the
+        candidate a memory came from rarely changes, but a project can be renamed and the journal is pruned, and
+        "none found" can change when one is written."""
+
+        if self.path is None:   # a database in memory has no name to remember answers by
+            return self._candidate_origin(record_id)
+        cache_key = (str(self.path), record_id)
+        found = _ORIGINS.get(cache_key)
+        if found is not None and time.monotonic() - found[0] < (
+                _ORIGIN_SECONDS if found[1] is not None else _NO_ORIGIN_SECONDS):
+            return found[1] or (None, None)
+        origin = self._candidate_origin(record_id)
+        if len(_ORIGINS) >= _ORIGINS_KEPT:
+            _ORIGINS.clear()
+        _ORIGINS[cache_key] = (time.monotonic(), origin if origin != (None, None) else None)
+        return origin
+
+    def _candidate_origin(self, record_id: str) -> tuple[str | None, str | None]:
         row = self._connection.execute(
             "SELECT e.agent, p.name FROM events e LEFT JOIN projects p ON p.id = e.project_id "
             "WHERE e.kind = 'candidate' AND e.record_ids LIKE ? ORDER BY e.seq LIMIT 1",
@@ -1700,6 +1725,20 @@ class Store:
             "SELECT path FROM project_paths WHERE project_id = ? ORDER BY last_seen_at DESC", (project_id,),
         ).fetchall()
         return [row[0] for row in rows]
+
+    def catalog_version(self) -> tuple[Any, ...]:
+        """A cheap mark that changes when memories, their notes, or the systems change, for the app's caches.
+
+        It is a hint, not a guarantee, so a cache keyed on it also expires after a while."""
+
+        return tuple(self._connection.execute(
+            "SELECT (SELECT COUNT(*) FROM records), (SELECT COUNT(*) FROM records WHERE status = 'active'), "
+            "(SELECT MAX(seq) FROM records), (SELECT MAX(updated_at) FROM records), "
+            "(SELECT COUNT(*) FROM record_notes), (SELECT MAX(written_at) FROM record_notes), "
+            "(SELECT COUNT(*) FROM systems), (SELECT MAX(updated_at) FROM systems), "
+            # A sync can change a row without moving any of the marks above; each one that received rows counts.
+            "(SELECT MAX(seq) FROM events WHERE kind = 'sync' AND json_extract(details, '$.received') > 0)",
+        ).fetchone())
 
     def system_memory_counts(self) -> dict[str | None, int]:
         rows = self._connection.execute(
@@ -1937,9 +1976,12 @@ class Store:
         record_id: str | None = None,
         since: str | None = None,
         before: int | None = None,
+        after: int | None = None,
+        oldest_first: bool = False,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
-        """Journal entries, newest first; ``before`` is a ``seq`` for paging back."""
+        """Journal entries, newest first (``oldest_first``: the other way); ``before`` is a ``seq`` for paging
+        back, ``after`` one for what is new."""
 
         clauses: list[str] = []
         parameters: list[Any] = []
@@ -1959,17 +2001,63 @@ class Store:
         if before is not None:
             clauses.append("e.seq < ?")
             parameters.append(before)
+        if after is not None:
+            clauses.append("e.seq > ?")
+            parameters.append(after)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = self._connection.execute(
             "SELECT e.seq, e.at, e.kind, e.outcome, e.agent, e.project_id, p.name AS project_name, e.session, "
             f"e.run_id, e.summary, e.record_ids, e.details FROM events e LEFT JOIN projects p ON p.id = e.project_id "
-            f"{where} ORDER BY e.seq DESC LIMIT ?",
+            f"{where} ORDER BY e.seq {'ASC' if oldest_first else 'DESC'} LIMIT ?",
             (*parameters, limit),
         ).fetchall()
         return [
             {**dict(row), "record_ids": json.loads(row["record_ids"]), "details": json.loads(row["details"])}
             for row in rows
         ]
+
+    def latest_event(self) -> int:
+        """The ``seq`` of the newest journal entry, 0 when there is none."""
+
+        return int(self._connection.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0])
+
+    def event_projects(self, *, since: str, kinds: Sequence[str]) -> list[dict[str, Any]]:
+        """The projects journal entries of these kinds named since ``since``: name, entries, and the latest time."""
+
+        rows = self._connection.execute(
+            f"SELECT p.name, COUNT(*), MAX(e.at) FROM events e JOIN projects p ON p.id = e.project_id "
+            f"WHERE e.at >= ? AND e.kind IN ({', '.join('?' * len(kinds))}) GROUP BY p.id ORDER BY MAX(e.at) DESC",
+            (since, *kinds),
+        ).fetchall()
+        return [{"name": row[0], "events": int(row[1]), "last": row[2]} for row in rows]
+
+    def uses_of(self, record_id: str, *, since: str | None = None, limit: int = 5) -> list[dict[str, Any]]:
+        """The briefings and searches that returned this memory, oldest first, from ``since`` on."""
+
+        rows = self._connection.execute(
+            "SELECT u.at, u.operation, u.agent, p.name AS project_name, u.query, u.result_count, u.result_ids "
+            "FROM usage u LEFT JOIN projects p ON p.id = u.project_id WHERE u.result_ids LIKE ? AND u.at >= ? "
+            "ORDER BY u.seq LIMIT ?",
+            (f'%"{record_id}"%', since or "", limit),
+        ).fetchall()
+        found = []
+        for row in rows:
+            ids = json.loads(row["result_ids"])
+            found.append({"at": row["at"], "operation": row["operation"], "agent": row["agent"],
+                          "project_name": row["project_name"], "query": row["query"],
+                          "results": int(row["result_count"]),
+                          "position": ids.index(record_id) + 1 if record_id in ids else None})
+        return found
+
+    def used_since(self, since: str) -> dict[str, str]:
+        """Each memory a briefing or search returned since ``since``, with the last time it did."""
+
+        found: dict[str, str] = {}
+        for at, result_ids in self._connection.execute(
+                "SELECT at, result_ids FROM usage WHERE at >= ? AND result_count > 0 ORDER BY seq", (since,)):
+            for record_id in json.loads(result_ids):
+                found[record_id] = at
+        return found
 
     def event_counts(self, *, since: str, kinds: Sequence[str] = ()) -> dict[tuple[str, str | None], int]:
         """How many journal entries of each kind and outcome there are since ``since``."""

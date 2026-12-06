@@ -8,6 +8,7 @@ as the user's own, by agent "app".
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
@@ -81,8 +82,36 @@ class _Cached:
             self._values.clear()
 
 
+class _Versioned:
+    """A value worked out from the database, kept while the database's ``catalog_version`` stays the same.
+
+    The mark is a hint, so the value also expires after ``seconds``. Only one request works it out at a time;
+    the others wait for that answer instead of repeating the work."""
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+        self._value: tuple[Any, float, Any] | None = None
+        self._lock = threading.Lock()
+
+    def get(self, store: Store, compute) -> Any:
+        version = (str(store.path), store.catalog_version())
+        with self._lock:
+            found = self._value
+            if found is not None and found[0] == version and time.monotonic() - found[1] < self.seconds:
+                return found[2]
+            value = compute()
+            self._value = (version, time.monotonic(), value)
+            return value
+
+    def clear(self) -> None:
+        with self._lock:
+            self._value = None
+
+
 _engines = _Cached(300)
 _agents = _Cached(30)
+_knowledge_cache = _Versioned(600)
+_elsewhere_cache = _Versioned(600)
 
 
 @contextmanager
@@ -106,8 +135,8 @@ def overview(query, body, match) -> dict[str, Any]:
     settings = load_settings()
     engine = engine_path(settings.backend)
     with open_store() as store:
+        latest = store.latest_event()   # first: an entry written meanwhile is in the feed's next answer
         stats = store.stats()
-        usage = store.usage_summary(since=_iso(week))
         periods = {
             "today": _period(store, since=today),
             "week": _period(store, since=week),
@@ -119,6 +148,7 @@ def overview(query, body, match) -> dict[str, Any]:
         daily = _daily(store, now=now, shift=shift)
         filed = store.count_unnoted()
         systems = len([count for key, count in store.system_memory_counts().items() if key and count])
+        stages = _stages(store, today=today, now=now, period=periods["today"])
     state = LearnerState()
     problems_week = journal.read_problems(since=_iso(now - timedelta(days=7)))
     problems_day = [item for item in problems_week if item["at"] >= _iso(now - timedelta(days=1))]
@@ -143,15 +173,109 @@ def overview(query, body, match) -> dict[str, Any]:
         "memories": {
             "active": stats["active"], "superseded": stats["superseded"], "retired": stats["retired"],
             "by_kind": stats["by_kind"], "by_verification": stats["by_verification"],
-            "projects": stats["projects"], "never_used": usage["never_used"], "top": usage["top"],
-            "systems": systems, "unfiled": filed,
+            "projects": stats["projects"], "systems": systems, "unfiled": filed,
         },
         "questions": questions,
         "questions_in_progress": looking,
         "problems": problems_week[:5],
         "agents": agents,
         "recent": recent,
+        "latest": latest,
+        "stages": {**stages, "waiting": _waiting_count.peek()},
         "daily": daily,
+    }
+
+
+# What the four stages of Home count. Agents at work: the projects whose agents used KnowItAll2 today.
+_WORK_KINDS = ("briefing", "recall", "context", "remember")
+WORKING_NOW_MINUTES = 30
+
+
+def _stages(store: Store, *, today: datetime, now: datetime, period: dict[str, Any]) -> dict[str, Any]:
+    """The numbers behind Home's four stages: agents work, it learns, it remembers, agents get help."""
+
+    projects = store.event_projects(since=_iso(today), kinds=_WORK_KINDS)
+    recent = _iso(now - timedelta(minutes=WORKING_NOW_MINUTES))
+    chats: set[str] = set()
+    for event in store.events(kinds=["learning"], since=_iso(today), limit=500):
+        for item in event["details"].get("sessions") or []:
+            if isinstance(item, dict) and item.get("session"):
+                chats.add(str(item["session"]))
+    added = sum(count for _, _, count in store.daily_additions(since=_iso(today), shift_minutes=0))
+    return {
+        "agents": {"projects": [item["name"] for item in projects],
+                   "working_now": [item["name"] for item in projects if item["last"] >= recent]},
+        "learns": {"chats": len(chats), "kept": period["learned"], "turned_down": period["rejected"]},
+        "remembers": {"added": added, "tidied": period["changes"]},
+        "helps": {"briefings": period["briefings"], "briefing_hits": period["briefing_hits"],
+                  "searches": period["recalls"], "search_hits": period["recall_hits"]},
+    }
+
+
+FEED_LIMIT = 30
+
+
+def feed(query, body, match) -> dict[str, Any]:
+    """What happened since the page last asked (``after``: the newest entry it has), and what learning is doing.
+
+    Cheap, so Home can ask every few seconds; the summaries are refreshed less often."""
+
+    after = _integer(query, "after") or 0
+    with open_store() as store:
+        # Oldest first from the cursor: a burst larger than one answer comes in the next ones, and the cursor
+        # moves only past what was delivered, or past entries the feed does not show.
+        latest = store.latest_event()
+        events = store.events(kinds=ACTIVITY_GROUPS["all"], after=after, oldest_first=True, limit=FEED_LIMIT)
+    cursor = events[-1]["seq"] if len(events) == FEED_LIMIT else max([latest, after, *(e["seq"] for e in events)])
+    return {"events": list(reversed(events)), "latest": cursor, "more": len(events) == FEED_LIMIT,
+            "running": RunLock().busy(), "now": _now_view(), "at": _iso(datetime.now(timezone.utc))}
+
+
+TRACE_DAYS = 30
+
+
+def trace(query, body, match) -> dict[str, Any]:
+    """One real example of the loop: a chat, the memory learned from it, and an agent given it later.
+
+    The newest memory learned in the last month that an agent was later given, or, when there is none, the newest
+    one learned, with the missing step shown as missing. ``skip`` picks an earlier example (Show another)."""
+
+    skip = max(_integer(query, "skip") or 0, 0)
+    since = _iso(datetime.now(timezone.utc) - timedelta(days=TRACE_DAYS))
+    with open_store() as store:
+        kept = [event for event in store.events(kinds=["candidate"], since=since, limit=2000)
+                if event["outcome"] in KEPT_OUTCOMES and event["record_ids"]]
+        used = store.used_since(since)
+        ordered = [event for event in kept if used.get(event["record_ids"][0], "") >= event["at"]]
+        examples = ordered or kept
+        if not examples:
+            return {"example": None, "count": 0, "used_examples": False}
+        event = examples[skip % len(examples)]
+        record_id = event["record_ids"][0]
+        record = store.get(record_id)
+        current, seen = record, set()
+        # Bounded, as Memory._standing: a pair synced out of order may name each other.
+        while (current is not None and current.status == "superseded" and current.superseded_by
+               and current.id not in seen and len(seen) < Memory.REPLACEMENT_STEPS):
+            seen.add(current.id)
+            current = store.get(current.superseded_by)
+        notes = store.notes_for([record_id])
+        uses = store.uses_of(record_id, since=event["at"], limit=3) if record else []
+    note = notes.get(record_id) or {}
+    return {
+        "count": len(examples),
+        "used_examples": bool(ordered),
+        "example": {
+            "chat": {"agent": event["agent"], "project_name": event["project_name"],
+                     "at": event["details"].get("said_at") or event["at"]},
+            "learned": {"at": event["at"], "outcome": event["outcome"], "kind": event["details"].get("kind")},
+            "memory": {"id": record_id, "headline": note.get("headline"), "system_name": note.get("system_name"),
+                       "text": record.text if record else event["summary"],
+                       "verification": record.verification if record else None,
+                       "status": record.status if record else "gone",
+                       "current_id": current.id if current is not None and current.id != record_id else None},
+            "uses": uses,
+        },
     }
 
 
@@ -392,7 +516,7 @@ def learning_settings(query, body, match) -> dict[str, Any]:
             outcome="limits", agent=APP_AGENT,
         )
     _engines.clear()
-    _waiting_cache.clear()
+    _waiting_count.stale()
     return {"settings": asdict(settings), "message": "Learning is on." if settings.enabled else "Learning is off."}
 
 
@@ -407,7 +531,7 @@ def learning_run(query, body, match) -> dict[str, Any]:
         return {"started": False, "message": "A learning run is already in progress."}
     if not maybe_start_learner(force=True):
         raise MemoryInputError("The learning run could not be started.")
-    _waiting_cache.clear()
+    _waiting_count.stale()
     return {"started": True, "message": "Learning started. It only reads sessions that have been idle for a while."}
 
 
@@ -462,25 +586,158 @@ def learning_anyway(query, body, match) -> dict[str, Any]:
             else "A learning run is in progress; it learns this before it stops."}
 
 
-_waiting_cache = _Cached(60)
+class _Background:
+    """A count too slow to work out while the page waits, worked out in a background thread instead.
+
+    The page gets the last count and when it was made, at once. A count older than ``seconds`` (or one marked
+    stale) starts one new count in the background; only one runs at a time. The last good count is kept in a
+    small file, so a newly opened window shows it with its age instead of nothing."""
+
+    # After a failed count, how long before the next try.
+    RETRY_SECONDS = 5 * 60
+
+    def __init__(self, name: str, seconds: float, compute) -> None:
+        self.name = name
+        self.seconds = seconds
+        self.compute = compute
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._stale = False
+        self._tried: float | None = None   # when the last count started (monotonic), to back off after a failure
+        self._memory: tuple[str, dict[str, Any]] | None = None   # (home it belongs to, saved count)
+
+    def _file(self) -> Path:
+        return data_home() / f"app-{self.name}.json"
+
+    def _saved(self) -> dict[str, Any] | None:
+        home = str(data_home())
+        if self._memory is not None and self._memory[0] == home:
+            return self._memory[1]
+        try:
+            found = json.loads(self._file().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(found, dict) or not isinstance(found.get("at"), str):
+            return None
+        self._memory = (home, found)
+        return found
+
+    def get(self, *, changed_at: str | None = None) -> dict[str, Any]:
+        """The last count, starting a new one when it is old. ``changed_at``: when what it counts last changed
+        (a learning run finished); a count made before that is old."""
+
+        with self._lock:
+            saved = self._saved()
+            running = self._thread is not None and self._thread.is_alive()
+            old = (saved is None or self._stale or _age_seconds(saved.get("at")) > self.seconds
+                   or bool(changed_at and changed_at > str(saved.get("at"))))
+            failed = bool(saved and saved.get("failed_at"))
+            waited = not failed or self._tried is None or time.monotonic() - self._tried > self.RETRY_SECONDS
+            if old and not running and (waited or self._stale):
+                self._stale = False
+                self._tried = time.monotonic()
+                self._thread = threading.Thread(target=self._run, args=(data_home(),), daemon=True,
+                                                name=f"knowitall2-app-{self.name}")
+                self._thread.start()
+                running = True
+        return self._shown(saved, running, old)
+
+    @staticmethod
+    def _shown(saved: dict[str, Any] | None, running: bool, old: bool) -> dict[str, Any]:
+        result = dict(saved.get("value") or {}) if saved else {}
+        result.update({"as_of": saved.get("at") if saved else None, "refreshing": running,
+                       "stale": bool(saved) and old and not running, "failed_at": (saved or {}).get("failed_at")})
+        return result
+
+    def peek(self) -> dict[str, Any] | None:
+        """The last count and when it was made, without starting a new one (Home shows it only when known)."""
+
+        with self._lock:
+            saved = self._saved()
+            running = self._thread is not None and self._thread.is_alive()
+        if not saved:
+            return None
+        return self._shown(saved, running, _age_seconds(saved.get("at")) > self.seconds)
+
+    def stale(self) -> None:
+        """What the count depends on changed (the user started learning, or chose to catch up)."""
+
+        with self._lock:
+            self._stale = True
+
+    def wait(self, timeout: float = 10) -> None:
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout)
+
+    def _run(self, home: Path) -> None:
+        try:
+            value = self.compute()
+        except Exception as exc:   # the page says it plainly; the last good count stays
+            value = {"error": str(exc)}
+        moment = _iso(datetime.now(timezone.utc))
+        saved = {"at": moment, "value": value}
+        with self._lock:
+            if str(data_home()) != str(home):
+                return   # the data home changed meanwhile (tests); this count is not for it
+            previous = self._saved()
+            if "error" in value and previous:
+                # The last good count stays, with its own time; the failure is said beside it.
+                saved = {"at": previous["at"], "failed_at": moment,
+                         "value": {**(previous.get("value") or {}), "error": value["error"]}}
+            self._memory = (str(home), saved)
+            try:
+                home.mkdir(parents=True, exist_ok=True)
+                temporary = self._file().with_suffix(".tmp")
+                temporary.write_text(json.dumps(saved), encoding="utf-8")
+                temporary.replace(self._file())
+            except OSError:
+                pass   # kept in memory for this window
+
+
+def _age_seconds(iso: Any) -> float:
+    try:
+        moment = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+    except ValueError:
+        return float("inf")
+    return (datetime.now(timezone.utc) - moment).total_seconds()
+
+
+def _count_waiting() -> dict[str, Any]:
+    """How many chats look ready for learning, and how many are still going: the learner's own dry run.
+
+    It reads every chat file on the computer, which takes minutes with years of chats, so it runs in the
+    background (``_waiting_count``), never while the page waits. It is an estimate: the learner checks each
+    chat again, against its budget and engine, when it runs."""
+
+    from ..learning.learner import learn
+    from ..learning.transcripts import session_logs
+
+    report = learn(logs=session_logs(), state=LearnerState(), settings=load_settings(), memory_factory=None,
+                   extractor=None, dry_run=True)
+    return {"logs": report.logs, "active": report.active, "ready": len(report.ready),
+            "characters": sum(item.characters for item in report.ready)}
+
+
+_waiting_count = _Background("waiting", 15 * 60, _count_waiting)
 
 
 def _waiting(settings) -> dict[str, Any]:
-    """How many session logs are ready to learn from, and how many are still active (a dry run, cached)."""
+    """The last count of chats ready to learn from, with when it was made; a new count runs in the background."""
 
-    def compute() -> dict[str, Any]:
-        from ..learning.learner import learn
-        from ..learning.transcripts import session_logs
+    last = _last_learning_end()
+    return _waiting_count.get(changed_at=last)
 
-        try:
-            report = learn(logs=session_logs(), state=LearnerState(), settings=settings, memory_factory=None,
-                           extractor=None, dry_run=True)
-        except Exception as exc:
-            return {"error": str(exc)}
-        return {"logs": report.logs, "active": report.active, "ready": len(report.ready),
-                "characters": sum(item.characters for item in report.ready)}
 
-    return _waiting_cache.get("waiting", compute)
+def _last_learning_end() -> str | None:
+    """When the last learning run ended (its journal entry), so a count made before it is not shown as new."""
+
+    try:
+        with open_store() as store:
+            runs = store.events(kinds=["learning"], limit=1)
+    except Exception:
+        return None
+    return runs[0]["at"] if runs else None
 
 
 def questions(query, body, match) -> dict[str, Any]:
@@ -520,9 +777,15 @@ def knowledge(query, body, match) -> dict[str, Any]:
     """Everything KnowItAll2 knows, by area and system."""
 
     with open_store() as store:
-        found = catalog.overview(store)
+        found = dict(_knowledge_cache.get(store, lambda: catalog.overview(store)))
         found["requests"] = len(store.tasks(status="open", kind="find_out"))
     return found
+
+
+def _elsewhere(store: Store) -> dict[str, list[dict[str, Any]]]:
+    """``catalog.named_elsewhere``, read once for the systems the user opens one after another."""
+
+    return _elsewhere_cache.get(store, lambda: catalog.named_elsewhere(store))
 
 
 def knowledge_system(query, body, match) -> dict[str, Any]:
@@ -530,7 +793,7 @@ def knowledge_system(query, body, match) -> dict[str, Any]:
         system = store.system(match.group("id"))
         if system is None:
             raise NotFound("That system is not known.")
-        shown = catalog.profile(store, system)
+        shown = catalog.profile(store, system, elsewhere=_elsewhere(store))
         shown["requests"] = store.tasks(status=None, kind="find_out", system_id=system["id"])[-10:]
         shown["facet_labels"] = catalog.FACETS
         project = store.project_list()
@@ -579,7 +842,7 @@ def knowledge_ask(query, body, match) -> dict[str, Any]:
         system = store.system(match.group("id"))
         if system is None:
             raise NotFound("That system is not known.")
-        shown = catalog.profile(store, system)
+        shown = catalog.profile(store, system, elsewhere=_elsewhere(store))
         detail = " ".join(_text(body, "detail", required=False).split())[:200]
         task_id = review.ask_to_find_out(Memory(store, agent=APP_AGENT), system, facet if facet in catalog.FACETS
                                          else "other", label, detail=detail, project_id=shown["main_project"])
@@ -617,7 +880,7 @@ def catch_up_start(query, body, match) -> dict[str, Any]:
     except LockBusy:
         raise MemoryInputError("A learning run is in progress; try again when it finishes.") from None
     _catch_up_cache.clear()
-    _waiting_cache.clear()
+    _waiting_count.stale()
     journal.record_standalone("settings", f"Catching up on {marked} past sessions in {folder}", outcome="catch up",
                               agent=APP_AGENT, details={"folder": folder, "since": since, "sessions": marked})
     return {"marked": marked, "message": f"Learning will read {marked} past session(s) from {folder}, "
@@ -682,6 +945,7 @@ def _period(store: Store, *, since: datetime) -> dict[str, Any]:
                     tokens[name] += value
     return {
         "briefings": usage.get("briefing", {"count": 0})["count"],
+        "briefing_hits": usage.get("briefing", {"with_results": 0})["with_results"],
         "recalls": recalls["count"], "recall_hits": recalls["with_results"],
         "saved": sum(count for (kind, outcome), count in counts.items()
                      if kind == "remember" and outcome in ("saved", "updated")),
@@ -703,7 +967,7 @@ def _daily(store: Store, *, now: datetime, shift: int) -> list[dict[str, Any]]:
     for offset in range(CHART_DAYS):
         day = (first + timedelta(days=offset) + timedelta(minutes=shift)).date().isoformat()
         days[day] = {"day": day, "learner": 0, "agent": 0, "user": 0, "import": 0,
-                     "briefings": 0, "recalls": 0, "recall_hits": 0}
+                     "briefings": 0, "briefing_hits": 0, "recalls": 0, "recall_hits": 0}
     for day, origin, count in store.daily_additions(since=_iso(first), shift_minutes=shift):
         if day in days:
             days[day][origin] += count
@@ -711,6 +975,7 @@ def _daily(store: Store, *, now: datetime, shift: int) -> list[dict[str, Any]]:
         if day in days:
             if operation == "briefing":
                 days[day]["briefings"] += count
+                days[day]["briefing_hits"] += hits
             else:
                 days[day]["recalls"] += count
                 days[day]["recall_hits"] += hits
@@ -722,22 +987,28 @@ def _health(learning: dict, agents: list, problems_day: list, problems_week: lis
 
     items: list[dict[str, Any]] = []
 
-    def add(level: str, text: str, action: dict | None = None) -> None:
-        items.append({"level": level, "text": text, "action": action})
+    def add(level: str, text: str, action: dict | None = None, detail: str = "") -> None:
+        # ``text`` is safe to show on a shared screen; reasons, errors and addresses go in ``detail``.
+        items.append({"level": level, "text": text, "action": action, "detail": detail})
 
     if learning["enabled"] and not learning["engine_found"]:
         add("problem", f"Learning is on, but {learning['engine']} was not found on this computer, so nothing new "
                        "can be learned.", {"label": "Learning settings", "route": "#/learning"})
     last = learning["last_run"]
     if learning["enabled"] and last and last["outcome"] == "stopped":
-        add("problem", f"The last learning run stopped: {last['summary'].removeprefix('Learning stopped: ')}",
-            {"label": "See what happened", "route": "#/activity?group=learning"})
+        add("problem", "The last learning run stopped before it finished.",
+            {"label": "See what happened", "route": "#/activity?group=learning"},
+            detail=last["summary"].removeprefix("Learning stopped: "))
     for agent in agents:
-        for check in agent["checks"]:
-            if agent["installed"] and not check["ok"]:
-                add("problem", f"{agent['name']} is not fully connected to KnowItAll2 ({check['name']}: "
-                               f"{check['detail']}).",
-                    {"label": "How to fix", "hint": check.get("fix")} if check.get("fix") else None)
+        failed = [check for check in agent["checks"] if not check["ok"]] if agent["installed"] else []
+        if failed:
+            # One line per agent, however many of its settings are off; the fix of the first says what to run.
+            names = ", ".join(check["name"].removeprefix(agent["name"] + " ") for check in failed)
+            fix = next((check["fix"] for check in failed if check.get("fix")), None)
+            add("problem", f"{agent['name']} is not fully connected to KnowItAll2.",
+                {"label": "How to fix", "hint": fix} if fix else None,
+                detail="Settings that are off: " + names + ". " + " ".join(
+                    f"{check['name']}: {check['detail']}" for check in failed))
     if problems_day:
         noun = "problem was" if len(problems_day) == 1 else "problems were"
         add("problem", f"{len(problems_day)} {noun} recorded in the last 24 hours.",
@@ -782,28 +1053,31 @@ def _add_sharing_health(health: dict[str, Any], sharing: dict[str, Any] | None) 
     if sharing["problem_status"] == 401 or not sharing["agents"]:
         item = {"level": "problem", "action": {"label": "How to fix", "hint": (
             "Make a new join code on the server's page (Add an agent), then run: knowitall2 server connect "
-            "<agent> --join-code <code>")},
+            "<agent> --join-code <code>")}, "detail": "",
             "text": "The KnowItAll2 server no longer accepts this computer, so memories are not shared."}
     elif sharing.get("unresolved_rejections"):
         item = {"level": "attention", "action": {"label": "Review refused changes",
-                "hint": "Run knowitall2 sync --rejections to inspect, correct, retry or dismiss them."},
+                "hint": "Run knowitall2 sync --rejections to inspect, correct, retry or dismiss them."}, "detail": "",
                 "text": f"{sharing['unresolved_rejections']} local change(s) were refused by the server and need review."}
     elif sharing["problem"]:
         # Said as it is: only a sync that got no answer was "not reached" (review 2026-10-24, R3 group fix 4).
         stuck = bool(sharing.get("stuck"))
+        # The address and the error go to the details: the line itself may be on a shared screen.
         if sharing.get("problem_kind") == "unreachable":
-            text = (f"The KnowItAll2 server at {sharing['address']} could not be reached at the last try. "
+            text = ("The KnowItAll2 server could not be reached at the last try. "
                     "Memories saved here wait and are sent when it is back.")
+            detail = f"Server: {sharing['address']}."
         else:
-            text = f"The last sync with the KnowItAll2 server at {sharing['address']} did not work: {sharing['problem']}"
+            text = "The last sync with the KnowItAll2 server did not work."
+            detail = f"Server: {sharing['address']}. {sharing['problem']}"
         if stuck:
             text += (f" No sync has worked since {sharing['last_success']}." if sharing.get("last_success")
                      else " No sync has worked for over an hour.")
-        item = {"level": "problem" if stuck else "attention", "text": text, "action": {
+        item = {"level": "problem" if stuck else "attention", "text": text, "detail": detail, "action": {
             "label": "How to check", "hint": "Run knowitall2 sync to see the error, and knowitall2 doctor."}
             if stuck else None}
     elif sharing.get("set_aside"):
-        item = {"level": "attention", "action": {"label": "What to do", "hint": (
+        item = {"level": "attention", "detail": "", "action": {"label": "What to do", "hint": (
             "Update KnowItAll2 on this computer; the rows are tried again at every sync.")},
                 "text": f"{sharing['set_aside']} row(s) from the KnowItAll2 server are set aside until this computer "
                         "can use them."}
@@ -862,6 +1136,8 @@ def _integer(query: dict[str, list[str]], name: str) -> int | None:
 ROUTES: list[tuple[str, str, Any]] = [
     ("GET", r"/api/ping", ping),
     ("GET", r"/api/overview", overview),
+    ("GET", r"/api/feed", feed),
+    ("GET", r"/api/trace", trace),
     ("GET", r"/api/activity", activity),
     ("GET", r"/api/problems", problems),
     ("POST", r"/api/doctor", doctor),
