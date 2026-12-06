@@ -233,6 +233,41 @@ def _prune(file: Path) -> None:
     write_text_atomic(file, "".join(line + "\n" for line in kept))
 
 
+def engine_use(windows: dict[str, datetime], *, folder: Path | None = None) -> dict[str, dict[str, dict[str, int]]]:
+    """Per engine and window (a name for each ``since``): the model calls it started (``calls``), the chats they
+    were for (``chats``), how many of those chats came from the other engine's agent because it could not take
+    them (``took_over``), and calls for no chat, the tidying and filing (``upkeep``)."""
+
+    from .engines import SOURCE_ENGINES
+
+    if not windows:
+        return {}
+    events = read(min(windows.values()), folder=folder)
+    found: dict[str, dict[str, dict[str, Any]]] = {}
+    for item in events:
+        engine = item.get("actual_engine") or item.get("backend")
+        if item.get("event") != "start" or not isinstance(engine, str):
+            continue
+        moment = _time(item)
+        session = item.get("session")
+        source_engine = SOURCE_ENGINES.get(str(item.get("source") or ""))
+        for name, since in windows.items():
+            if moment is None or moment < since:
+                continue
+            row = found.setdefault(engine, {}).setdefault(
+                name, {"calls": 0, "upkeep": 0, "chats": set(), "took_over": set()})
+            row["calls"] += 1
+            if not session:
+                row["upkeep"] += 1
+                continue
+            row["chats"].add(session)
+            if source_engine and source_engine != engine:
+                row["took_over"].add(session)
+    return {engine: {name: {"calls": row["calls"], "upkeep": row["upkeep"], "chats": len(row["chats"]),
+                            "took_over": len(row["took_over"])} for name, row in rows.items()}
+            for engine, rows in found.items()}
+
+
 def summary(since: datetime, *, folder: Path | None = None) -> dict[str, Any]:
     """Counts per purpose for calls that ended (or, with no end, started) since ``since``.
 

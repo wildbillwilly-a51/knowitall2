@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -622,6 +623,34 @@ class LearningScreenTests(AppTestCase):
         start.assert_called_once_with(force=True)
         with mock.patch.object(api.RunLock, "busy", return_value=True):
             self.assertFalse(self.request("POST", "/api/learning/run", body={})[1]["started"])
+
+    def test_learning_shows_both_engines_and_which_chats_each_learns(self) -> None:
+        from knowitall2.app import api
+        from knowitall2.learning import availability, ledger
+        from knowitall2.learning.state import LearnerSettings, save_settings
+
+        save_settings(LearnerSettings(enabled=True, backend="claude-cli", route_by_source=True))
+        now = datetime.now(timezone.utc).isoformat()
+        rows = [{"event": "start", "id": "a-1", "at": now, "actual_engine": "codex-cli", "session": "c1", "source": "codex"},
+                {"event": "start", "id": "a-2", "at": now, "actual_engine": "claude-cli"}]
+        ledger.path().parent.mkdir(parents=True, exist_ok=True)
+        ledger.path().write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        api._engine_use.clear()
+        with mock.patch.object(availability, "active", side_effect=lambda name: {"retry_at": now} if name == "codex-cli" else None):
+            status, data, _ = self.request("GET", "/api/learning?tz=0")
+            home = self.request("GET", "/api/overview?tz=0")[1]["learning"]["engines"]
+        self.assertEqual(200, status)
+        claude, codex = data["routing"]
+        self.assertEqual(("claude-cli", True, "own", None), (claude["key"], claude["primary"], claude["learns"], claude["paused_until"]))
+        self.assertEqual(1, claude["today"]["upkeep"])
+        self.assertEqual(("codex-cli", False, "own", now, "medium"),
+                         (codex["key"], codex["primary"], codex["learns"], codex["paused_until"], codex["effort"]))
+        self.assertEqual({"calls": 1, "upkeep": 0, "chats": 1, "took_over": 0}, codex["week"])
+        self.assertEqual(data["routing"], home)
+
+        save_settings(LearnerSettings(enabled=True, backend="claude-cli", route_by_source=False))
+        claude, codex = self.request("GET", "/api/learning")[1]["routing"]
+        self.assertEqual(("all", "backup"), (claude["learns"], codex["learns"]))
 
     def test_learning_shows_what_it_just_learned_and_learns_anyway(self) -> None:
         from knowitall2.learning import moments

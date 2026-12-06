@@ -141,6 +141,32 @@ class LedgerFileTests(HomeCase):
                           "exempt": 1}, summary["transcript-final"])
         self.assertEqual({"legacy": 1, "failed": 1}, summary["unlabelled"])   # no launch claimed for old lines
 
+    def test_engine_use_counts_each_engines_chats_cover_and_upkeep(self) -> None:
+        now = datetime.now(timezone.utc)
+        today, week = now - timedelta(hours=3), now - timedelta(days=7)
+        inside, earlier, gone = (now - timedelta(hours=1)).isoformat(), (now - timedelta(days=2)).isoformat(), \
+            (now - timedelta(days=9)).isoformat()
+        start = lambda at, engine, **extra: {"event": "start", "id": f"a-{at}-{engine}-{extra}", "at": at,  # noqa: E731
+                                             "actual_engine": engine, **extra}
+        rows = [
+            start(inside, "codex-cli", session="c1", source="codex"),
+            start(inside, "codex-cli", session="c1", source="codex"),        # a second call for the same chat
+            start(earlier, "codex-cli", session="c2", source="codex"),
+            start(inside, "claude-cli", session="c3", source="codex"),       # covering while Codex was paused
+            start(inside, "claude-cli", session="k1", source="claude-code"),
+            start(inside, "claude-cli"),                                     # upkeep: no chat
+            start(gone, "claude-cli", session="old", source="claude-code"),  # older than the week
+            {"event": "end", "id": "x", "at": inside, "actual_engine": "codex-cli", "session": "c9"},
+            {"event": "start", "id": "y", "at": inside, "backend": "codex-cli", "session": "c4", "source": "codex"},
+        ]
+        ledger.path().parent.mkdir(parents=True)
+        ledger.path().write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        use = ledger.engine_use({"today": today, "week": week})
+        self.assertEqual({"calls": 3, "upkeep": 0, "chats": 2, "took_over": 0}, use["codex-cli"]["today"])
+        self.assertEqual({"calls": 4, "upkeep": 0, "chats": 3, "took_over": 0}, use["codex-cli"]["week"])
+        self.assertEqual({"calls": 3, "upkeep": 1, "chats": 2, "took_over": 1}, use["claude-cli"]["week"])
+        self.assertEqual({}, ledger.engine_use({}))
+
     def test_a_call_whose_start_was_not_recorded_still_counts(self) -> None:
         engine = self.engine(lambda command, **kwargs: subprocess.CompletedProcess(command, 0, envelope(), b""))
         real = ledger._append

@@ -110,6 +110,7 @@ class _Versioned:
 
 
 _engines = _Cached(300)
+_engine_use = _Cached(60)   # the call ledger is read whole; Home asks often
 _agents = _Cached(30)
 _knowledge_cache = _Versioned(600)
 _elsewhere_cache = _Versioned(600)
@@ -161,6 +162,7 @@ def overview(query, body, match) -> dict[str, Any]:
         "last_run": last_runs[0] if last_runs else None, "last_start": _last_start(),
         "calls_today": state.limited_calls_since(now - timedelta(days=1)), "calls_per_day": settings.max_calls_per_day,
         "now": _now_view(), "latest": next((_news_view(item) for item in moments.news()[:1]), None),
+        "engines": _engines_view(settings, today=today, now=now),
     }
     sharing = _sharing()
     health = _health(learning, agents, problems_day, problems_week, questions)
@@ -456,6 +458,7 @@ def learning(query, body, match) -> dict[str, Any]:
         "review_progress": review_progress,
         "engines": {name: {"name": _ENGINE_NAMES[name], "found": engine_path(name) is not None,
                            "path": str(engine_path(name) or "")} for name in _ENGINE_NAMES},
+        "routing": _engines_view(settings, today=_local_midnight(now, _shift_minutes(query)), now=now),
         "running": RunLock().busy(),
         "last_start": _last_start(),
         "calls_today": LearnerState().limited_calls_since(now - timedelta(days=1)),
@@ -465,6 +468,46 @@ def learning(query, body, match) -> dict[str, Any]:
         "week": {**totals, "candidates": summary["outcomes"], "reasons": summary["reasons"]},
         "runs": runs,
     }
+
+
+def _engines_view(settings, *, today: datetime, now: datetime) -> list[dict[str, Any]]:
+    """Both learning engines as learning uses them: which chats each learns (its own agent's, when learning is
+    routed by source), which one also does the tidying and filing, its model, a pause, and what it did today and
+    in the last 7 days, from the call ledger."""
+
+    from ..learning import availability, ledger
+    from ..learning.engines import CLAUDE, CODEX
+
+    windows = {"today": today, "week": now - timedelta(days=7)}
+    try:
+        use = _engine_use.get(today.isoformat(), lambda: ledger.engine_use(windows))
+    except Exception:   # the counts are extra: a ledger that cannot be read leaves them out, not the page
+        use = {}
+    empty = {"calls": 0, "upkeep": 0, "chats": 0, "took_over": 0}
+    rows = []
+    for name in (CLAUDE, CODEX):
+        primary = name == settings.backend
+        if settings.route_by_source:
+            learns = "own"            # chats with its own agent
+        else:
+            learns = "all" if primary else "backup"
+        if name == CODEX:
+            model, effort = (settings.model if primary and not settings.route_by_source else settings.codex_model), \
+                settings.codex_effort
+        else:
+            model, effort = (settings.model if primary and not settings.route_by_source else settings.claude_model), None
+        try:
+            paused = availability.active(name)
+        except Exception:
+            paused = None
+        counts = use.get(name, {})
+        rows.append({
+            "key": name, "name": _ENGINE_NAMES[name], "found": engine_path(name) is not None, "primary": primary,
+            "learns": learns, "model": model or "", "effort": effort or "",
+            "paused_until": paused.get("retry_at") if paused else None,
+            "today": counts.get("today", empty), "week": counts.get("week", empty),
+        })
+    return rows
 
 
 def learning_settings(query, body, match) -> dict[str, Any]:

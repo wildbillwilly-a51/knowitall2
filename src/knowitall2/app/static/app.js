@@ -648,7 +648,7 @@ function homePage(data) {
       </div>
     </div>
     <section class="card" aria-labelledby="trend-title">
-      <div class="card-head"><h2 id="trend-title">The last 14 days</h2><span class="sub">What it took in, and how often it helped</span></div>
+      <div class="card-head"><h2 id="trend-title">The last 14 days</h2><span class="sub">What it took in, and how often an agent got something back</span></div>
       <div id="chart">${chart(data.daily)}</div>
     </section>
   </div>`;
@@ -710,7 +710,7 @@ function stages(data) {
       <div class="state">${s.remembers.tidied ? html`<span class="chip">${plural(s.remembers.tidied, 'note')} tidied up</span>` : html`<span class="chip">Nothing tidied today</span>`}</div>
     </div>
     <div class="stage" data-stage="helps">
-      <div class="label"><span class="icon">${icon('helps')}</span>Agents get help</div>
+      <div class="label"><span class="icon">${icon('helps')}</span>Agents look it up</div>
       <div class="big" data-count="helped">${number(helped)}</div>
       <div class="what">times today an agent got something back</div>
       <div class="state"><span class="chip helps">${number(s.helps.briefing_hits)} at the start of work</span><span class="chip helps">${number(s.helps.search_hits)} of ${number(s.helps.searches)} look-ups found something</span></div>
@@ -727,7 +727,11 @@ function connections(data) {
       ${!agent.installed ? html`<span class="chip">not installed</span>`
         : agent.ok ? html`<span class="chip ok">settings connected</span>` : html`<span class="chip bad">needs attention</span>`}
     </li>`)}
-    <li><span>Learning</span>${learning.enabled ? html`<span class="chip ok">on, using your ${learning.engine} sign-in</span>` : html`<span class="chip warn">off</span>`}</li>
+    <li><span>Learning</span>${learning.enabled ? html`<span class="chip ok">on</span>` : html`<span class="chip warn">off</span>`}</li>
+    ${learning.enabled ? (learning.engines || []).filter((engine) => engine.found || engine.primary).map((engine) => html`<li>
+      <span>${engine.name} <span class="muted small">${engineRole(engine)}</span></span>
+      <span>${engineChip(engine)} <span class="muted small">today: ${engineCount(engine.today, engine)}</span></span>
+    </li>`) : ''}
     <li><span>Model calls today</span><span class="muted">${number(learning.calls_today)} of ${number(learning.calls_per_day)} allowed for background learning</span></li>
     ${sharing ? html`<li><span>Sharing with your other computers</span>${sharing.problem ? html`<span class="chip warn">last try failed</span>` : html`<span class="muted">last synced ${timeTag(sharing.last_success)}</span>`}</li>` : ''}
   </ul>
@@ -1486,6 +1490,7 @@ VIEWS.learning = async (args, params, token) => {
     } else {
       document.getElementById('learning-now').innerHTML = part(learningNow(data));
       document.getElementById('learning-limit').innerHTML = part(learningLimit(data));
+      document.getElementById('learning-engines').innerHTML = part(learningEngines(data));
       applyWidths(document.getElementById('learning-limit'));
       const news = document.getElementById('learning-news');
       const open = new Set([...news.querySelectorAll('details[open]')].map((element) => element.dataset.id));
@@ -1501,18 +1506,65 @@ VIEWS.learning = async (args, params, token) => {
   state.refresh = render;
 };
 
-function engineName(data) {
-  const engine = data.engines[data.settings.backend] || { name: data.settings.backend };
-  return engine.name;
+/* The two learning engines: which chats each one learns, and what it did. */
+const OWN_CHATS = { 'claude-cli': 'Claude Code chats', 'codex-cli': 'Codex chats' };
+
+function engineRole(engine) {
+  const parts = [engine.learns === 'own' ? `learns your ${OWN_CHATS[engine.key] || 'chats'}`
+    : engine.learns === 'all' ? 'learns every chat' : 'learns chats when the main engine cannot'];
+  if (engine.primary) parts.push('does the daily tidy-up');
+  return parts.join(', and ');
+}
+
+function engineChip(engine) {
+  if (!engine.found) return html`<span class="chip">not on this computer</span>`;
+  if (engine.paused_until) return html`<span class="chip warn">paused until ${fullTime(engine.paused_until)}</span>`;
+  return html`<span class="chip ok">ready</span>`;
+}
+
+function engineCount(row, engine) {
+  if (!row || !row.calls) return 'nothing yet';
+  const other = engine.key === 'codex-cli' ? 'Claude Code' : 'Codex';
+  const parts = [];
+  if (row.chats) parts.push(`${plural(row.chats, 'chat')}${row.took_over ? ` (${number(row.took_over)} covering for ${other})` : ''}`);
+  if (row.upkeep) parts.push(plural(row.upkeep, 'filing or tidy-up call'));
+  return parts.join(', ');
+}
+
+// The sign-ins learning uses: both engines' when chats go to their own agent's engine.
+function signIns(data) {
+  const routing = data.routing || [];
+  const names = routing.filter((engine) => engine.found && (engine.primary || data.settings.route_by_source)).map((engine) => engine.name);
+  if (!names.length) return `${(data.engines[data.settings.backend] || { name: data.settings.backend }).name} sign-in`;
+  return names.length > 1 ? `${names.join(' and ')} sign-ins` : `${names[0]} sign-in`;
+}
+
+function learningEngines(data) {
+  const routing = data.routing || [];
+  return html`
+    <div class="card-head"><h2>Who does the learning</h2><span class="sub">${data.settings.route_by_source
+      ? 'Each chat is learned by the engine of the agent that did the work' : 'Every chat is learned by the main engine'}</span></div>
+    <div class="table-wrap"><table class="table">
+      <thead><tr><th scope="col">Engine</th><th scope="col">What it does</th><th scope="col">Model</th><th scope="col">Today</th><th scope="col">Last 7 days</th><th scope="col">State</th></tr></thead>
+      <tbody>${routing.map((engine) => html`<tr>
+        <td class="nowrap">${engine.name}${engine.primary ? html` <span class="chip">main</span>` : ''}</td>
+        <td>${engineRole(engine)}</td>
+        <td>${engine.model || 'its default'}${engine.effort ? html` <span class="faint small">(${engine.effort} effort)</span>` : ''}</td>
+        <td>${engineCount(engine.today, engine)}</td>
+        <td>${engineCount(engine.week, engine)}</td>
+        <td>${engineChip(engine)}</td></tr>`)}</tbody>
+    </table></div>
+    <p class="faint small mt-6">When one engine is paused (a usage limit, say) or missing, the other one takes its chats, so nothing waits. The main engine is the one chosen in the settings below.</p>`;
 }
 
 function learningPage(data) {
   return html`<div class="page">
-    ${pageHead('Learning', `When a chat with an agent ends (or you commit, or ask it to), KnowItAll2 reads it and keeps what will be useful later. It uses your own ${engineName(data)} sign-in, within a daily limit you set.`)}
+    ${pageHead('Learning', `When a chat with an agent ends (or you commit, or ask it to), KnowItAll2 reads it and keeps what will be useful later. It uses your own ${signIns(data)}, within a daily limit you set.`)}
     <div class="two even">
       <section class="card" id="learning-now">${learningNow(data)}</section>
       <section class="card" id="learning-limit">${learningLimit(data)}</section>
     </div>
+    <section class="card" id="learning-engines">${learningEngines(data)}</section>
     <section class="card">
       <div class="card-head"><h2>Recent reviews</h2><span class="sub">What it kept and turned down, with reasons</span></div>
       <div id="learning-news">${learningNews(data)}</div>
@@ -1581,7 +1633,7 @@ function learningLimit(data) {
       ${progress.final_pending ? html`<dt>Final reviews to retry</dt><dd>${number(progress.final_pending)}</dd>` : ''}
       ${progress.source_pending ? html`<dt>Memories awaiting a source check</dt><dd>${number(progress.source_pending)}</dd>` : ''}
       ${progress.history_holds ? html`<dt>History repairs in progress</dt><dd>${number(progress.history_holds)}</dd>` : ''}
-      <dt>What is sent</dt><dd>A cleaned-up excerpt of each chat (passwords and keys removed), to your own ${engineName(data)} account only</dd>
+      <dt>What is sent</dt><dd>A cleaned-up excerpt of each chat (passwords and keys removed), to your own ${signIns(data).replace(/ sign-ins?$/, '')} account only</dd>
     </dl>`;
 }
 
@@ -1798,8 +1850,9 @@ function learningSettings(data) {
     <div class="form-grid" id="learning-form">
       <label for="learning-enabled">Learning</label>
       <span class="switch"><input type="checkbox" role="switch" id="learning-enabled" ${s.enabled ? raw('checked') : ''}><span id="learning-enabled-label" aria-hidden="true">${s.enabled ? 'On' : 'Off'}</span></span>
-      <label for="learning-backend">Use my account on</label>
+      <label for="learning-backend">Main engine</label>
       <select class="input" id="learning-backend">${engineOption('claude-cli')}${engineOption('codex-cli')}</select>
+      <span></span><span class="faint small">It does the daily tidy-up${s.route_by_source ? '. Each chat is still learned by its own agent’s engine.' : ', and learns every chat.'}</span>
     </div>
     ${details(html`
       <div class="form-grid">
@@ -1853,7 +1906,7 @@ function bindLearningSettings(data) {
 /* ---------- Activity ---------- */
 
 const GROUPS = [
-  ['all', 'Everything'], ['use', 'Helping agents'], ['learning', 'Learning'], ['changes', 'Memory changes'], ['problems', 'Problems'],
+  ['all', 'Everything'], ['use', 'Look-ups'], ['learning', 'Learning'], ['changes', 'Memory changes'], ['problems', 'Problems'],
 ];
 
 VIEWS.activity = async (args, params, token) => {

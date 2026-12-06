@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.13.4 (2026-12-05)
+
+Only the computers change; the server stays as it is.
+
+- **The app shows both learning engines.** It said learning used "your
+  Claude Code sign-in", though each chat is learned by its own agent's
+  engine: Codex chats by Codex, Claude Code chats by Claude Code. Home now
+  lists both, with what each one learns and how many chats it learned today,
+  and the Learning page has a "Who does the learning" table: each engine's
+  model, its chats and filing calls today and in the last 7 days (with any
+  it took over while the other was paused), and whether it is ready, paused
+  until a time, or not on this computer. The setting that picks one is now
+  called "Main engine": it does the daily tidy-up, and with learning by
+  source turned off it learns every chat.
+- **Look-ups are called look-ups.** Home's last stage said "Agents get help"
+  for every look-up that returned something, which says nothing about
+  whether it was the right thing. It is now "Agents look it up", and the
+  chart and the Activity filter say the same.
+
 ## 0.13.3 (2026-12-05)
 
 Only the computers change; the server stays as it is.
