@@ -108,6 +108,10 @@ KnowItAll2 keeps working when the server is down.
   leave an empty settings section behind, or change the blank lines at the end
   of a file.
 - Project identity from Git, so moved and cloned copies share their memories.
+- Searchable text copies of memories are written to `knowitall2-known/` in
+  eligible Git projects by default, even with learning off. See
+  [project knowledge files](docs/testing.md#project-knowledge-files) for
+  what they contain and how to turn them off.
 - Secret screening: save where credentials are kept. KnowItAll2 screens for
   recognized secrets when saving memories and redacts recognized secrets
   from learning excerpts. Keep credentials and confidential material out of
@@ -216,6 +220,11 @@ python -m knowitall2 --version
 ```
 
 On Linux, the same commands run with `export PYTHONPATH=src` and `python3`.
+
+The [public workflow](.github/workflows/verify.yml) runs the unit suite on
+Windows and Linux with Python 3.12 and builds the server image on Linux.
+These checks use test fixtures. A live agent sign-in or deployment requires
+separate verification.
 
 Data lives in `~/.knowitall2` (`%USERPROFILE%\.knowitall2` on Windows) unless
 `KNOWITALL2_HOME` is set.

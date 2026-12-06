@@ -58,6 +58,9 @@ agents you choose. Afterwards:
   connect to [a server you run](server.md), it keeps a shared copy. Connected
   computers also send dashboard reports with their hostnames, operating
   systems, health and problem messages, and recent activity.
+- **Searchable copies of memories** are created inside eligible Git projects
+  by default. See [project knowledge files](#project-knowledge-files) for
+  what those files contain and how to disable them.
 - **Learning is off until you turn it on.** It uses Claude Code or Codex on
   your computer and your existing account. A learning request can include
   redacted excerpts from active or finished sessions and relevant memories
@@ -79,6 +82,34 @@ agents you choose. Afterwards:
   project. The Codex read-only sandbox can allow reads outside it too. What
   the agent finds is kept as unverified.
 
+## Project knowledge files
+
+KnowItAll2 writes searchable plain-text copies of relevant memories under
+`knowitall2-known/` at the root of eligible Git projects. These can include
+project, system, and general memories, including relevant memories synced
+from another computer. They are enabled by default, even with learning off.
+
+KnowItAll2 manages local Git exclusions and may add a project `.ignore`
+file so search tools can find the exports. Git exclusions help keep the
+files out of ordinary commits. KnowItAll2 checks common cloud-sync
+locations and certain npm and Docker packaging configurations before
+writing. The files can contain private project details. Backups, archives,
+other sync tools, and manual copies can include them.
+
+Use the [terminal command format](#running-commands-in-a-terminal) below
+with these commands:
+
+| Command | Effect |
+| --- | --- |
+| `known --list` | Show export locations and settings. |
+| `known --off` | Disable exports on this computer and remove the files KnowItAll2 manages. |
+| `known --off --project <folder>` | Disable exports and remove managed files for one Git project. |
+
+Turning off exports leaves the memory database, backups, server copies,
+and previously copied files in place. Finish uninstalling before deleting
+the data folder so KnowItAll2 can use its export records to clean up
+project folders. Review any cleanup messages before deleting the folder.
+
 ## Learning allowances
 
 These defaults apply on each computer. Usage limits on your Claude Code or
@@ -95,8 +126,9 @@ Codex account apply independently.
 Learning triggered by your work, such as a commit, a Claude Code session
 ending, or an explicit request to learn, runs outside the background
 allowance. By default, KnowItAll2 prefers the engine that ran the session.
-It can use the other engine if the preferred one is unavailable, signed out,
-or paused by a provider usage limit. A session waits if neither can run.
+It can send learning context through the other provider's account if the
+preferred engine is unavailable, signed out, or paused by a provider usage
+limit. A session waits if neither can run.
 
 ## What to try
 
@@ -153,23 +185,27 @@ $env:PYTHONPATH="$env:USERPROFILE\.knowitall2\app\src"; python -P -m knowitall2 
 ```
 
 `doctor` checks the installation and each agent you set up (add
-`--agent codex` or `--agent claude-code` for one only). Each problem line
-starts with `FAIL` and is followed by a `fix:` line with the command to run.
+`--agent codex` or `--agent claude-code` for one only). `FAIL` indicates a
+failed check. `NOTE` gives information or an optional action. Use a
+`fix:` line when provided.
 Until you trust the Codex hooks with `/hooks`, its Codex hook line is `OK`
 and reminds you to trust them.
 
 ## Reporting problems
 
-Open an issue in the repository you installed from. Include the following.
+For ordinary bugs, open an issue in the repository you installed from.
+Report security problems and suspected data disclosures through the
+[private reporting channel](../SECURITY.md). Include the following in a bug report.
 
 - what you did, what you expected, and what happened;
-- the output of `knowitall2 doctor`, and of `knowitall2 activity --problems`
+- relevant excerpts from `knowitall2 doctor` or `knowitall2 activity --problems`
   (run as shown above);
 - your operating system, your Claude Code or Codex version, and the
   KnowItAll2 commit shown by `git -C ~/.knowitall2/app rev-parse --short HEAD`
   (use `git -C "$env:USERPROFILE\.knowitall2\app" rev-parse --short HEAD` in PowerShell).
 
-Do not paste secrets, or session content you do not want to share.
+Review diagnostic excerpts before posting. Remove credentials, account
+details, project paths, server addresses, and private session content.
 
 ## Updating
 

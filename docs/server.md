@@ -9,6 +9,9 @@ default.
 Each computer keeps its own copy of the shared memory and keeps it in step
 with the server in the background, so KnowItAll2 keeps working when the
 server is down: what is saved meanwhile is sent when it is back.
+Relevant synced memories can also appear in
+[project knowledge files](testing.md#project-knowledge-files) on each
+computer.
 
 ## What you need
 
@@ -28,20 +31,8 @@ docker compose -f deploy/compose.yaml up -d --build
 ```
 
 This builds a small image and starts the server on loopback port 4191.
-To make the server reachable from another computer or a reverse proxy,
-set `KNOWITALL2_BIND_ADDRESS` in the shell to the host interface it reaches.
-For example, if that interface is `192.168.1.20`:
-
-```bash
-KNOWITALL2_BIND_ADDRESS=192.168.1.20 docker compose -f deploy/compose.yaml up -d --build
-```
-
-If you use a custom bind address, set the same value each time you run
-`docker compose up`, including after an update or admin reset. Otherwise
-Compose uses the loopback default.
-
-Use HTTPS or an encrypted private network between computers. To use
-another port, change the host port under `ports:` in `deploy/compose.yaml`.
+Keep this default for first-time admin setup, then configure
+[remote access](#reaching-the-server) if needed.
 
 ## 2. Create the admin account
 
@@ -52,11 +43,18 @@ When it starts without an admin account, the server prints a one-time
 docker compose -f deploy/compose.yaml logs knowitall2
 ```
 
-Open `http://127.0.0.1:4191/` on the server (or its configured HTTPS address), enter the setup code, and
-choose a username and a password for the server's admin account. Only
-someone who can read the server's log can do this, so nobody else on your
-network gets there first. The code works once; each start without an admin
-prints a new one.
+With the default binding, open `http://127.0.0.1:4191/` on the server.
+If the server has no browser, keep the default binding and open the same
+address locally after starting an SSH tunnel to the server:
+
+```bash
+ssh -N -L 4191:127.0.0.1:4191 user@server
+```
+
+If the server already uses a custom binding, use its configured HTTPS
+address or a tunnel to that bind address and host port. Enter the setup
+code and choose a username and password. The code works once. Each start
+without an admin prints a new code.
 
 Right after, the page shows a **recovery code** once. Keep it somewhere
 safe, such as your password manager: with it, "Forgot your password?" sets a
@@ -80,8 +78,19 @@ The server's page lists the connected agents and when each last checked in.
 
 ## Reaching the server
 
-- **On the server itself**, use the loopback HTTP address. From another
-  computer, use HTTPS or an encrypted private network.
+- **Default binding.** On the server itself, use `http://127.0.0.1:4191/`.
+  From another computer, use HTTPS or an encrypted private network.
+- **Custom binding.** Set `KNOWITALL2_BIND_ADDRESS` to the host interface
+  your clients or proxy can reach. For example:
+
+  ```bash
+  KNOWITALL2_BIND_ADDRESS=192.168.1.20 docker compose -f deploy/compose.yaml up -d --build
+  ```
+
+  This publishes the port on the specified address alone. Set the same value
+  each time you run `docker compose up`, including updates and admin resets.
+  To change the host port, edit the published port under `ports:` in
+  `deploy/compose.yaml` and use it in your URLs, proxy, and tunnels.
 - **Through a reverse proxy** with HTTPS, point the proxy at port 4191 and
   set `KNOWITALL2_TRUSTED_PROXY` in `deploy/compose.yaml` to the proxy's
   address or network (for example `172.18.0.0/16` for a proxy in another
@@ -142,8 +151,12 @@ can limit recovery. Keep regular backups even when clients share the store.
 
 ## Updating
 
-Replace the KnowItAll2 folder with the new version, then run the same command
-again:
+Replace the KnowItAll2 source with the new version. Reapply your local
+`deploy/compose.yaml` settings, such as a custom port or trusted proxy, to
+the new file. Keep the same Compose project name and existing Docker data
+volume. Supply the same custom bind address if you used one. Run
+`docker compose -f deploy/compose.yaml config` to check the resolved
+configuration, then rebuild:
 
 ```bash
 docker compose -f deploy/compose.yaml up -d --build

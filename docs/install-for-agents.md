@@ -18,11 +18,13 @@ clone is required for the updater.
   agent's global instructions (Claude Code's `CLAUDE.md`, Codex's
   `AGENTS.md`) that tells agents to read the briefing and look things up
   first. It keeps everything else in those files, with their line endings
-  and indentation, and never writes into the user's projects. Setup may
-  write a short list in Claude Code's settings one item
-  per line. Uninstalling removes what setup added; it can leave an empty
-  settings section behind, remove a settings file that holds nothing else,
-  or change the blank lines at the end of a file.
+  and indentation. During normal use, KnowItAll2 can also write searchable
+  memory files into eligible Git projects. Tell the user about the
+  [project knowledge files](testing.md#project-knowledge-files) and their controls
+  before setting up the agents. Setup may write a short list in Claude Code's
+  settings one item per line. Uninstalling removes what setup added. It can
+  leave an empty settings section behind, remove a settings file that holds
+  nothing else, or change the blank lines at the end of a file.
 
 Each step gives a Windows (PowerShell) and a Linux (bash) form. Use the one for
 this computer.
@@ -89,8 +91,13 @@ If that folder already exists from an earlier install, update it instead with
 
 Find which supported agents are installed:
 
-- Codex is installed if the `.codex` folder exists in the user's home.
-- Claude Code is installed if `.claude.json` exists in the user's home.
+- Codex uses the folder named by `CODEX_HOME`, or `~/.codex` if unset.
+  Check whether that folder exists.
+- Claude Code uses `CLAUDE_CONFIG_DIR` when set. Check that folder or
+  its `.claude.json`. If unset, check `~/.claude/` or `~/.claude.json`.
+
+Run setup and doctor with the same config directory variables the agents
+use when they run.
 
 Ask the user which of them to set up.
 
@@ -179,13 +186,14 @@ Linux (bash):
 PYTHONPATH="$HOME/.knowitall2/app/src" python3 -P -m knowitall2 doctor
 ```
 
-Every line should start with `OK`. An agent that is installed but was not
-set up here is listed as `not set up; skipped`. To check only one agent, add
+`OK` marks a successful check. `NOTE` gives information or an action to
+review. An agent that is installed but was not set up here is listed as
+`not set up; skipped`. To check only one agent, add
 `--agent codex` or `--agent claude-code`; that agent is then checked in
 full, set up or not.
 
-For any `FAIL` line, show the user the `fix:` line under it; it gives the
-whole command to run on this computer. If the Claude Code registration was
+For any `FAIL` line, show the user the failure and its `fix:` line if present.
+If the Claude Code registration was
 lost, ask the user to quit Claude Code, run the Claude Code setup command
 from step 3 in a terminal, and then reopen Claude Code.
 
@@ -304,6 +312,8 @@ already set up (with `--send-memories` or `--replace-memories` when setup
 asks), and `knowitall2 server disconnect` keeps memory on this computer only
 again, keeping its copy.
 
-Uninstalling keeps the user's memories. To erase them too, remove the app
-shortcut as above, then sign out and back in (or restart) so the background
-app has stopped. Delete the `.knowitall2` folder in the user's home.
+Uninstalling keeps the user's memories. To erase them, uninstall all configured
+agents and remove the app shortcut as above. Sign out and back in (or restart)
+so the background app has stopped, then delete the `.knowitall2` folder in the
+user's home. Finish uninstalling first so KnowItAll2 can use its records to
+remove managed knowledge files from projects.

@@ -1,6 +1,6 @@
 # The KnowItAll2 server. From the KnowItAll2 folder, start it with:
 #   docker compose -f deploy/compose.yaml up -d --build
-# then open http://127.0.0.1:4191/ and create the admin account with the one-time setup code the server
+# With the default binding, open http://127.0.0.1:4191/ and create the admin account with the one-time setup code the server
 # prints in its log:
 #   docker compose -f deploy/compose.yaml logs knowitall2
 # See docs/server.md.

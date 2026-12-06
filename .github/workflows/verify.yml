@@ -1,0 +1,41 @@
+name: Verify public snapshot
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Python 3.12 on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      PYTHONPATH: ${{ github.workspace }}/src
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Check SQLite FTS5
+        run: python -c "import sqlite3; sqlite3.connect(':memory:').execute('create virtual table t using fts5(x)')"
+      - name: Run tests
+        run: python -B -m unittest discover -s tests -q
+      - name: Validate Compose configuration
+        if: runner.os == 'Linux'
+        run: docker compose -f deploy/compose.yaml config --quiet
+      - name: Build server image
+        if: runner.os == 'Linux'
+        run: docker build -f deploy/Dockerfile .
