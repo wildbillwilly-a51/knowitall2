@@ -61,6 +61,7 @@ class _Item:
     shown: set[str] = field(default_factory=set)
     corrected: bool = False
     disputed: str = ""                # the part of the original a correction named as wrong (its quote)
+    compared: bool = False            # kept beside the active memory it was compared with (see ``_apply_all``)
 
 
 @dataclass
@@ -534,6 +535,7 @@ def _apply_all(memory: Memory, items: list[_Item], kept: list[_Item], decisions:
             if item.status == "confirmed" and not _repeat_preserves(
                     {"text": item.record.text}, target, item.record):
                 _confirm(memory, item.record)
+                item.compared = target is not None and target.status == "active"
                 note("kept (repeat would lose details)", item, [item.record.id])
                 standing[index] = item.record.id
                 continue
@@ -546,6 +548,7 @@ def _apply_all(memory: Memory, items: list[_Item], kept: list[_Item], decisions:
                 # conflicts, one just says less (review 2026-10-24, F-07b). One the gate refuses anyway (the
                 # user's words, weaker evidence) takes the gate's path below, with its question.
                 _confirm(memory, item.record)
+                item.compared = target.status == "active"
                 note("kept (correction would lose details)", item, [item.record.id, ids[0]])
                 standing[index] = item.record.id
                 continue
@@ -594,6 +597,15 @@ def _apply_all(memory: Memory, items: list[_Item], kept: list[_Item], decisions:
         checked = {result["ids"][0] for result in report.results
                    if result["ids"] and result["outcome"] in ("confirmed", "corrected", "saved", "updated")}
         mark_reviewed(memory, [record for record in map(memory.store.get, sorted(checked)) if record])
+    # A near-repeat or a lossy correction kept beside the memory it was just compared with has had the review
+    # maintenance would give it. Reviewed again, such near-repeats changed 18 times in 679 (2.7%, 2026-11-29 to
+    # 12-06), and the second review put maintenance about 80 first reviews a day behind. Both stand as they are
+    # until either changes or the monthly rotation comes round.
+    compared = sorted({item.record.id for item in items if item.compared and item.record is not None})
+    if compared:
+        from .maintenance import mark_reviewed
+
+        mark_reviewed(memory, [record for record in map(memory.store.get, compared) if record])
     from .maintenance import record_review_dispositions
 
     records = [(record, outcome) for record_id, outcome in dispositions.items()
@@ -716,11 +728,15 @@ def _retire(memory: Memory, item: _Item, run: str | None) -> str:
             raise ExtractionError(f"the corrected memory {record.id} has no safe duplicate target; its range remains pending",
                                   counted=True)
         _confirm(memory, record)
+        # Compared only when the review was shown what it called this a repeat of, and that still stands.
+        item.compared = (item.repeat_of in item.shown and target is not None and target.status == "active"
+                         and target_id != record.id)
         return "kept (repeat would lose details)"
     if item.reason == "repeat" and item.corrected and _correction_loses(item, target):
         # The known memory holds the corrected text, but not every undisputed detail of the original: the
         # correction was a rewording, and the original stands (review 2026-10-24, F-07b).
         _confirm(memory, record)
+        item.compared = target is not None and target.status == "active" and target.id != record.id
         return "kept (correction would lose details)"
     with memory.store.transaction():
         if item.reason == "repeat" and target is not None and target.status == "active" and target.id != record.id:

@@ -40,7 +40,10 @@ from .tool_rules import RULES_AGENT, retire_orphans
 from .tool_rules import waiting as rules_waiting
 from .cataloguer import plan as catalog_plan
 from .learner import LEARNER_AGENT, SET_ASIDE_DAYS, SETTLED, SETTLED_EVENT_INDEX, LearnReport, learn
-from .maintenance import MAINTENANCE_AGENT, EngineReviewer, MaintenanceReport, maintain, pressure_issues, retire_old_status
+from .maintenance import (
+    MAINTENANCE_AGENT, EngineReviewer, MaintenanceReport, credit_final_pass_comparisons, maintain, pressure_issues,
+    retire_old_status,
+)
 from .settle import confirm_stale
 from .state import (
     CLAUDE_MODEL, FORMER_CLAUDE_MODELS, FORMER_DAILY_LIMITS, MAINTENANCE_RESERVE, OBSERVATION_ONLY, LearnerSettings, LearnerState,
@@ -210,7 +213,7 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
                       exclude_sessions=pending_sessions)
         reconcile_questions(store)
         upkeep = filing = None
-        expired = 0
+        expired = credited = 0
         # Upkeep runs on the primary engine, or on the other one when the primary cannot run now.
         worker = _upkeep_engine(engines, extractor)
         upkeep_possible = not report.blocked and worker is not None
@@ -229,6 +232,9 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
                     if settings.maintenance_calls_per_day:
                         # Only the turn's holder expires statuses, each checked again as it goes.
                         expired = retire_old_status(Memory(store, agent=MAINTENANCE_AGENT), still_ours=still_ours)
+                        # Once: the final pass's earlier near-repeats get the receipt it now gives them.
+                        credited = credit_final_pass_comparisons(Memory(store, agent=MAINTENANCE_AGENT),
+                                                                 still_ours=still_ours)
                     # Maintenance, the catalog, and noting commands follow learning, each with its own calls a day:
                     # learning from the user's work used up the daily limit, and maintenance made none in 13 days
                     # (2026-10-11).
@@ -240,6 +246,7 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
                             still_ours=still_ours,
                         )
                         upkeep.budget_left = _upkeep_budget(settings, state, "maintenance")
+                        upkeep.credited_comparisons = credited
                         print(upkeep.describe(dry_run=False))
                         # Published while the lease is still held: only the lease holder speaks for health.
                         if not upkeep.turn_lost:
@@ -282,6 +289,7 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
                 upkeep.observe(state, memory.now())
                 state.save()
             upkeep.statuses_expired = expired
+            upkeep.credited_comparisons = credited
         record_learning_run(store, run, report, upkeep, engine=extractor, seconds=time.monotonic() - started,
                             filing=filing)
         journal.prune(store)
@@ -802,6 +810,7 @@ def maintenance_details(report: MaintenanceReport) -> dict:
         "origin": report.origin, "budget_left": report.budget_left,
         "observed_intake": report.observed_intake, "observed_since": report.observed_since,
         "statuses_expired": report.statuses_expired,
+        "credited_comparisons": report.credited_comparisons,
     }
 
 

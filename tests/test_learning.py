@@ -2537,10 +2537,45 @@ class TwoPassTests(LearningTestCase):
         self.assertEqual(1, report.outcomes["kept (correction would lose details)"])
         self.assertEqual([], self.provisional())
         self.assertEqual("active", self.store.get(lesson.id).status)
+        # Kept beside the rewording it was compared with: maintenance need not review it again.
+        from knowitall2.learning.maintenance import member_key
+        original = self.store.get(lesson.id)
+        self.assertIn(member_key(original), self.store.reviewed([member_key(original)]))
         texts = [row.text for row in self.store.list_active(project_id=None, scope="global", limit=10)]
         self.assertIn(self.DNSMASQ["text"], texts)
         self.assertIn(reworded, texts)
         self.assertEqual([], self.store.open_questions(limit=5))
+
+    def test_a_near_repeat_kept_beside_the_memory_it_was_compared_with_needs_no_second_review(self) -> None:
+        # 2026-12-06 backlog review: about 150 near-repeats a day were kept without a receipt, and maintenance's
+        # second look changed 2.7% of them while falling about 80 first reviews a day behind.
+        from knowitall2.learning.maintenance import member_key
+
+        self.sample_log().write(self.log_path, idle=False)
+        known = self.memory.remember("On the homelab router, dnsmasq needs a restart.",
+                                     subjects=["router", "dnsmasq"]).record
+        self.learn(FakeEngine([[self.DNSMASQ]]), quick=True)
+        [lesson] = self.provisional()
+        quiet_longer(self.log_path)
+        report = self.learn(FakeEngine(finals=[{"reviews": [review("p1", "retire", retire_reason="repeat",
+                                                                   repeat_of=known.id)], "memories": []}]))
+        self.assertEqual(1, report.outcomes["kept (repeat would lose details)"])
+        kept = self.store.get(lesson.id)
+        self.assertEqual(("active", []), (kept.status, self.provisional()))
+        self.assertIn(member_key(kept), self.store.reviewed([member_key(kept)]))
+
+    def test_a_near_repeat_of_a_memory_it_was_not_shown_still_goes_to_maintenance(self) -> None:
+        from knowitall2.learning.maintenance import member_key
+
+        self.sample_log().write(self.log_path, idle=False)
+        self.learn(FakeEngine([[self.DNSMASQ]]), quick=True)
+        [lesson] = self.provisional()
+        quiet_longer(self.log_path)
+        report = self.learn(FakeEngine(finals=[{"reviews": [review("p1", "retire", retire_reason="repeat",
+                                                                   repeat_of="k-0000000000")], "memories": []}]))
+        self.assertEqual(1, report.outcomes["kept (repeat would lose details)"])
+        kept = self.store.get(lesson.id)
+        self.assertEqual({}, self.store.reviewed([member_key(kept)]))
 
     def test_a_correction_that_drops_an_undisputed_never_stands_beside_the_original(self) -> None:
         # F-07b's sample on the store: "never" and "not" dropped from a lesson (k-bc2b405665 to k-315d1df338).

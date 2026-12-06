@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.14.2 (2026-12-06)
+
+Only the computers change; the server stays as it is.
+
+- **The daily tidy-up no longer falls behind.** It had 1,747 memories
+  waiting and the queue grew every day. About 1,180 were older memories
+  whose label was lowered from "observed" to "unverified" on 2026-12-05:
+  the record of a review covered the label too, so a label-only change put
+  each one back in line, though what it says had already been checked. A
+  change of label alone now keeps the review. The rest grew about 80 a day:
+  when the learner keeps a near-repeat or a correction beside the memory it
+  just compared it with (because folding it in would lose a detail), the
+  tidy-up checked the pair again, and changed only 2.7% of them. Those now
+  count as reviewed, and the next tidy-up gives the same credit, once, to
+  the ones kept before. On a copy of the store, the waiting reviews went
+  from 1,748 to 202, with no added model calls.
+
 ## 0.14.1 (2026-12-06)
 
 The computers and the server both change, as in 0.14.0.

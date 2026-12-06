@@ -962,6 +962,51 @@ class ScheduleTests(MaintenanceTestCase):
         self.assertEqual(receipts, self.store.reviewed(list(receipts)))
         self.assertEqual({"periodic"}, {group.review_class for group, status in plan(self.memory) if status == "review"})
 
+    def test_a_label_only_change_keeps_the_review_and_a_new_wording_does_not(self) -> None:
+        # 2026-12-05: relabelling 1,265 memories observed -> unverified (label only) sent all of them back to a
+        # first review.
+        from knowitall2.learning.maintenance import mark_reviewed, member_key, reviewed_versions
+
+        relabelled, reworded = [self.save(text) for text in ("The NAS is nas01.", "The router is rtr01.")]
+        mark_reviewed(self.memory, [relabelled, reworded])
+        reviewed_at = self.store.reviewed([member_key(relabelled)])[member_key(relabelled)]
+        self.clock.value = "2026-09-28T12:00:00Z"
+        self.store.set_verification(relabelled.id, "observed", now=self.clock.value)
+        changed = self.memory.remember("The router is rtr02.", project_path=self.project).record
+        self.store.retire(reworded.id, reason="reworded", now=self.clock.value)
+        relabelled = self.store.get(relabelled.id)
+        self.assertEqual({member_key(relabelled): reviewed_at}, reviewed_versions(self.store, [relabelled]))
+        due = {record.id for group, status in plan(self.memory) if group.review_class == "first"
+               for record in group.members}
+        self.assertNotIn(relabelled.id, due)
+        self.assertIn(changed.id, due)
+        self.assertEqual({}, self.store.reviewed([member_key(relabelled)]))  # nothing written while planning
+
+    def test_final_pass_near_repeats_kept_earlier_are_credited_once_by_their_journal_version(self) -> None:
+        from knowitall2.learning.maintenance import (
+            credit_final_pass_comparisons, member_key, record_review_dispositions,
+        )
+
+        near, gone, other = [self.save(text) for text in
+                             ("The NAS is nas01 on VLAN 20.", "The router is rtr01.", "The switch is sw01.")]
+        record_review_dispositions(self.memory, [(near, "kept (repeat would lose details)"),
+                                                 (gone, "kept (correction would lose details)"),
+                                                 (other, "saved")], source="final learning")
+        self.store.retire(gone.id, reason="replaced", now=self.clock.value)
+        self.clock.value = "2026-09-29T12:00:00Z"
+        self.assertEqual(0, credit_final_pass_comparisons(self.memory, still_ours=lambda: False))  # not our turn
+        self.assertEqual({}, self.store.reviewed([member_key(near)]))
+        self.assertEqual(1, credit_final_pass_comparisons(self.memory, still_ours=lambda: True))
+        self.assertEqual({member_key(near): "2026-09-27T12:00:00Z"}, self.store.reviewed([member_key(near)]))
+        self.assertEqual({}, self.store.reviewed([member_key(other)]))
+        self.assertNotIn(near.id, {record.id for group, _ in plan(self.memory) if group.review_class == "first"
+                                   for record in group.members})
+        self.store.delete_review(member_key(near))
+        self.assertEqual(0, credit_final_pass_comparisons(self.memory))  # once
+        report = self.run_maintenance(FakeReviewer([]), budget=0)
+        report.credited_comparisons = 1
+        self.assertIn("Counted as reviewed, without a call: 1", report.describe(dry_run=False))
+
     def test_sampling_uses_one_call_per_week_with_a_continuous_fresh_queue(self) -> None:
         from knowitall2.learning.maintenance import mark_reviewed
 

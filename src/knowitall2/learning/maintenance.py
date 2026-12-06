@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import heapq
+import json
 import math
 import re
 import sqlite3
@@ -207,6 +208,7 @@ class MaintenanceReport:
     observed_intake: int | None = None
     oldest_observed_ready: str | None = None
     statuses_expired: int = 0
+    credited_comparisons: int = 0
 
     def record_prompt(self, group: Group) -> None:
         self.target_counts.update(group.target_classes.values())
@@ -345,6 +347,9 @@ class MaintenanceReport:
             return "\n".join(lines)
         deferred = f"; groups deferred by the budget: {self.deferred}" if self.deferred else ""
         lines.append(f"Review calls: {self.calls}{deferred}.")
+        if self.credited_comparisons:
+            lines.append(f"Counted as reviewed, without a call: {self.credited_comparisons} memories the learner had "
+                         "already compared with the memory they nearly repeat.")
         if self.changes:
             lines.append("Findings: " + ", ".join(f"{name} {count}" for name, count in sorted(self.changes.items())))
         if self.near_repeats:
@@ -511,7 +516,8 @@ def maintain(
             cutoff = _parse_time(memory.now()) - timedelta(days=REVIEWS_KEPT_DAYS)
             store.prune_reviews(before=cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"),
                                 keep={key for group, _ in report.plan for record in group.members
-                                      for key in (member_key(record), _requested_key(record), _protected_key(record))})
+                                      for key in (member_key(record), _requested_key(record), _protected_key(record),
+                                                  *_label_variants(record))})
         if state is not None:
             report.observe(state, memory.now())
     finally:
@@ -702,7 +708,7 @@ def _ready_targets(memory: Memory, batch: Group, busy: set[str]) -> list[RecordR
     if batch.review_class == "requested":
         pending = memory.store.review_states([_requested_key(record) for record in current])
         return [record for record in current if _requested_key(record) in pending]
-    receipts = memory.store.reviewed([member_key(record) for record in current])
+    receipts = reviewed_versions(memory.store, current)
     if batch.review_class == "first":
         return [record for record in current if member_key(record) not in receipts]
     cutoff = (_parse_time(memory.now()) - timedelta(days=SWEEP_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1006,7 +1012,7 @@ def plan(memory: Memory) -> list[tuple[Group, str]]:
         label = "global" if scope == "global" else f"project {records[0].project_name or project_id}"
         sampled = store.review(SAMPLE_SCOPE + scoped)
         last = store.last_review(scoped)
-        reviewed = store.reviewed([member_key(record) for record in records])
+        reviewed = reviewed_versions(store, records)
         attempts = store.review_states([key for record in records for key in
                                        (_failed_key(record), _requested_key(record), _protected_key(record))])
         attempts.update(store.review_states([_failed_key(record, attempts[_requested_key(record)]["scope_key"])
@@ -1105,6 +1111,74 @@ def member_key(record: RecordRow) -> str:
 
     body = "\n".join([record.text, record.kind, record.scope, record.project_id or "", record.verification])
     return f"member:{record.id}:{hashlib.sha256(body.encode('utf-8')).hexdigest()[:16]}"
+
+
+def _label_variants(record: RecordRow) -> list[str]:
+    """The record's version keys under each other verification label."""
+
+    return [member_key(replace(record, verification=label)) for label in VERIFICATION_STRENGTH
+            if label != record.verification]
+
+
+def reviewed_versions(store: Any, records: list[RecordRow]) -> dict[str, str]:
+    """When each record's current version (``member_key``) was last reviewed successfully.
+
+    A version that differs from a reviewed one only in its verification label counts as reviewed then. The label
+    says how well a memory is supported, not what it says, and a review judges what it says: whether it repeats,
+    contradicts or outdates another memory. On 2026-12-05 an approved relabel of 1,265 older memories from
+    observed to unverified (label only) put every one of them back in line for a first review, about six days of
+    the daily maintenance calls. Receipts stay under the exact key, so other computers read them unchanged.
+    """
+
+    current = {member_key(record): record for record in records}
+    found = store.reviewed(list(current))
+    missing = [record for key, record in current.items() if key not in found]
+    if missing:
+        variants = {record.id: _label_variants(record) for record in missing}
+        older = store.reviewed([key for keys in variants.values() for key in keys])
+        for record in missing:
+            dates = [older[key] for key in variants[record.id] if key in older]
+            if dates:
+                found[member_key(record)] = max(dates)
+    return found
+
+
+FINAL_PASS_CREDIT = "maintenance.final_pass_comparisons_credited"
+COMPARED_OUTCOMES = ("kept (repeat would lose details)", "kept (correction would lose details)")
+
+
+def credit_final_pass_comparisons(memory: Memory, *, still_ours: Callable[[], bool] | None = None) -> int:
+    """Once on each computer: give the receipt the final pass now gives (``settle._apply_all``) to the near-repeats
+    and lossy corrections it kept before it did, when they still say what it saw. Their review dispositions in the
+    journal name the exact version. Each receipt is dated by its disposition, so the monthly rotation comes round
+    as it would have. Only the maintenance turn's holder writes them (``still_ours``, as for ``retire_old_status``).
+    Returns how many were credited."""
+
+    store = memory.store
+    if store.get_meta(FINAL_PASS_CREDIT) or (still_ours is not None and not still_ours()):
+        return 0
+    versions: dict[str, tuple[str, str]] = {}
+    rows = store.connection.execute(
+        "SELECT at, record_ids, details FROM events WHERE kind = 'review_disposition' AND outcome IN (?, ?) "
+        "AND json_valid(details) AND json_valid(record_ids) ORDER BY seq", COMPARED_OUTCOMES)
+    for at, record_ids, details in rows:
+        found, ids = json.loads(details), json.loads(record_ids)
+        version = found.get("version") if isinstance(found, dict) else None
+        if (isinstance(found, dict) and found.get("source") == "final learning" and isinstance(version, str)
+                and isinstance(ids, list) and len(ids) == 1 and isinstance(ids[0], str)):
+            versions[version] = (ids[0], at)
+    receipts = store.reviewed(list(versions))
+    credited = 0
+    with store.transaction():
+        for version, (record_id, at) in versions.items():
+            record = store.get(record_id)
+            if version in receipts or record is None or not _eligible(record) or member_key(record) != version:
+                continue
+            scope_key = "member:" + ("global" if record.scope == "global" else f"project:{record.project_id}")
+            store.record_review(version, scope_key=scope_key, outcome="reviewed", now=at)
+            credited += 1
+        store.set_meta(FINAL_PASS_CREDIT, memory.now())
+    return credited
 
 
 def record_review_dispositions(memory: Memory, records: list[tuple[RecordRow, str]], *, source: str,
