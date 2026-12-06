@@ -725,6 +725,7 @@ function connections(data) {
     ${agents.map((agent) => html`<li>
       <span>${agent.name}</span>
       ${!agent.installed ? html`<span class="chip">not installed</span>`
+        : agent.ok === null ? html`<span class="chip">checked after you reopen this window</span>`
         : agent.ok ? html`<span class="chip ok">settings connected</span>` : html`<span class="chip bad">needs attention</span>`}
     </li>`)}
     <li><span>Learning</span>${learning.enabled ? html`<span class="chip ok">on</span>` : html`<span class="chip warn">off</span>`}</li>

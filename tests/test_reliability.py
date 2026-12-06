@@ -58,11 +58,22 @@ class IntegrityTests(unittest.TestCase):
         return error.exception
 
     def test_actual_allowance_messages_are_backend_blocks(self):
-        for message in ("You've hit your weekly limit", "You've hit your session limit", "You’ve hit your session limit"):
+        for message in ("You've hit your weekly limit", "You've hit your session limit", "You’ve hit your session limit",
+                        # Claude's wording on 2026-12-05, which was read as a failed chat
+                        "You've hit your 5-hour limit · resets 3am (America/Chicago)",
+                        "5-hour limit reached ∙ resets 2pm", "Claude AI usage limit reached|1765000000"):
             error = self.quota(message)
-            self.assertTrue(error.blocking)
-            self.assertEqual("quota", error.category)
-            self.assertIsNotNone(error.retry_at)
+            self.assertTrue(error.blocking, message)
+            self.assertEqual("quota", error.category, message)
+            self.assertIsNotNone(error.retry_at, message)
+
+    def test_a_limit_of_the_input_is_not_a_usage_limit(self):
+        from knowitall2.learning.extractor import usage_limit
+
+        for message in ("Prompt is too long", "input exceeds the context limit", "output token limit reached",
+                        "the model's answer was not JSON", "Limited to 5 results", ""):
+            self.assertFalse(usage_limit(message), message)
+        self.assertTrue(usage_limit("You've hit your 5-hour limit · resets 3am (America/Chicago)"))
 
     def repeat_case(self, original, target, *, first_pass=False, reason="repeat"):
         t = self.learning()

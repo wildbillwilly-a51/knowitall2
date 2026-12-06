@@ -67,6 +67,7 @@ class CodexEngineTests(unittest.TestCase):
         cases = [
             (answering(None, returncode=1, stderr=b"Error: Not logged in. Run codex login."), True),
             (answering(None, returncode=1, stderr=b"You've hit your usage limit."), True),
+            (answering(None, returncode=1, stderr=b"You've hit your 5-hour limit. Try again at 3:00 AM."), True),
             (answering(None, returncode=1, stderr=b"stream disconnected"), False),
             (answering("not json"), False),
             (answering(None), False),

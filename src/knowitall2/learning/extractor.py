@@ -68,8 +68,32 @@ def engine_environment(base: dict[str, str] | None = None) -> dict[str, str]:
 
 _BLOCKING_MARKERS = (
     "not logged in", "/login", "api key", "authentication", "unauthorized", "forbidden",
-    "credit balance", "usage limit", "rate limit", "overloaded", "session limit", "weekly limit",
+    "credit balance", "overloaded",
 )
+
+# A provider's usage limit, by the shape of its message rather than the limit's name, which changes: "usage
+# limit", "rate limit", "weekly limit", "You've hit your session limit", "You've hit your 5-hour limit · resets
+# 3am (America/Chicago)" (a 5-hour limit read as a failed chat on 2026-12-05, so its chats never moved to the
+# other engine), "Claude AI usage limit reached".
+_USAGE_LIMIT = re.compile(
+    r"\b(?:usage|rate|session|weekly|daily|monthly|hourly|\d+[- ]?(?:hour|day|h))\s+limits?\b"
+    r"|\bhit\s+(?:your|the)\b[^.\n]{0,40}\blimits?\b"
+    r"|\blimits?\s+(?:reached|exceeded|hit)\b"
+    r"|\blimits?\b[^\n]{0,40}\bresets?\b",
+    re.IGNORECASE)
+# A limit of the input, not of the account ("context limit exceeded", "output token limit reached"): the chat's
+# own problem, which waiting for a reset or moving it to the other engine would not change.
+_SIZE_LIMIT = re.compile(r"\b(?:context|token|length|size|character|output|input|file)(?:\s+window)?\s+limits?\b",
+                         re.IGNORECASE)
+
+
+def usage_limit(text: str | None) -> bool:
+    """Whether an engine's complaint says a usage limit of the account stopped it."""
+
+    if not text:
+        return False
+    text = str(text).replace("’", "'")
+    return _USAGE_LIMIT.search(text) is not None and _SIZE_LIMIT.search(text) is None
 
 
 class Extractor(Protocol):
@@ -213,7 +237,7 @@ CODEX_EXPLORE_PREAMBLE = (
     "and any other instructions that are not part of the input. Reply with the JSON object only."
 )
 _CODEX_BLOCKING_MARKERS = (
-    "not logged in", "login", "log in", "401", "403", "unauthorized", "forbidden", "usage limit", "rate limit",
+    "not logged in", "login", "log in", "401", "403", "unauthorized", "forbidden",
     "quota", "model_not_found", "does not exist", "not supported", "unsupported model",
 )
 
@@ -321,8 +345,8 @@ class CodexCliExtractor:
             # Only Codex's own complaint stops learning: a failed run's error output. A run that ended with
             # no answer may have printed the model's prose, which can mention a login or a 403 it saw.
             complaint = _last_line(completed.stderr) if completed.returncode != 0 else ""
-            blocking = any(marker in complaint.casefold() for marker in _CODEX_BLOCKING_MARKERS)
-            quota = any(word in complaint.casefold() for word in ("quota", "usage limit", "rate limit"))
+            quota = "quota" in complaint.casefold() or usage_limit(complaint)
+            blocking = quota or any(marker in complaint.casefold() for marker in _CODEX_BLOCKING_MARKERS)
             retry_at, source = reset_time({}, detail) if quota else (None, None)
             raise ExtractionError(f"the Codex CLI reported: {detail}", blocking=blocking,
                                   category="quota" if quota else "availability" if blocking else "content",
@@ -498,7 +522,7 @@ def parse_cli_payload(returncode: int, stdout: bytes, stderr: bytes) -> dict[str
         code = str(error.get("type", error.get("code", "")) if isinstance(error, dict)
                    else metadata.get("error_code", metadata.get("subtype", ""))).casefold()
         quota = (code in {"rate_limit_error", "rate_limit", "usage_limit", "quota_exceeded", "session_limit", "weekly_limit"}
-                 or any(marker in detail.casefold() for marker in ("usage limit", "rate limit", "session limit", "weekly limit")))
+                 or usage_limit(detail))
         blocking = (quota or code in {"authentication_error", "permission_error", "overloaded_error", "api_error"}
                     or any(marker in detail.casefold() for marker in _BLOCKING_MARKERS))
         retry_at, source = reset_time(metadata, str(reported or detail)) if quota else (None, None)

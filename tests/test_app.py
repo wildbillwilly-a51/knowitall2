@@ -624,6 +624,27 @@ class LearningScreenTests(AppTestCase):
         with mock.patch.object(api.RunLock, "busy", return_value=True):
             self.assertFalse(self.request("POST", "/api/learning/run", body={})[1]["started"])
 
+    def test_an_update_while_the_window_is_open_asks_to_reopen_instead_of_judging_agents(self) -> None:
+        from knowitall2 import __version__
+
+        broken = [{"name": "Codex", "key": "codex", "installed": True, "ok": False,
+                   "checks": [{"name": "Codex Skill", "ok": False, "detail": "outdated", "fix": None}]}]
+        with mock.patch.object(api, "agent_status", return_value=broken), \
+                mock.patch.object(api, "_SEEN_AT_START", "0.0.1"), mock.patch.object(api, "_seen_version", return_value="0.0.1"):
+            texts = [item["text"] for item in self.request("GET", "/api/overview")[1]["health"]["items"]]
+        self.assertIn("Codex is not fully connected to KnowItAll2.", texts)   # not updated: the checks stand
+        with mock.patch.object(api, "agent_status", return_value=broken), \
+                mock.patch.object(api, "_SEEN_AT_START", "0.0.1"), mock.patch.object(api, "_seen_version", return_value="9.9.9"):
+            data = self.request("GET", "/api/overview")[1]
+        texts = [item["text"] for item in data["health"]["items"]]
+        self.assertEqual("9.9.9", data["updated_to"])
+        self.assertTrue(any(text.startswith("KnowItAll2 was updated to 9.9.9") for text in texts), texts)
+        self.assertNotIn("Codex is not fully connected to KnowItAll2.", texts)
+        self.assertEqual((None, []), (data["agents"][0]["ok"], data["agents"][0]["checks"]))
+        # A window started from a newer source than the one set up (a developer's run) is no update.
+        with mock.patch.object(api, "_SEEN_AT_START", "0.0.1"), mock.patch.object(api, "_seen_version", return_value=__version__):
+            self.assertIsNone(api._updated_since_start())
+
     def test_learning_shows_both_engines_and_which_chats_each_learns(self) -> None:
         from knowitall2.app import api
         from knowitall2.learning import availability, ledger
