@@ -63,7 +63,8 @@ agents you choose. Afterwards:
   redacted excerpts from active or finished sessions and relevant memories
   already stored. Excerpts can contain messages, replies, commands and their
   output. KnowItAll2 screens for passwords, tokens and keys before sending.
-  - `knowitall2 learn --dry-run` lists sessions and planned calls.
+  - `knowitall2 learn --dry-run` lists sessions and planned calls. Use the
+    [terminal command format](#running-commands-in-a-terminal) below.
   - `knowitall2 learn --show <session>` displays the redacted session excerpts.
     The live request can also include instructions and stored context.
 - **"Ask an agent to find these out"** in the app is its own consent: it
@@ -118,7 +119,9 @@ agents you choose. Afterwards:
    closes. In a terminal, `knowitall2 stats` and
    `knowitall2 activity` show the same information.
 
-There is no `knowitall2` program on your PATH: run each `knowitall2` command
+## Running commands in a terminal
+
+KnowItAll2 runs from its clone. Run each `knowitall2` command
 as one line that sets `PYTHONPATH` and starts Python, as in the install
 guide, for example:
 

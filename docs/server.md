@@ -36,6 +36,10 @@ For example, if that interface is `192.168.1.20`:
 KNOWITALL2_BIND_ADDRESS=192.168.1.20 docker compose -f deploy/compose.yaml up -d --build
 ```
 
+If you use a custom bind address, set the same value each time you run
+`docker compose up`, including after an update or admin reset. Otherwise
+Compose uses the loopback default.
+
 Use HTTPS or an encrypted private network between computers. To use
 another port, change the host port under `ports:` in `deploy/compose.yaml`.
 
