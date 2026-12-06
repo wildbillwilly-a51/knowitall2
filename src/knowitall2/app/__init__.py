@@ -58,6 +58,9 @@ def run(*, show_window: bool = True, port: int = 0) -> int:
         pass
     finally:
         _forget_instance(server.port)
+        from .api import stop_workers
+
+        stop_workers()   # a count of waiting chats still running ends with the window
     return 0
 
 

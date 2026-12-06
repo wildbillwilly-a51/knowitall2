@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.3 (2026-12-05)
+
+Only the computers change; the server stays as it is.
+
+- **The app stays quick while it counts chats waiting for learning.** The
+  count reads every chat file, about 14 seconds of work, and ran inside the
+  app, so every screen answered slowly meanwhile (Home's numbers took about
+  4.5 seconds instead of 1). It now runs in a process of its own at a lower
+  priority, and the screens answer as fast as when nothing is counted.
+
 ## 0.13.2 (2026-12-05)
 
 Only the computers change; the server stays as it is.

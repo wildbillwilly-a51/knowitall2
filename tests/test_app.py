@@ -383,6 +383,56 @@ class SlowCountTests(AppTestCase):
         self.assertIsNotNone(shown["failed_at"])
         self.assertFalse(shown["refreshing"])   # it waits before trying again
 
+    def test_the_real_count_runs_in_a_process_of_its_own(self) -> None:
+        # This home has no chats: the separate process answers with an empty count.
+        found = api._count_waiting()
+        self.assertEqual((0, 0, 0), (found["logs"], found["active"], found["ready"]))
+        with mock.patch("knowitall2.learning.learner.learn") as learn:   # never in the app's own process
+            api._count_waiting()
+        learn.assert_not_called()
+
+    def test_the_count_reads_the_same_folders_as_the_app_when_they_are_relative(self) -> None:
+        chat = self.root / "claude" / "projects" / "work" / "1d2c3b4a-0000-0000-0000-000000000000.jsonl"
+        chat.parent.mkdir(parents=True)
+        chat.write_text('{"type": "user", "message": {"content": "hello"}}\n', encoding="utf-8")
+        here = os.getcwd()
+        os.chdir(self.root)
+        try:
+            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "claude"}):
+                found = api._count_waiting()
+        finally:
+            os.chdir(here)
+        self.assertEqual(1, found["logs"])
+
+    def test_closing_the_app_stops_a_count_and_removes_its_folder(self) -> None:
+        import subprocess
+        import sys
+
+        folder = self.root / "count-folder"
+        folder.mkdir()
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        with api._workers_lock:
+            api._workers[process] = str(folder)
+        api.stop_workers()
+        self.assertIsNotNone(process.poll())
+        self.assertFalse(folder.exists())
+        self.assertEqual({}, api._workers)
+
+    def test_a_count_that_fails_in_its_process_says_why(self) -> None:
+        def fails(argv, **options) -> object:
+            out = Path(argv[argv.index("--out") + 1])
+            out.write_text(json.dumps({"error": "the chats folder is gone"}), encoding="utf-8")
+            return mock.Mock(returncode=0, communicate=mock.Mock(return_value=(None, b"")))
+
+        with mock.patch("subprocess.Popen", side_effect=fails):
+            with self.assertRaisesRegex(RuntimeError, "the chats folder is gone"):
+                api._count_waiting()
+        crashed = mock.Mock(returncode=1, communicate=mock.Mock(return_value=(None, b"Traceback\nImportError: x")))
+        with mock.patch("subprocess.Popen", return_value=crashed):
+            with self.assertRaisesRegex(RuntimeError, "ImportError: x"):
+                api._count_waiting()
+        self.assertEqual({}, api._workers)
+
     def test_a_count_made_before_the_last_learning_run_is_old(self) -> None:
         counts = []
 

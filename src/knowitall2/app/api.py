@@ -9,6 +9,7 @@ as the user's own, by agent "app".
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 import time
@@ -671,15 +672,19 @@ class _Background:
             thread.join(timeout)
 
     def _run(self, home: Path) -> None:
+        # A count is as old as the moment it started reading: a learning run that ends while it reads makes it old.
+        started = _iso(datetime.now(timezone.utc))
         try:
             value = self.compute()
         except Exception as exc:   # the page says it plainly; the last good count stays
             value = {"error": str(exc)}
         moment = _iso(datetime.now(timezone.utc))
-        saved = {"at": moment, "value": value}
+        saved = {"at": started, "value": value}
         with self._lock:
             if str(data_home()) != str(home):
                 return   # the data home changed meanwhile (tests); this count is not for it
+            if "error" in value:
+                self._tried = time.monotonic()   # the wait before the next try starts from the failure
             previous = self._saved()
             if "error" in value and previous:
                 # The last good count stays, with its own time; the failure is said beside it.
@@ -703,20 +708,86 @@ def _age_seconds(iso: Any) -> float:
     return (datetime.now(timezone.utc) - moment).total_seconds()
 
 
+WAITING_COUNT_SECONDS = 600
+
+
 def _count_waiting() -> dict[str, Any]:
     """How many chats look ready for learning, and how many are still going: the learner's own dry run.
 
-    It reads every chat file on the computer, which takes minutes with years of chats, so it runs in the
-    background (``_waiting_count``), never while the page waits. It is an estimate: the learner checks each
-    chat again, against its budget and engine, when it runs."""
+    It reads every chat file on the computer, which takes a while with years of chats, so it runs in the
+    background (``_waiting_count``), never while the page waits, and in a process of its own at a lower
+    priority (``app/waiting.py``): in this process it held the interpreter and slowed every screen. It is an
+    estimate: the learner checks each chat again, against its budget and engine, when it runs."""
 
-    from ..learning.learner import learn
-    from ..learning.transcripts import session_logs
+    import shutil
+    import subprocess
+    import sys
+    import tempfile
 
-    report = learn(logs=session_logs(), state=LearnerState(), settings=load_settings(), memory_factory=None,
-                   extractor=None, dry_run=True)
-    return {"logs": report.logs, "active": report.active, "ready": len(report.ready),
-            "characters": sum(item.characters for item in report.ready)}
+    from ..agents.base import console_python
+    from ..hooks import _learner_environment
+
+    # The app's own working folder and environment, so a relative KNOWITALL2_HOME, CODEX_HOME or
+    # CLAUDE_CONFIG_DIR means the same folders to the count as to the app. The worker lowers its own priority
+    # on Linux and macOS; Windows starts it below normal.
+    options: dict[str, Any] = {}
+    python = sys.executable
+    if sys.platform == "win32":
+        options["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS
+        python = console_python()   # python.exe beside the app's pythonw.exe, so a failure says why
+    folder = tempfile.mkdtemp(prefix="knowitall2-waiting-")
+    out = Path(folder) / "count.json"
+    process = None
+    try:
+        process = subprocess.Popen(
+            [python, "-B", "-P", "-m", "knowitall2.app.waiting", "--out", str(out)],
+            env=_learner_environment(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE, **options,
+        )
+        with _workers_lock:
+            _workers[process] = folder
+        try:
+            _, errors = process.communicate(timeout=WAITING_COUNT_SECONDS)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            raise RuntimeError(f"counting took longer than {WAITING_COUNT_SECONDS // 60} minutes") from None
+        try:
+            found = json.loads(out.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            detail = (errors or b"").decode("utf-8", "replace").strip().splitlines()
+            raise RuntimeError(detail[-1] if detail else f"the count stopped (exit {process.returncode})") from None
+    finally:
+        with _workers_lock:
+            _workers.pop(process, None)
+        shutil.rmtree(folder, ignore_errors=True)
+    if not isinstance(found, dict):
+        raise RuntimeError("the count gave no answer")
+    if "error" in found:
+        raise RuntimeError(str(found["error"]))
+    return found
+
+
+# Counts running in their own process, with their folders, so the app stops them when it stops.
+_workers: dict[Any, str] = {}
+_workers_lock = threading.Lock()
+
+
+def stop_workers() -> None:
+    """Stop any count still running, and remove its folder: the app is closing."""
+
+    import shutil
+
+    with _workers_lock:
+        running = list(_workers.items())
+        _workers.clear()
+    for process, folder in running:
+        try:
+            process.kill()
+            process.wait(timeout=5)
+        except Exception:
+            pass
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 _waiting_count = _Background("waiting", 15 * 60, _count_waiting)
