@@ -22,14 +22,13 @@ import urllib.request
 from pathlib import Path
 
 from .. import __version__, journal
-from ..files import read_text, write_text_atomic
+from ..files import write_text_atomic
 from ..paths import data_home
 from ..remote import direct_opener
 from .server import KEY_HEADER, AppServer
 from .window import open_window
 
 INSTANCE_FILE = "app-window.json"
-BROWSER_SECRET_FILE = "app-browser.key"
 # The app's address stays the same, so a bookmark keeps working; the server's own port is 4191.
 DEFAULT_PORT = 4190
 REPLACE_WAIT_SECONDS = 10
@@ -92,33 +91,15 @@ def run(*, show_window: bool = True, port: int | None = None, background: bool =
 def _start_server(port: int | None) -> AppServer:
     """The app's server at its usual address; on another free port when something else holds that one."""
 
-    key, secret = secrets.token_urlsafe(24), browser_secret()
+    key = secrets.token_urlsafe(24)
     if port:
-        return AppServer(key, port=port, browser_secret=secret)
+        return AppServer(key, port=port)
     try:
-        return AppServer(key, port=DEFAULT_PORT, browser_secret=secret)
+        return AppServer(key, port=DEFAULT_PORT)
     except OSError as exc:
         journal.problem("app", f"port {DEFAULT_PORT} is taken by another program ({exc}); the app runs on another "
                                "port until it is free, so a bookmark to it will not work meanwhile")
-        return AppServer(key, port=0, browser_secret=secret)
-
-
-def browser_secret() -> str:
-    """What a signed-in browser's cookie holds, kept private in the data home so a bookmark survives restarts."""
-
-    path = data_home() / BROWSER_SECRET_FILE
-    try:
-        found = read_text(path).strip()
-        if len(found) >= 32:
-            return found
-    except OSError:
-        pass
-    made = secrets.token_urlsafe(32)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    write_text_atomic(path, made + "\n")
-    if os.name != "nt":
-        path.chmod(0o600)
-    return made
+        return AppServer(key, port=0)
 
 
 def _replace(existing: dict) -> None:
@@ -140,19 +121,23 @@ def _replace(existing: dict) -> None:
                               outcome="restarted", agent="app")
 
 
-def refresh_after_update() -> str | None:
-    """After an update: a running app server of another version is replaced by one of this version.
+def ensure_running() -> str | None:
+    """After setup or an update: the app's server runs in the background, at this version.
 
-    Without this, a bookmark would keep reaching the old code until the
-    computer restarts. Nothing starts when no app server runs.
+    So the bookmark works at once, without opening the app first or signing
+    out and in. A running server of another version is replaced; when none
+    runs, one starts if the user has the sign-in entry (it was not removed).
     """
 
-    existing = running_instance()
-    if existing is None or existing.get("version") == __version__:
-        return None
-    _replace(existing)
-    from .shortcut import launcher_path
+    from .shortcut import launcher_path, load_state
 
+    existing = running_instance()
+    if existing is not None and existing.get("version") == __version__:
+        return None
+    if existing is None and load_state().get("startup") != "created":
+        return None
+    if existing is not None:
+        _replace(existing)
     launcher = launcher_path()
     if not launcher.is_file():
         return None
@@ -167,7 +152,9 @@ def refresh_after_update() -> str | None:
     else:
         options["start_new_session"] = True
     subprocess.Popen(command, **options)
-    return "restarted the app's server for this version, so its bookmark shows the new version"
+    if existing is not None:
+        return "restarted the app's server for this version, so its bookmark shows the new version"
+    return f"started the app in the background: open http://127.0.0.1:{DEFAULT_PORT}/ in your browser and bookmark it"
 
 
 def _finish_shortcut() -> None:
@@ -213,8 +200,8 @@ def running_instance() -> dict | None:
 
 
 def _window_url(port: int, key: str) -> str:
-    # The key travels in the fragment, which never leaves the browser; the page trades it for a cookie.
-    return f"http://127.0.0.1:{port}/#key={key}"
+    # The page needs no key: the plain address is the one to bookmark.
+    return f"http://127.0.0.1:{port}/"
 
 
 def _forget_instance(port: int) -> None:

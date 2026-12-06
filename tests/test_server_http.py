@@ -201,7 +201,7 @@ class AppEarlyRefusalTests(AppTestCase):
         json_type = {"Content-Type": "application/json"}
         key = {app_server.KEY_HEADER: KEY}
         for name, method, path, headers, status in (
-            ("no key", "POST", "/api/doctor", json_type, 401),
+            ("not from the page", "POST", "/api/doctor", json_type, 403),
             ("another host", "POST", "/api/doctor", {**json_type, **key, "Host": "evil.example.com"}, 403),
             ("another origin", "POST", "/api/doctor", {**json_type, **key, "Origin": "https://evil.example.com"}, 403),
             ("not JSON", "POST", "/api/doctor", {**key, "Content-Type": "text/plain"}, 415),
@@ -240,8 +240,8 @@ class AppContentLengthTests(AppTestCase):
     def test_a_negative_length_is_refused_at_once(self) -> None:
         host = f"127.0.0.1:{self.server.port}"
         requests = {
-            "sign-in": f"POST /api/sign-in HTTP/1.1\r\nHost: {host}\r\n{app_server.KEY_HEADER}: {KEY}\r\n"
-                       f"Content-Type: application/json\r\n",
+            "stop": f"POST /api/stop HTTP/1.1\r\nHost: {host}\r\n{app_server.KEY_HEADER}: {KEY}\r\n"
+                    f"Content-Type: application/json\r\n",
             "change": f"POST /api/doctor HTTP/1.1\r\nHost: {host}\r\n{app_server.KEY_HEADER}: {KEY}\r\n"
                       f"Content-Type: application/json\r\n",
         }

@@ -197,6 +197,15 @@ class RemoteClient:
 
         return self._json("POST", "/api/v1/report", {"report": report})
 
+    def relay_wait(self, seconds: int) -> list[dict[str, Any]]:
+        """Reads waiting for this computer from its page on the server's dashboard (``server.relay``)."""
+
+        found = self._json("GET", f"/api/v1/relay?wait={int(seconds)}").get("requests")
+        return found if isinstance(found, list) else []
+
+    def relay_answer(self, identifier: str, status: int, body: Any) -> dict[str, Any]:
+        return self._json("POST", "/api/v1/relay", {"id": identifier, "status": status, "body": body})
+
     def lease(self, name: str, *, seconds: int = 1800, release: bool = False, grant: str | None = None,
               want_grant: bool = False) -> dict[str, Any]:
         body: dict[str, Any] = {"name": name, "seconds": seconds, "release": release}

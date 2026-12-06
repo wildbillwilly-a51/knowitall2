@@ -6,6 +6,10 @@ reads: changes to memories are made in a computer's app, which sends them
 here like any other change. Its routes, under ``/dashboard/api/``, are the
 app's own reading routes run against the server's database, plus the
 computers (``devices``).
+
+Each computer also has its own page, ``/dashboard/computers/<id>/``: that
+computer's app exactly as it looks there, with every read answered live by
+the computer itself through the relay (``relay``). It only reads too.
 """
 
 from __future__ import annotations
@@ -19,18 +23,75 @@ from .. import __version__, catalog
 from ..app import api
 from ..memory import MemoryInputError
 from ..store import Store
-from . import backups, devices, exchange
+from . import backups, devices, exchange, relay
 
 APP_STATIC = Path(__file__).resolve().parent.parent / "app" / "static"
 PREFIX = "/dashboard/"
 STATIC = {"/dashboard/app.js": "app.js", "/dashboard/app.css": "app.css", "/dashboard/icon.svg": "icon.svg"}
 
 
-def page() -> bytes:
-    """The app's page, marked as the server's so its script shows the server's views."""
+COMPUTER_PATH = re.compile(r"/dashboard/computers/(?P<id>dev-[0-9a-f]{12})(?P<rest>/.*)?")
+COMPUTER_STATIC = {"/app.js": "app.js", "/app.css": "app.css", "/icon.svg": "icon.svg"}
+
+
+def page(computer: str | None = None) -> bytes:
+    """The app's page, marked as the server's (or one computer's, seen from the server) for its script."""
 
     text = (APP_STATIC / "index.html").read_text(encoding="utf-8")
-    return text.replace("<body>", '<body data-place="server">', 1).encode("utf-8")
+    mark = f'<body data-place="computer" data-computer="{computer}">' if computer else '<body data-place="server">'
+    return text.replace("<body>", mark, 1).encode("utf-8")
+
+
+def _live(handler: Any, computers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    for item in computers:
+        item["live"] = handler.server.relay.online(item["id"])
+    return computers
+
+
+def computer_view(handler: Any, method: str, parts: Any) -> None:
+    """One computer's own app, seen from the server: its page, its files, and its reads relayed to it."""
+
+    from .admin_routes import _signed_in
+    from .web import STATIC_TYPES, RequestError
+
+    match = COMPUTER_PATH.fullmatch(parts.path)
+    if match is None:
+        raise RequestError(HTTPStatus.NOT_FOUND, "not found")
+    identifier, rest = match.group("id"), match.group("rest")
+    if method != "GET":
+        raise RequestError(HTTPStatus.METHOD_NOT_ALLOWED, "this view of a computer only reads; make changes in "
+                                                          "KnowItAll2 on that computer")
+    if rest is None:
+        handler._send(HTTPStatus.FOUND, b"", "text/plain; charset=utf-8", {"Location": parts.path + "/"})
+        return
+    if rest == "/":
+        handler._send(HTTPStatus.OK, page(identifier), STATIC_TYPES[".html"])
+        return
+    if rest in COMPUTER_STATIC:
+        name = COMPUTER_STATIC[rest]
+        handler._send(HTTPStatus.OK, (APP_STATIC / name).read_bytes(), STATIC_TYPES[Path(name).suffix])
+        return
+    if not rest.startswith("/api/"):
+        raise RequestError(HTTPStatus.NOT_FOUND, "not found")
+    store = handler.server.open()
+    try:
+        _signed_in(handler, store, change=False)
+        found = devices.computer(store, identifier, now=handler.server.clock())
+    finally:
+        store.close()
+    if found is None:
+        raise RequestError(HTTPStatus.NOT_FOUND, "That computer is not connected to this server.")
+    try:
+        answer = handler.server.relay.ask(identifier, rest + (f"?{parts.query}" if parts.query else ""))
+    except relay.NotAnswering:
+        raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE,
+                           f"{found['name']} is not answering right now: it may be asleep or off, or its KnowItAll2 "
+                           "app is not running there.") from None
+    try:
+        status = HTTPStatus(answer["status"])
+    except ValueError:
+        status = HTTPStatus.BAD_GATEWAY
+    handler._send_json(status, answer["body"])
 
 
 def _overview(handler: Any, store: Store, query: dict[str, list[str]], match: re.Match) -> dict[str, Any]:
@@ -46,18 +107,20 @@ def _overview(handler: Any, store: Store, query: dict[str, list[str]], match: re
         "memories": {"active": stats["active"], "superseded": stats["superseded"], "retired": stats["retired"],
                      "by_kind": stats["by_kind"], "by_verification": stats["by_verification"],
                      "projects": stats["projects"], "systems": systems},
-        "computers": devices.computers(store, now=now),
+        "computers": _live(handler, devices.computers(store, now=now)),
     }
 
 
 def _computers(handler: Any, store: Store, query: dict[str, list[str]], match: re.Match) -> dict[str, Any]:
-    return {"now": handler.server.clock(), "computers": devices.computers(store, now=handler.server.clock())}
+    now = handler.server.clock()
+    return {"now": now, "computers": _live(handler, devices.computers(store, now=now))}
 
 
 def _computer(handler: Any, store: Store, query: dict[str, list[str]], match: re.Match) -> dict[str, Any]:
     found = devices.computer(store, match.group("id"), now=handler.server.clock())
     if found is None:
         raise api.NotFound("That computer is not connected to this server.")
+    found["live"] = handler.server.relay.online(found["id"])
     return {"now": handler.server.clock(), "computer": found}
 
 

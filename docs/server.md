@@ -123,7 +123,9 @@ chats waiting, today's work, what needs you, and what it did lately. Each
 computer sends this every few minutes while it syncs or its app is open; a
 computer with a version before 0.14.0 is listed without a report. The
 dashboard also shows the shared memory. It only reads: make changes in a
-computer's app.
+computer's app. A computer marked **live** opens as its own app, exactly as
+it looks on that computer, read live from it; one whose app is not running
+shows what it last reported.
 
 ## Backups
 

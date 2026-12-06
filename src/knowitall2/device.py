@@ -7,7 +7,7 @@ and from the app while it runs. The server keeps the latest report from
 each agent's connection and shows them by computer. Reports hold nothing the
 shared memory does not already hold except this computer's own activity, and
 never a key. A server older than 0.14.0 has no place for them; the computer
-then waits a day before offering one again, and nothing else changes.
+then waits 15 minutes before offering one again, and nothing else changes.
 """
 
 from __future__ import annotations
@@ -24,7 +24,8 @@ STATE_FILE = "report.json"
 # At most one report this often from the same computer, whoever offers it (a sync, the app).
 EVERY_SECONDS = 4 * 60
 # A server that has no place for reports is asked again after this long (it may have been updated).
-UNSUPPORTED_WAIT = timedelta(days=1)
+# (A computer is often updated minutes before its server, so not long.)
+UNSUPPORTED_WAIT = timedelta(minutes=15)
 RECENT_EVENTS = 30
 MAX_BYTES = 200 * 1024
 

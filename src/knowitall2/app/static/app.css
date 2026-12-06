@@ -560,3 +560,6 @@ a.computer-card:hover, a.computer-card:focus-visible { border-color: var(--pad-b
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* One computer's app, seen from the server */
+.computer-back { margin: 0 0 6px; font-size: 13px; }

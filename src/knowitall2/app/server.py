@@ -7,15 +7,13 @@ CSS, and JavaScript shipped in the package, with no build step.
 Security, in layers:
 - The server binds to 127.0.0.1 only and answers only requests whose Host is
   that address and port, which defeats DNS rebinding.
-- Every API request must show either the launch key (made new each time the
-  server starts, in the ``X-KnowItAll2-Key`` header) or this browser's
-  sign-in cookie. Opening the app from its shortcut hands the page the launch
-  key once, which it trades for the cookie (``HttpOnly``, ``SameSite=Strict``),
-  so a bookmark works from then on.
-- A request with only the cookie must also carry the ``X-KnowItAll2-Window``
+- Every API request from the page must carry the ``X-KnowItAll2-Window``
   header, which another web page cannot send without a CORS preflight, which
   is always refused; and a browser that says the request came from another
-  site is refused outright.
+  site is refused outright. So the bookmark works in any browser on this
+  computer with no sign-in, and no other site can read or change anything.
+  Programs (the launcher checking for a running server) use the launch key,
+  made new each time the server starts, in the ``X-KnowItAll2-Key`` header.
 - A request that changes something must be a JSON POST from this page's own
   origin.
 - The page is served with a strict Content-Security-Policy and cannot be
@@ -35,7 +33,6 @@ import sys
 import threading
 import traceback
 from http import HTTPStatus
-from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -52,13 +49,10 @@ STATIC_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=
                 ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml; charset=utf-8"}
 KEY_HEADER = "X-KnowItAll2-Key"
 WINDOW_HEADER = "X-KnowItAll2-Window"
-COOKIE = "knowitall2_app"
-# The browser keeps its sign-in this long (the most browsers allow), renewed on each sign-in.
-COOKIE_SECONDS = 400 * 24 * 60 * 60
 # While the app runs, a connected computer tells the server what it is doing this often (``device``).
 REPORT_SECONDS = 5 * 60
 REPORT_DELAY_SECONDS = 30
-# What a browser may say about where a request came from, for a request signed in by cookie only.
+# What a browser may say about where a request came from: this page itself, or the user typing the address.
 OWN_SITE = {"same-origin", "none"}
 MAX_BODY_BYTES = 64 * 1024
 # Of a body too large to take, this much is read and dropped before the connection closes, so a caller
@@ -83,11 +77,11 @@ class AppServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
 
-    def __init__(self, key: str, *, port: int = 0, browser_secret: str | None = None) -> None:
+    def __init__(self, key: str, *, port: int = 0, relay: bool = True) -> None:
         super().__init__(("127.0.0.1", port), AppHandler)
         self.key = key
-        # What a signed-in browser's cookie holds: kept in the data home, so a bookmark outlives a restart.
-        self.browser_secret = browser_secret or key
+        # A connected computer answers reads from its page on the server's dashboard (``relay``).
+        self.relay = relay
         self.port = self.server_address[1]
         self.hosts = {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
         self.origins = {f"http://{host}" for host in self.hosts}
@@ -122,8 +116,18 @@ class AppServer(ThreadingHTTPServer):
             if self._stopping.wait(REPORT_SECONDS):
                 return
 
+    def _relay_loop(self) -> None:
+        try:
+            from .relay import serve
+
+            serve(self._stopping)
+        except Exception as exc:  # never let the server's view stop the app
+            journal.problem("app", f"the server's live view of this computer stopped: {exc}")
+
     def serve(self) -> None:
         threading.Thread(target=self._report_loop, daemon=True, name="knowitall2-report").start()
+        if self.relay:
+            threading.Thread(target=self._relay_loop, daemon=True, name="knowitall2-relay").start()
         try:
             self.serve_forever(poll_interval=0.5)
         finally:
@@ -176,12 +180,6 @@ class AppHandler(BaseHTTPRequestHandler):
                 return
             if not parts.path.startswith("/api/"):
                 raise RequestError(HTTPStatus.NOT_FOUND, "not found")
-            if parts.path == "/api/sign-in" and method == "POST":
-                # The page opened from the shortcut trades the launch key for this browser's cookie.
-                self._check_key(self.headers.get(KEY_HEADER, ""))
-                self._read_json()
-                self._send_json(HTTPStatus.OK, {"ok": True}, self._cookie())
-                return
             if parts.path == "/api/stop" and method == "POST":
                 # A newer KnowItAll2 replacing this server: only a program that read the launch key can ask.
                 self._check_key(self.headers.get(KEY_HEADER, ""))
@@ -221,34 +219,16 @@ class AppHandler(BaseHTTPRequestHandler):
             raise RequestError(HTTPStatus.UNAUTHORIZED, "this window's key is missing or out of date")
 
     def _check_access(self) -> None:
-        """The launch key, or this browser's cookie from a page of this app's own."""
+        """The launch key (a program), or a request from the app's own page in a browser on this computer."""
 
         offered = self.headers.get(KEY_HEADER, "")
         if offered and hmac.compare_digest(offered.encode("utf-8"), self.server.key.encode("utf-8")):
             return
-        cookie = self._browser_cookie()
-        if cookie is None or not hmac.compare_digest(cookie.encode("utf-8"),
-                                                      self.server.browser_secret.encode("utf-8")):
-            raise RequestError(HTTPStatus.UNAUTHORIZED, "this browser is not signed in to KnowItAll2")
         if not self.headers.get(WINDOW_HEADER):
             raise RequestError(HTTPStatus.FORBIDDEN, "this request did not come from the app's own page")
         site = self.headers.get("Sec-Fetch-Site")
         if site is not None and site not in OWN_SITE:
             raise RequestError(HTTPStatus.FORBIDDEN, "this request came from another site")
-
-    def _browser_cookie(self) -> str | None:
-        raw = self.headers.get("Cookie")
-        if not raw:
-            return None
-        try:
-            found = SimpleCookie(raw).get(COOKIE)
-        except CookieError:
-            return None
-        return found.value if found else None
-
-    def _cookie(self) -> dict[str, str]:
-        return {"Set-Cookie": f"{COOKIE}={self.server.browser_secret}; Max-Age={COOKIE_SECONDS}; Path=/; HttpOnly; "
-                              "SameSite=Strict"}
 
     def _read_body(self) -> bytes:
         try:
