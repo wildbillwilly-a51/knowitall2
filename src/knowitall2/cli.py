@@ -222,9 +222,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     finding.add_argument("system", help="the system's id, such as sys-1a2b3c4d5e6f")
 
-    app = commands.add_parser("app", help="open the KnowItAll2 app window (it stops when the window closes)")
+    app = commands.add_parser("app", help="open the KnowItAll2 app in a browser tab (it keeps running in the background)")
     app.add_argument("--no-window", action="store_true", help="only print the address to open in a browser")
-    app.add_argument("--port", type=int, default=0, help="a fixed local port (default: any free port)")
+    app.add_argument("--background", action="store_true", help="start the app's server without opening a tab")
+    app.add_argument("--port", type=int, default=None, help="another local port (default: 4190)")
     shortcut = app.add_mutually_exclusive_group()
     shortcut.add_argument("--shortcut", action="store_true",
                           help="add a KnowItAll2 shortcut to the Start menu (Windows) or applications menu (Linux)")
@@ -504,7 +505,7 @@ def _run_app(arguments: argparse.Namespace) -> int:
         return 0
     from .app import run
 
-    return run(show_window=not arguments.no_window, port=arguments.port)
+    return run(show_window=not arguments.no_window, port=arguments.port, background=arguments.background)
 
 
 def _run_agent_command(arguments: argparse.Namespace) -> int:

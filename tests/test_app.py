@@ -19,6 +19,7 @@ from knowitall2.paths import database_path
 from knowitall2.store import Store
 
 KEY = "test-key-0123456789"
+SECRET = "browser-secret-0123456789abcdefghijklmnop"
 
 
 class AppTestCase(unittest.TestCase):
@@ -38,7 +39,7 @@ class AppTestCase(unittest.TestCase):
         api._elsewhere_cache.clear()
         self.engines = mock.patch.object(api, "engine_path", return_value=None)
         self.engines.start()
-        self.server = server.AppServer(KEY, watch_interval=0.05)
+        self.server = server.AppServer(KEY, browser_secret=SECRET)
         self.thread = threading.Thread(target=self.server.serve, daemon=True)
         self.thread.start()
 
@@ -114,35 +115,59 @@ class SecurityTests(AppTestCase):
         self.assertEqual(404, self.request("GET", "/api/nothing-here")[0])
 
 
-class LifetimeTests(AppTestCase):
-    def test_goodbye_stops_the_server_unless_another_window_is_open(self) -> None:
-        with mock.patch.object(server, "GOODBYE_GRACE_SECONDS", 0.2):
-            self.request("GET", "/api/ping", headers={server.WINDOW_HEADER: "first"})
-            self.request("GET", "/api/ping", headers={server.WINDOW_HEADER: "second"})
-            self.server.goodbye("first")
-            time.sleep(0.5)
-            self.assertTrue(self.thread.is_alive())
-            self.server.goodbye("second")
-            self.thread.join(timeout=5)
-            self.assertFalse(self.thread.is_alive())
+class SignInTests(AppTestCase):
+    def cookie_request(self, path: str = "/api/overview", *, cookie: str = SECRET, headers=None, method="GET",
+                       body=None) -> int:
+        sent = {"Cookie": f"{server.COOKIE}={cookie}", server.WINDOW_HEADER: "tab-1"}
+        sent.update(headers or {})
+        return self.request(method, path, key=None, headers=sent, body=body)[0]
 
-    def test_a_goodbye_beacon_carries_the_key_in_its_body(self) -> None:
-        connection = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=10)
-        try:
-            connection.request("POST", "/api/bye", body="wrong window", headers={
-                "Host": f"127.0.0.1:{self.server.port}", "Content-Type": "text/plain"})
-            self.assertEqual(401, connection.getresponse().status)
-        finally:
-            connection.close()
-        with mock.patch.object(self.server, "goodbye") as goodbye:
-            connection = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=10)
-            try:
-                connection.request("POST", "/api/bye", body=f"{KEY} window-1", headers={
-                    "Host": f"127.0.0.1:{self.server.port}", "Content-Type": "text/plain"})
-                self.assertEqual(200, connection.getresponse().status)
-            finally:
-                connection.close()
-        goodbye.assert_called_once_with("window-1")
+    def test_the_launch_key_is_traded_for_a_cookie_that_works_from_a_bookmark(self) -> None:
+        self.assertEqual(401, self.request("POST", "/api/sign-in", body={}, key="wrong")[0])
+        status, _, headers = self.request("POST", "/api/sign-in", body={})
+        self.assertEqual(200, status)
+        cookie = headers["set-cookie"]
+        self.assertIn(f"{server.COOKIE}={SECRET}", cookie)
+        for attribute in ("HttpOnly", "SameSite=Strict", "Path=/", "Max-Age="):
+            self.assertIn(attribute, cookie)
+        self.assertEqual(200, self.cookie_request())
+        self.assertEqual(200, self.cookie_request("/api/doctor", method="POST", body={}))
+
+    def test_a_cookie_alone_is_refused_from_another_page_or_site(self) -> None:
+        self.assertEqual(401, self.cookie_request(cookie="wrong"))
+        self.assertEqual(403, self.cookie_request(headers={server.WINDOW_HEADER: ""}))
+        self.assertEqual(403, self.cookie_request(headers={"Sec-Fetch-Site": "cross-site"}))
+        self.assertEqual(403, self.cookie_request(headers={"Sec-Fetch-Site": "same-site"}))
+        self.assertEqual(200, self.cookie_request(headers={"Sec-Fetch-Site": "same-origin"}))
+        self.assertEqual(403, self.cookie_request("/api/doctor", method="POST", body={},
+                                                  headers={"Origin": "http://127.0.0.1:1"}))
+
+    def test_an_out_of_date_key_falls_back_to_the_cookie(self) -> None:
+        status = self.request("GET", "/api/overview", key="old-launch-key", headers={
+            "Cookie": f"{server.COOKIE}={SECRET}", server.WINDOW_HEADER: "tab-1"})[0]
+        self.assertEqual(200, status)
+
+    def test_the_browser_secret_is_kept_private_and_stays_the_same(self) -> None:
+        first = app_module.browser_secret()
+        self.assertGreaterEqual(len(first), 32)
+        self.assertEqual(first, app_module.browser_secret())
+        self.assertNotEqual(first, KEY)
+
+
+class LifetimeTests(AppTestCase):
+    def test_the_server_keeps_running_when_nothing_asks(self) -> None:
+        time.sleep(0.3)
+        self.assertTrue(self.thread.is_alive())
+        self.assertEqual(404, self.request("POST", "/api/bye", body={})[0])
+
+    def test_only_the_launch_key_stops_the_server(self) -> None:
+        status = self.request("POST", "/api/stop", body={}, key=None, headers={
+            "Cookie": f"{server.COOKIE}={SECRET}", server.WINDOW_HEADER: "tab-1"})[0]
+        self.assertEqual(401, status)
+        self.assertTrue(self.thread.is_alive())
+        self.assertEqual(200, self.request("POST", "/api/stop", body={})[0])
+        self.thread.join(timeout=5)
+        self.assertFalse(self.thread.is_alive())
 
     def test_a_window_that_goes_away_mid_answer_is_not_a_problem(self) -> None:
         journal._last_problem.clear()
@@ -151,16 +176,14 @@ class LifetimeTests(AppTestCase):
                 self.request("GET", "/api/ping")
         self.assertEqual([], journal.read_problems())
 
-    def test_a_silent_page_stops_the_server(self) -> None:
-        self.server.idle_seconds = 0.2
-        self.thread.join(timeout=5)
-        self.assertFalse(self.thread.is_alive())
+    def found(self) -> dict:
+        return {"port": self.server.port, "key": KEY, "version": app_module.__version__}
 
     def test_an_open_app_is_found_again(self) -> None:
         self.assertIsNone(app_module.running_instance())
         app_module.instance_path().parent.mkdir(parents=True, exist_ok=True)
         app_module.instance_path().write_text(json.dumps({"port": self.server.port, "key": KEY}), encoding="utf-8")
-        self.assertEqual({"port": self.server.port, "key": KEY}, app_module.running_instance())
+        self.assertEqual(self.found(), app_module.running_instance())
         app_module.instance_path().write_text(json.dumps({"port": self.server.port, "key": "stale"}), encoding="utf-8")
         self.assertIsNone(app_module.running_instance())
 
@@ -168,8 +191,65 @@ class LifetimeTests(AppTestCase):
         app_module.instance_path().parent.mkdir(parents=True, exist_ok=True)
         app_module.instance_path().write_text(json.dumps({"port": self.server.port, "key": KEY}), encoding="utf-8")
         with SystemProxy() as proxy:
-            self.assertEqual({"port": self.server.port, "key": KEY}, app_module.running_instance())
+            self.assertEqual(self.found(), app_module.running_instance())
         self.assertEqual([], proxy.seen)
+
+    def test_opening_again_opens_a_tab_on_the_running_server(self) -> None:
+        app_module.instance_path().parent.mkdir(parents=True, exist_ok=True)
+        app_module.instance_path().write_text(json.dumps({"port": self.server.port, "key": KEY}), encoding="utf-8")
+        with mock.patch.object(app_module, "open_window", return_value=True) as opened, \
+                mock.patch.object(app_module, "_finish_shortcut"):
+            self.assertEqual(0, app_module.run())
+            self.assertEqual(0, app_module.run(background=True))
+        opened.assert_called_once_with(f"http://127.0.0.1:{self.server.port}/#key={KEY}")
+        self.assertTrue(self.thread.is_alive())
+
+    def test_a_newer_version_replaces_a_running_server(self) -> None:
+        app_module.instance_path().parent.mkdir(parents=True, exist_ok=True)
+        app_module.instance_path().write_text(json.dumps({"port": self.server.port, "key": KEY}), encoding="utf-8")
+        started = []
+
+        def start(port):
+            started.append(port)
+            raise OSError("not starting a real one")
+
+        with mock.patch.object(app_module, "__version__", "99.0.0"), \
+                mock.patch.object(app_module, "_start_server", side_effect=start):
+            self.assertEqual(1, app_module.run(show_window=False))
+        self.thread.join(timeout=5)
+        self.assertFalse(self.thread.is_alive())
+        self.assertEqual([None], started)
+
+    def test_an_update_restarts_a_running_server_of_another_version(self) -> None:
+        from knowitall2.app import shortcut
+
+        self.assertIsNone(app_module.refresh_after_update())  # nothing runs: nothing starts
+        app_module.instance_path().parent.mkdir(parents=True, exist_ok=True)
+        app_module.instance_path().write_text(json.dumps({"port": self.server.port, "key": KEY}), encoding="utf-8")
+        with mock.patch.object(app_module.subprocess, "Popen") as popen:
+            self.assertIsNone(app_module.refresh_after_update())  # the same version keeps running
+            shortcut.launcher_path().write_text("launcher", encoding="utf-8")
+            with mock.patch.object(app_module, "__version__", "99.0.0"):
+                self.assertIn("restarted", app_module.refresh_after_update())
+        self.thread.join(timeout=5)
+        self.assertFalse(self.thread.is_alive())
+        command = popen.call_args.args[0]
+        self.assertEqual(command[1:], [str(shortcut.launcher_path()), "--background"])
+
+    def test_the_usual_port_is_used_unless_another_program_holds_it(self) -> None:
+        made = []
+
+        class Fake:
+            def __init__(self, key, *, port, browser_secret):
+                if port == app_module.DEFAULT_PORT:
+                    raise OSError("in use")
+                made.append(port)
+
+        with mock.patch.object(app_module, "AppServer", Fake):
+            app_module._start_server(None)
+            app_module._start_server(5555)
+        self.assertEqual([0, 5555], made)
+        self.assertIn(str(app_module.DEFAULT_PORT), journal.read_problems()[0]["message"])
 
 
 class ScreenTests(AppTestCase):
@@ -624,27 +704,6 @@ class LearningScreenTests(AppTestCase):
         with mock.patch.object(api.RunLock, "busy", return_value=True):
             self.assertFalse(self.request("POST", "/api/learning/run", body={})[1]["started"])
 
-    def test_an_update_while_the_window_is_open_asks_to_reopen_instead_of_judging_agents(self) -> None:
-        from knowitall2 import __version__
-
-        broken = [{"name": "Codex", "key": "codex", "installed": True, "ok": False,
-                   "checks": [{"name": "Codex Skill", "ok": False, "detail": "outdated", "fix": None}]}]
-        with mock.patch.object(api, "agent_status", return_value=broken), \
-                mock.patch.object(api, "_SEEN_AT_START", "0.0.1"), mock.patch.object(api, "_seen_version", return_value="0.0.1"):
-            texts = [item["text"] for item in self.request("GET", "/api/overview")[1]["health"]["items"]]
-        self.assertIn("Codex is not fully connected to KnowItAll2.", texts)   # not updated: the checks stand
-        with mock.patch.object(api, "agent_status", return_value=broken), \
-                mock.patch.object(api, "_SEEN_AT_START", "0.0.1"), mock.patch.object(api, "_seen_version", return_value="9.9.9"):
-            data = self.request("GET", "/api/overview")[1]
-        texts = [item["text"] for item in data["health"]["items"]]
-        self.assertEqual("9.9.9", data["updated_to"])
-        self.assertTrue(any(text.startswith("KnowItAll2 was updated to 9.9.9") for text in texts), texts)
-        self.assertNotIn("Codex is not fully connected to KnowItAll2.", texts)
-        self.assertEqual((None, []), (data["agents"][0]["ok"], data["agents"][0]["checks"]))
-        # A window started from a newer source than the one set up (a developer's run) is no update.
-        with mock.patch.object(api, "_SEEN_AT_START", "0.0.1"), mock.patch.object(api, "_seen_version", return_value=__version__):
-            self.assertIsNone(api._updated_since_start())
-
     def test_learning_shows_both_engines_and_which_chats_each_learns(self) -> None:
         from knowitall2.app import api
         from knowitall2.learning import availability, ledger
@@ -813,7 +872,8 @@ class ShortcutTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
         self.environment = mock.patch.dict(os.environ, {"KNOWITALL2_HOME": str(self.root / "home"),
-                                                        "XDG_DATA_HOME": str(self.root / "share")})
+                                                        "XDG_DATA_HOME": str(self.root / "share"),
+                                                        "XDG_CONFIG_HOME": str(self.root / "config")})
         self.environment.start()
 
     def tearDown(self) -> None:
@@ -825,6 +885,7 @@ class ShortcutTests(unittest.TestCase):
 
         text = shortcut.render_launcher()
         self.assertIn("from knowitall2.app import run", text)
+        self.assertIn("run(background='--background' in sys.argv[1:])", text)
         self.assertIn(repr(str(Path(__file__).resolve().parents[1] / "src")), text)
         compile(text, "launcher", "exec")
 
@@ -884,6 +945,32 @@ class ShortcutTests(unittest.TestCase):
         self.assertFalse(self.exists(0))
 
     @unittest.skipUnless(os.name == "nt", "Windows shortcuts")
+    def test_setup_starts_the_app_in_the_background_at_sign_in(self) -> None:
+        shortcut = self.windows(packaged=False)
+        changes = shortcut.install()
+        startup = self.folders[0] / "Startup" / "KnowItAll2.lnk"
+        self.assertTrue(startup.is_file())
+        self.assertIn("in the background when you sign in", " ".join(changes))
+        [script] = [script for script in self.scripts if str(startup) in script]
+        self.assertIn(f'"{shortcut.launcher_path()}" --background', script)
+        startup.unlink()
+        self.assertEqual([], shortcut.install())  # deleted by the user: not made again
+        self.assertFalse(startup.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows shortcuts")
+    def test_a_hidden_startup_entry_is_finished_by_the_app(self) -> None:
+        shortcut = self.windows(packaged=True)
+        hidden = self.root / "Programs" / "Startup"
+        with mock.patch.object(shortcut, "in_package_storage",
+                               side_effect=lambda path: self.packaged and path.parent in (self.folders[0], hidden)):
+            shortcut.install()
+            self.assertEqual("pending", shortcut.load_state()["startup"])
+            self.packaged = False
+            finished = shortcut.install(from_app=True)
+        self.assertIn("set the KnowItAll2 app to start in the background when you sign in", finished)
+        self.assertEqual("created", shortcut.load_state()["startup"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows shortcuts")
     def test_inside_a_packaged_app_the_desktop_stands_in_until_the_app_first_runs(self) -> None:
         shortcut = self.windows(packaged=True)
         changes = shortcut.install()
@@ -909,7 +996,8 @@ class ShortcutTests(unittest.TestCase):
         with self.assertRaises(shortcut.ShortcutError):
             shortcut.create()
         self.assertIn("did not add the Start menu shortcut yet", shortcut.create(desktop=True)[-1])
-        self.assertEqual(3, len(shortcut.remove()))
+        self.assertEqual(4, len(shortcut.remove()))  # the desktop and Startup entries, the launcher and the icon
+        self.assertFalse(shortcut._startup_shortcut().exists())
         self.assertEqual([], shortcut.install())
         self.assertEqual([], shortcut.install(from_app=True))
         self.assertFalse(self.exists(1) or shortcut.launcher_path().exists())
@@ -956,12 +1044,14 @@ class ShortcutTests(unittest.TestCase):
         from knowitall2.app import shortcut
 
         entry = self.root / "share" / "applications" / "knowitall2.desktop"
+        autostart = self.root / "config" / "autostart" / "knowitall2.desktop"
         self.assertIn("applications menu", " ".join(shortcut.install()))
         self.assertIn("Name=KnowItAll2", entry.read_text(encoding="utf-8"))
+        self.assertIn('"--background"', autostart.read_text(encoding="utf-8"))
         self.assertEqual([], shortcut.install())
         self.assertTrue(shortcut.describe()[0])
         shortcut.remove()
-        self.assertFalse(entry.exists())
+        self.assertFalse(entry.exists() or autostart.exists())
         self.assertEqual([], shortcut.install())
 
     def test_setup_never_fails_because_of_the_shortcut(self) -> None:

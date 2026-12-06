@@ -15,9 +15,11 @@ Routes, all JSON unless noted:
 - ``POST /api/v1/usage``: briefings and recalls made on a computer.
 - ``POST /api/v1/lease``: hold or release a job such as maintenance.
 - ``GET /api/v1/copy``: a full copy of the shared memory (an SQLite file).
+- ``POST /api/v1/report``: what the calling computer is doing, for the dashboard.
 
 The admin page is ``/`` with its files from ``static/`` and its own routes
-under ``/admin/api/`` (see ``admin_routes``).
+under ``/admin/api/`` (see ``admin_routes``). The dashboard, for the signed-in
+admin, is ``/dashboard/`` (see ``dashboard``).
 """
 
 from __future__ import annotations
@@ -44,16 +46,18 @@ from ..journal import utc_now
 from ..paths import DATABASE_NAME, data_home
 from ..store import Store, StoreError
 from ..sync import SyncError, changes_since
-from . import API_VERSION, accounts, admin, backups, exchange, open_store
+from . import API_VERSION, accounts, admin, backups, dashboard, devices, exchange, open_store
 
 DEFAULT_PORT = 4191
 MAX_BODY_BYTES = 8 * 1024 * 1024
 # What each route reads at most: only an agent that has shown its key sends a large body (its changes).
 SMALL_BODY_BYTES = 256 * 1024
 JOIN_BODY_BYTES = 16 * 1024
-BODY_LIMITS = {"/api/v1/push": MAX_BODY_BYTES, "/api/v1/usage": MAX_BODY_BYTES, "/api/v1/join": JOIN_BODY_BYTES}
+REPORT_BODY_BYTES = devices.MAX_REPORT_BYTES + 16 * 1024
+BODY_LIMITS = {"/api/v1/push": MAX_BODY_BYTES, "/api/v1/usage": MAX_BODY_BYTES, "/api/v1/join": JOIN_BODY_BYTES,
+               "/api/v1/report": REPORT_BODY_BYTES}
 # Routes that need an agent's key: it is checked before the body is read.
-KEY_ROUTES = frozenset({"/api/v1/push", "/api/v1/usage", "/api/v1/lease"})
+KEY_ROUTES = frozenset({"/api/v1/push", "/api/v1/usage", "/api/v1/lease", "/api/v1/report"})
 # Of a body too large to take, this much is read and dropped before the connection closes, so a caller
 # that sends the whole body before reading the answer still gets its 413.
 DROP_AT_MOST_BYTES = 4 * MAX_BODY_BYTES
@@ -323,6 +327,9 @@ class ServerHandler(BaseHTTPRequestHandler):
                 path = STATIC_FILES[parts.path]
                 self._send(HTTPStatus.OK, path.read_bytes(), STATIC_TYPES[path.suffix])
                 return
+            if parts.path.startswith(dashboard.PREFIX) or parts.path == dashboard.PREFIX.rstrip("/"):
+                self._dashboard(method, parts)
+                return
             route = ROUTES.get((method, parts.path))
             if route is None:
                 known = any(path == parts.path for _, path in ROUTES)
@@ -347,6 +354,25 @@ class ServerHandler(BaseHTTPRequestHandler):
                             details={"trace": traceback.format_exc(limit=4)})
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR,
                             {"error": "the server could not do that; its data folder's logs/problems.jsonl says why"})
+
+    def _dashboard(self, method: str, parts: SplitResult) -> None:
+        """The dashboard's page and files (open to anyone, like the admin page's) and its routes (signed in)."""
+
+        if parts.path.startswith(dashboard.PREFIX + "api/"):
+            dashboard.answer(self, method, parts.path, parse_qs(parts.query))
+            return
+        if method != "GET":
+            raise RequestError(HTTPStatus.METHOD_NOT_ALLOWED, "use GET")
+        if parts.path == dashboard.PREFIX.rstrip("/"):
+            # The page's own files are found next to it only with the slash.
+            self._send(HTTPStatus.FOUND, b"", "text/plain; charset=utf-8", {"Location": dashboard.PREFIX})
+        elif parts.path == dashboard.PREFIX:
+            self._send(HTTPStatus.OK, dashboard.page(), STATIC_TYPES[".html"])
+        elif parts.path in dashboard.STATIC:
+            name = dashboard.STATIC[parts.path]
+            self._send(HTTPStatus.OK, (dashboard.APP_STATIC / name).read_bytes(), STATIC_TYPES[Path(name).suffix])
+        else:
+            raise RequestError(HTTPStatus.NOT_FOUND, "not found")
 
     # --- Requests ---
 
@@ -608,6 +634,18 @@ def _usage(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, 
     _with_store(handler, work)
 
 
+def _report(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, Any]) -> None:
+    def work(store: Store) -> dict[str, Any]:
+        connection = handler.authenticated(store)
+        try:
+            devices.save(store, connection["id"], body.get("report"), now=handler.server.clock())
+        except devices.ReportError as exc:
+            raise RequestError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+        return {"ok": True}
+
+    _with_store(handler, work)
+
+
 def _lease(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, Any]) -> None:
     def work(store: Store) -> dict[str, Any]:
         connection = handler.authenticated(store)
@@ -638,6 +676,7 @@ ROUTES: dict[tuple[str, str], Callable[[ServerHandler, dict[str, list[str]], dic
     ("POST", "/api/v1/push"): _push,
     ("POST", "/api/v1/usage"): _usage,
     ("POST", "/api/v1/lease"): _lease,
+    ("POST", "/api/v1/report"): _report,
     ("GET", "/api/v1/copy"): _copy,
 }
 

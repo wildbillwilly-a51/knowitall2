@@ -14,10 +14,11 @@ import re
 import threading
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from .. import __version__, catalog, journal, review
 from ..agents import AGENT_NAMES, adapter_for, server_launch
@@ -109,27 +110,6 @@ class _Versioned:
             self._value = None
 
 
-def _seen_version() -> str | None:
-    from ..update import seen_version
-
-    return seen_version()
-
-
-# The version this computer had set up when the app started. An update while the window is open installs new
-# agent settings that this (old) code would judge outdated: the app says to reopen it instead (2026-12-05: an
-# open 0.13.2 window called both agents "not fully connected" after the update to 0.13.4).
-_SEEN_AT_START = _seen_version()
-
-
-def _updated_since_start() -> str | None:
-    """The version installed since this app started, when it is not the one running here."""
-
-    seen = _seen_version()
-    if seen and seen != _SEEN_AT_START and seen != __version__:
-        return seen
-    return None
-
-
 _engines = _Cached(300)
 _engine_use = _Cached(60)   # the call ledger is read whole; Home asks often
 _agents = _Cached(30)
@@ -137,9 +117,14 @@ _knowledge_cache = _Versioned(600)
 _elsewhere_cache = _Versioned(600)
 
 
+# The server's dashboard reads its own database through the same routes (``server.dashboard``).
+STORE_OPENER: ContextVar[Callable[[], Store] | None] = ContextVar("knowitall2_store_opener", default=None)
+
+
 @contextmanager
 def open_store() -> Iterator[Store]:
-    store = Store.open(database_path())
+    opener = STORE_OPENER.get()
+    store = opener() if opener is not None else Store.open(database_path())
     try:
         yield store
     finally:
@@ -175,11 +160,7 @@ def overview(query, body, match) -> dict[str, Any]:
     state = LearnerState()
     problems_week = journal.read_problems(since=_iso(now - timedelta(days=7)))
     problems_day = [item for item in problems_week if item["at"] >= _iso(now - timedelta(days=1))]
-    updated = _updated_since_start()
     agents = agent_status()
-    if updated:
-        # Judged by this older code, the new settings would look outdated: not checked until the window reopens.
-        agents = [{**agent, "ok": None, "checks": []} for agent in agents]
     learning = {
         "enabled": settings.enabled, "backend": settings.backend,
         "engine": _ENGINE_NAMES.get(settings.backend, settings.backend), "model": settings.model or "",
@@ -190,10 +171,10 @@ def overview(query, body, match) -> dict[str, Any]:
         "engines": _engines_view(settings, today=today, now=now),
     }
     sharing = _sharing()
-    health = _health(learning, agents, problems_day, problems_week, questions, updated=updated)
+    health = _health(learning, agents, problems_day, problems_week, questions)
     _add_sharing_health(health, sharing)
     return {
-        "version": __version__, "now": _iso(now), "updated_to": updated,
+        "version": __version__, "now": _iso(now),
         "health": health,
         "sharing": sharing,
         "learning": learning,
@@ -1121,8 +1102,7 @@ def _daily(store: Store, *, now: datetime, shift: int) -> list[dict[str, Any]]:
     return list(days.values())
 
 
-def _health(learning: dict, agents: list, problems_day: list, problems_week: list, questions: int,
-            updated: str | None = None) -> dict[str, Any]:
+def _health(learning: dict, agents: list, problems_day: list, problems_week: list, questions: int) -> dict[str, Any]:
     """Whether KnowItAll2 is working, in plain words, with what to do about anything that is not."""
 
     items: list[dict[str, Any]] = []
@@ -1130,14 +1110,6 @@ def _health(learning: dict, agents: list, problems_day: list, problems_week: lis
     def add(level: str, text: str, action: dict | None = None, detail: str = "") -> None:
         # ``text`` is safe to show on a shared screen; reasons, errors and addresses go in ``detail``.
         items.append({"level": level, "text": text, "action": action, "detail": detail})
-
-    if updated:
-        # This window's code is older than what is set up now: it cannot judge the agents' settings.
-        add("attention", f"KnowItAll2 was updated to {updated} while this window was open. Close this window and "
-                         "open KnowItAll2 again to use the new version.",
-            {"hint": "Close this window, then open KnowItAll2 from the Start menu or your applications menu."},
-            detail=f"This window still runs {__version__}, so it does not check your agents' settings until it "
-                   "is reopened.")
 
     if learning["enabled"] and not learning["engine_found"]:
         add("problem", f"Learning is on, but {learning['engine']} was not found on this computer, so nothing new "

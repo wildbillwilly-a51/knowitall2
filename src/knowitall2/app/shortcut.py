@@ -11,6 +11,10 @@ then puts the shortcut on the desktop, and the app adds itself to the Start
 menu the first time it is opened from there, because Explorer starts it
 outside any package.
 
+A second entry starts the app's server in the background when the user signs
+in (Windows' Startup folder, or the desktop's autostart folder on Linux), so
+a bookmark to the app works without opening it from the menu first.
+
 What was made is remembered in ``app-shortcuts.json`` in the data home, so a
 shortcut the user deleted, or removed with ``--remove-shortcut``, is not
 made again. Removing touches only what this module created.
@@ -37,11 +41,13 @@ DESCRIPTION = "KnowItAll2: what your coding agents know and learn"
 # Windows' ids for the folders the shortcuts go in: the Start menu's programs, and the desktop.
 FOLDERID_PROGRAMS = "A77F5D77-2E2B-44C3-A6A2-ABA601054A51"
 FOLDERID_DESKTOP = "B4BFCC3A-DB2C-424C-B029-7FE99A87C641"
+FOLDERID_STARTUP = "B97D20BB-F46A-4C97-BA10-5E3608430854"
+BACKGROUND = "--background"
 # PowerShell ends a single-quoted string at any of these, unless it is doubled.
 _SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
 # The state of each place: "created", "pending" (the Start menu, waiting for the
 # app's first run outside a package), or "removed" (by the user; never remade).
-PLACES = ("start_menu", "desktop", "menu")
+PLACES = ("start_menu", "desktop", "menu", "startup")
 
 
 class ShortcutError(RuntimeError):
@@ -59,7 +65,8 @@ def render_launcher() -> str:
         lines.append(f"sys.path.insert(0, {launch.env['PYTHONPATH']!r})")
     if HOME_ENVIRONMENT_VARIABLE in launch.env:
         lines.append(f"os.environ.setdefault({HOME_ENVIRONMENT_VARIABLE!r}, {launch.env[HOME_ENVIRONMENT_VARIABLE]!r})")
-    lines += ["from knowitall2.app import run", "", "raise SystemExit(run())", ""]
+    lines += ["from knowitall2.app import run", "",
+              f"raise SystemExit(run(background={BACKGROUND!r} in sys.argv[1:]))", ""]
     return "\n".join(lines)
 
 
@@ -73,14 +80,18 @@ def install(*, from_app: bool = False) -> list[str]:
 
     state = load_state()
     if from_app:
-        if sys.platform != "win32" or state.get("start_menu") != "pending":
+        if sys.platform != "win32":
             return []
-        outcome = _place(_windows_shortcuts()[0])
-        if outcome != "created":
-            return []
-        state["start_menu"] = "created"
-        save_state(state)
-        return ["added KnowItAll2 to the Start menu"]
+        finished = []
+        if state.get("start_menu") == "pending" and _place(_windows_shortcuts()[0]) == "created":
+            state["start_menu"] = "created"
+            finished.append("added KnowItAll2 to the Start menu")
+        if state.get("startup") == "pending" and _place(_startup_shortcut(), background=True) == "created":
+            state["startup"] = "created"
+            finished.append("set the KnowItAll2 app to start in the background when you sign in")
+        if finished:
+            save_state(state)
+        return finished
     if state and all(value == "removed" for value in state.values()):
         return []
     changes = _refresh_launcher()
@@ -88,8 +99,12 @@ def install(*, from_app: bool = False) -> list[str]:
         if state.get("menu") is None:
             changes.append(_create_linux(launcher_path()))
             state["menu"] = "created"
+        if state.get("startup") is None:
+            changes.append(_create_linux_autostart(launcher_path()))
+            state["startup"] = "created"
         save_state(state)
         return changes
+    changes += _install_startup(state)
     start_menu, desktop = _windows_shortcuts()
     if state.get("start_menu") in (None, "pending"):
         if _place(start_menu) == "created":
@@ -115,9 +130,13 @@ def create(*, desktop: bool = False) -> list[str]:
     state = load_state()
     if sys.platform != "win32":
         changes.append(_create_linux(launcher_path()))
-        state["menu"] = "created"
+        changes.append(_create_linux_autostart(launcher_path()))
+        state["menu"] = state["startup"] = "created"
         save_state(state)
         return changes
+    if state.get("startup") == "removed":
+        state["startup"] = None  # asked for again
+    changes += _install_startup(state)
     start_menu, desktop_path = _windows_shortcuts()
     hidden = _place(start_menu) != "created"
     state["start_menu"] = "pending" if hidden else "created"
@@ -140,9 +159,23 @@ def create(*, desktop: bool = False) -> list[str]:
     return changes
 
 
+def _install_startup(state: dict) -> list[str]:
+    """The Windows Startup entry that runs the app's server in the background at sign-in, if it was never made."""
+
+    if state.get("startup") not in (None, "pending"):
+        return []
+    startup = _startup_shortcut()
+    if _place(startup, background=True) == "created":
+        state["startup"] = "created"
+        return [f"set the KnowItAll2 app to start in the background when you sign in ({startup})"]
+    state["startup"] = "pending"  # finished by the app the first time it runs outside a package
+    return []
+
+
 def remove() -> list[str]:
     removed = []
-    for path in [*_windows_shortcuts(), _linux_entry(), launcher_path(), data_home() / ICON]:
+    startup = _startup_shortcut() if sys.platform == "win32" else _linux_autostart()
+    for path in [*_windows_shortcuts(), startup, _linux_entry(), launcher_path(), data_home() / ICON]:
         if path is not None and path.is_file():
             path.unlink()
             removed.append(f"removed {path}")
@@ -215,8 +248,19 @@ def _windows_shortcuts() -> list[Path]:
     return [Path(folder) / f"{SHORTCUT_NAME}.lnk" for folder in names]
 
 
-def _place(path: Path) -> str:
-    """Write one Windows shortcut: "created", or "hidden" when Windows would keep it in a package's storage."""
+def _startup_shortcut() -> Path:
+    """Windows' Startup folder (inside the Start menu's programs unless moved), with the background entry."""
+
+    folder = _known_folder(FOLDERID_STARTUP)
+    base = Path(folder) if folder else _windows_shortcuts()[0].parent / "Startup"
+    return base / f"{SHORTCUT_NAME}.lnk"
+
+
+def _place(path: Path, *, background: bool = False) -> str:
+    """Write one Windows shortcut: "created", or "hidden" when Windows would keep it in a package's storage.
+
+    ``background`` makes the entry that starts the app's server without opening a tab.
+    """
 
     icon = data_home() / ICON
     if not icon.is_file():
@@ -227,7 +271,8 @@ def _place(path: Path) -> str:
     windowless = python.with_name("pythonw.exe")
     target = windowless if windowless.is_file() else python
     path.parent.mkdir(parents=True, exist_ok=True)
-    _write_lnk(path, target=target, arguments=f'"{launcher_path()}"', folder=data_home(), icon=icon)
+    arguments = f'"{launcher_path()}"' + (f" {BACKGROUND}" if background else "")
+    _write_lnk(path, target=target, arguments=arguments, folder=data_home(), icon=icon)
     if not path.is_file():
         raise ShortcutError(f"Windows did not create {path}.")
     if in_package_storage(path):
@@ -330,6 +375,24 @@ def _create_linux(launcher: Path) -> str:
     ]))
     entry.chmod(0o755)
     return f"added KnowItAll2 to the applications menu ({entry})"
+
+
+def _linux_autostart() -> Path | None:
+    if sys.platform == "win32":
+        return None
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return base / "autostart" / "knowitall2.desktop"
+
+
+def _create_linux_autostart(launcher: Path) -> str:
+    entry = _linux_autostart()
+    assert entry is not None
+    write_text_atomic(entry, "\n".join([
+        "[Desktop Entry]", "Type=Application", f"Name={SHORTCUT_NAME}", f"Comment={DESCRIPTION}",
+        f"Exec={desktop_exec([sys.executable, str(launcher), BACKGROUND])}", "Terminal=false", "NoDisplay=true",
+        "X-GNOME-Autostart-enabled=true", "",
+    ]))
+    return f"set the KnowItAll2 app to start in the background when you sign in ({entry})"
 
 
 def desktop_exec(arguments: list[str]) -> str:

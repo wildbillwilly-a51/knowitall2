@@ -17,7 +17,6 @@ from pathlib import Path
 
 from ..files import write_text_atomic
 from ..paths import database_path, data_home
-from .extractor import usage_limit
 from .state import LearnerState, learner_lock
 from .transcripts import line_boundary, read_session
 from .log_identity import same_log, unique_logs
@@ -87,7 +86,7 @@ def plan(connection, state: LearnerState, *, since: str = "") -> dict:
                 continue
             if event.get("source") != "maintenance" or event.get("at", "") < since:
                 continue
-            if not usage_limit(event.get("message", "")):
+            if not any(word in event.get("message", "").casefold() for word in ("session limit", "weekly limit", "usage limit")):
                 continue
             rows = connection.execute("SELECT fingerprint, scope_key, reviewed_at, failures FROM reviews "
                                       "WHERE reviewed_at=? AND outcome='failed'", (event["at"],)).fetchall()

@@ -306,6 +306,10 @@ def finish(*, previous: str, unchanged: bool, codex_running=None) -> int:
         for change in shortcut.install():
             lines.append(f"- The app: {change}.")
         write_launcher()
+        from .app import refresh_after_update
+
+        if restarted := refresh_after_update():
+            lines.append(f"- The app: {restarted}.")
     except Exception as exc:
         lines.append(f"- The app's shortcut could not be refreshed: {exc}")
     try:

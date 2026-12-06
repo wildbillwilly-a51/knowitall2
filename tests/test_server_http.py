@@ -240,8 +240,8 @@ class AppContentLengthTests(AppTestCase):
     def test_a_negative_length_is_refused_at_once(self) -> None:
         host = f"127.0.0.1:{self.server.port}"
         requests = {
-            # The goodbye beacon reads its body (which carries the key) before any key check.
-            "goodbye beacon": f"POST /api/bye HTTP/1.1\r\nHost: {host}\r\nContent-Type: text/plain\r\n",
+            "sign-in": f"POST /api/sign-in HTTP/1.1\r\nHost: {host}\r\n{app_server.KEY_HEADER}: {KEY}\r\n"
+                       f"Content-Type: application/json\r\n",
             "change": f"POST /api/doctor HTTP/1.1\r\nHost: {host}\r\n{app_server.KEY_HEADER}: {KEY}\r\n"
                       f"Content-Type: application/json\r\n",
         }

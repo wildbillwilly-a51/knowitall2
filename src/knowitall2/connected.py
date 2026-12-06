@@ -531,6 +531,10 @@ def sync_now(store: Store, *, agent: str | None = None, remote: RemoteClient | N
     report.unresolved = len(sync.rejections(store))
     report.set_aside = len(sync.set_aside(store))
     write_status(report, pending=sync.has_pending(store))
+    if not report.problem:
+        from .device import send as send_report
+
+        send_report(remote)   # what this computer is doing, for the server's dashboard; never raises
     if report.sent or report.received or report.refused or report.resent:
         journal.record(store, "sync", report.describe(), outcome="problem" if report.problem or report.unresolved else "ok",
                        agent=remote.agent, details={"sent": report.sent, "received": report.received,

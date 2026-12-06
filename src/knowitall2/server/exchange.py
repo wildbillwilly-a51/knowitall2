@@ -759,6 +759,9 @@ def tidy(store: Store, *, now: str) -> None:
         connection.execute("DELETE FROM server_join_codes WHERE used_at IS NULL AND expires_at < ?",
                            (later(now, seconds=-86400),))
         connection.execute("DELETE FROM server_leases WHERE until < ?", (now,))
+        # A computer's report outlives its agent's removal by a while only.
+        connection.execute("DELETE FROM server_reports WHERE connection_id IN (SELECT id FROM server_connections "
+                           "WHERE removed_at IS NOT NULL AND removed_at < ?)", (later(now, seconds=-30 * 86400),))
 
 
 def summary(store: Store) -> dict[str, Any]:

@@ -5,6 +5,11 @@
    wording of memories sit behind "Details". */
 'use strict';
 
+// The same page runs on the KnowItAll2 server, under /dashboard/, where it shows the shared memory and every
+// connected computer; there it only reads, and the admin's sign-in stands in for the key.
+const SERVER = document.body.dataset.place === 'server';
+const BASE = SERVER ? '/dashboard' : '';
+
 const REFRESH_MS = 5000;
 const FEED_MS = 3000;
 const SUMMARY_MS = 30000;
@@ -34,6 +39,9 @@ function storageSet(name, value) {
   try { window.sessionStorage.setItem(name, value); } catch (e) { /* this window only */ }
 }
 
+// Opened from the shortcut, the address carries the server's launch key once. The page trades it for
+// this browser's sign-in cookie, so the plain address (http://127.0.0.1:4190/) can be bookmarked; the key is
+// also kept for this tab, in case the browser refuses cookies.
 (function readKey() {
   const found = /[#&]key=([A-Za-z0-9_-]+)/.exec(location.hash);
   if (found) {
@@ -44,6 +52,16 @@ function storageSet(name, value) {
     state.key = storageGet('knowitall2-key');
   }
 })();
+
+async function signIn() {
+  if (SERVER || !state.key) return;
+  try {
+    await fetch('/api/sign-in', {
+      method: 'POST', cache: 'no-store', body: '{}',
+      headers: { 'X-KnowItAll2-Key': state.key, 'X-KnowItAll2-Window': state.window, 'Content-Type': 'application/json' },
+    });
+  } catch (e) { /* the key still works for this tab */ }
+}
 
 /* ---------- HTML that is always escaped ---------- */
 
@@ -79,17 +97,18 @@ async function api(path, options = {}) {
   }
   let response;
   try {
-    response = await fetch(path, init);
+    response = await fetch(BASE + path, init);
   } catch (e) {
     setOnline(false);
-    throw new AppError('KnowItAll2 is not responding. It stops when its window closes; open it again from its shortcut.');
+    throw new AppError(SERVER ? 'The KnowItAll2 server is not answering. This page comes back when it does.'
+      : 'KnowItAll2 is not running. Open it from its shortcut in the Start menu, and this page comes back.');
   }
   setOnline(true);
   let data = {};
   try { data = await response.json(); } catch (e) { data = {}; }
   if (response.status === 401) {
     showLocked();
-    throw new AppError('This window has no key.');
+    throw new AppError('This browser is not signed in (no key).');
   }
   if (!response.ok) throw new AppError(data.error || `KnowItAll2 answered ${response.status}.`);
   return data;
@@ -135,14 +154,9 @@ function updateStatus() {
 
 function heartbeat() {
   api('/api/ping').then((data) => {
-    document.getElementById('version').textContent = 'Version ' + data.version;
+    document.getElementById('version').textContent = (SERVER ? 'Server version ' : 'Version ') + data.version;
   }).catch(() => {});
 }
-
-window.addEventListener('pagehide', () => {
-  if (!state.key || !navigator.sendBeacon) return;
-  navigator.sendBeacon('/api/bye', new Blob([state.key + ' ' + state.window], { type: 'text/plain' }));
-});
 
 /* ---------- Words: plain labels for what KnowItAll2 stores ---------- */
 
@@ -313,11 +327,22 @@ function details(content, { show = 'Details', open = false, className = '' } = {
 function showLocked() {
   state.refresh = null;
   stopTimers();
+  if (SERVER) {
+    main().innerHTML = part(html`
+      <div class="locked">
+        <img src="icon.svg" alt="" width="56" height="56">
+        <h1>Sign in to the server first</h1>
+        <p>The dashboard uses the server’s admin sign-in. Sign in on the server’s page, then come back here.</p>
+        <p><a class="btn primary" href="/">Go to the sign-in page</a></p>
+      </div>`);
+    return;
+  }
   main().innerHTML = part(html`
     <div class="locked">
       <img src="icon.svg" alt="" width="56" height="56">
-      <h1>Open KnowItAll2 from its shortcut</h1>
-      <p>This window lost its connection key, or the app was restarted. Close it and open KnowItAll2 again from the Start menu or the desktop.</p>
+      <h1>Open KnowItAll2 from its shortcut once</h1>
+      <p>This browser is not signed in to KnowItAll2 yet. Open KnowItAll2 once from the Start menu or the desktop; it opens in this browser and signs it in.</p>
+      <p>After that, this address works on its own, so you can bookmark it: <strong>${location.origin}/</strong></p>
     </div>`);
 }
 
@@ -337,7 +362,7 @@ function currentRoute() {
 
 // What a page looks like while its data loads: its frame at once, never the page that was there before.
 function skeleton(view) {
-  const titles = { home: 'Home', knowledge: 'What it knows', memories: 'What it knows', questions: 'Questions', learning: 'Learning', activity: 'Activity' };
+  const titles = { home: 'Home', knowledge: 'What it knows', memories: 'What it knows', questions: 'Questions', learning: 'Learning', activity: 'Activity', computers: 'Computers' };
   return html`<div class="page" aria-busy="true">
     <header class="page-head"><div><h1>${titles[view] || ''}</h1><p class="muted">Loading…</p></div></header>
     <div class="skeleton" aria-hidden="true"><i></i><i></i><i class="short"></i><i></i><i class="short"></i></div>
@@ -355,7 +380,7 @@ async function route({ scroll = true, quiet = false } = {}) {
     history.replaceState(null, '', '#/' + ALIASES[name] + location.hash.replace(/^#\/?[^?/]*/, ''));
     return route({ scroll, quiet });
   }
-  const view = VIEWS[name] ? name : 'home';
+  const view = VIEWS[name] && (!SERVER || SERVER_VIEWS.includes(name)) ? name : 'home';
   const section = view === 'memories' ? 'knowledge' : view;
   document.querySelectorAll('.nav a').forEach((link) => {
     if (link.dataset.view === section) link.setAttribute('aria-current', 'page');
@@ -538,7 +563,7 @@ function eventDetails(event) {
     add('Model calls', d.calls);
     if (d.maintenance && d.maintenance.calls) add('Tidy-up', `${plural(d.maintenance.calls, 'call')}${Object.keys(d.maintenance.changes || {}).length ? ': ' + Object.entries(d.maintenance.changes).map(([name, count]) => `${OUTCOME_WORDS[name] || name} ${count}`).join(', ') : ''}`);
     if (d.catalog && d.catalog.calls) add('Sorting', `${plural(d.catalog.filed || 0, 'thing')} sorted, ${plural(d.catalog.profiled || 0, 'system')} described`);
-    if (event.run_id) add('Every idea', html`<a href="#/activity?run=${event.run_id}">See every idea in this run</a>`);
+    if (event.run_id && !SERVER) add('Every idea', html`<a href="#/activity?run=${event.run_id}">See every idea in this run</a>`);
   } else if (event.kind === 'candidate') {
     add('Kind', kindWord(d.kind));
     add('Why', d.reason ? reasonWord(d.reason) : (OUTCOME_WORDS[d.result] || d.result));
@@ -717,7 +742,7 @@ function stages(data) {
     </div>`;
 }
 
-function connections(data) {
+function connections(data, { checkable = true } = {}) {
   const agents = data.agents;
   const learning = data.learning;
   const sharing = data.sharing;
@@ -725,7 +750,6 @@ function connections(data) {
     ${agents.map((agent) => html`<li>
       <span>${agent.name}</span>
       ${!agent.installed ? html`<span class="chip">not installed</span>`
-        : agent.ok === null ? html`<span class="chip">checked after you reopen this window</span>`
         : agent.ok ? html`<span class="chip ok">settings connected</span>` : html`<span class="chip bad">needs attention</span>`}
     </li>`)}
     <li><span>Learning</span>${learning.enabled ? html`<span class="chip ok">on</span>` : html`<span class="chip warn">off</span>`}</li>
@@ -736,7 +760,7 @@ function connections(data) {
     <li><span>Model calls today</span><span class="muted">${number(learning.calls_today)} of ${number(learning.calls_per_day)} allowed for background learning</span></li>
     ${sharing ? html`<li><span>Sharing with your other computers</span>${sharing.problem ? html`<span class="chip warn">last try failed</span>` : html`<span class="muted">last synced ${timeTag(sharing.last_success)}</span>`}</li>` : ''}
   </ul>
-  <p class="faint small">The agent checks look at each agent’s settings; “Check everything” also starts KnowItAll2 the way an agent does.</p>`;
+  ${checkable ? html`<p class="faint small">The agent checks look at each agent’s settings; “Check everything” also starts KnowItAll2 the way an agent does.</p>` : ''}`;
 }
 
 function bindHome(token) {
@@ -1153,7 +1177,7 @@ async function systemProfile(id, token, { keep = null } = {}) {
     </section>
     ${(missing.length || data.gaps.length || data.finding) ? html`
       <section class="card" id="missing-card">${missingCard(data)}</section>` : ''}
-    <section class="card">
+    ${SERVER ? '' : html`<section class="card">
       <h2 class="card-title">Tell KnowItAll2 something about ${data.name}</h2>
       <div class="form-grid">
         <label for="tell-facet">Which part</label>
@@ -1162,7 +1186,7 @@ async function systemProfile(id, token, { keep = null } = {}) {
         <textarea class="input" id="tell-text" maxlength="2000" placeholder="For example: the sign-in is in the password manager, in the item named after the server. Never type the password itself."></textarea>
       </div>
       <div class="btn-row mt-8"><button type="button" class="btn primary" id="tell-save">Save</button><span class="faint small">Saved as your own words.</span></div>
-    </section>
+    </section>`}
     <p><a href="#/knowledge?system=${data.id}">All ${plural(data.memories, 'thing')} about ${data.name}, one by one</a></p>
   </div>`, token);
   if (keep) {
@@ -1170,7 +1194,7 @@ async function systemProfile(id, token, { keep = null } = {}) {
     document.getElementById('tell-facet').value = keep.facet;
     document.getElementById('tell-text').value = keep.text;
   }
-  bindSystemActions(data, token);
+  if (!SERVER) bindSystemActions(data, token);
   const looking = data.finding && data.finding.status === 'looking';
   state.refresh = looking ? () => refreshFinding(id, token) : null;
 }
@@ -1197,7 +1221,7 @@ function missingCard(data) {
     <h2 class="card-title">What’s missing</h2>
     ${labels.length ? html`<ul class="gap-list">${labels.map((label) => html`<li><span>${label}</span></li>`)}</ul>`
       : html`<p class="muted">Nothing is missing now.</p>`}
-    ${labels.length ? html`<div class="btn-row mt-12">
+    ${labels.length && !SERVER ? html`<div class="btn-row mt-12">
       <button type="button" class="btn primary" id="find-out" ${looking ? raw('disabled') : ''}>Ask an agent to find these out</button>
       <span class="faint small">${data.search.folder
         ? `One agent reads the files in ${data.search.folder}, using your ${data.search.engine} sign-in, and changes nothing. It saves only what it can show in a file.`
@@ -1205,7 +1229,7 @@ function missingCard(data) {
     </div>` : ''}
     <div id="finding-status">${findingResult(finding)}</div>
     ${openRequests.length && !looking ? html`<p class="muted small mt-8">Agents working with ${data.name} have been asked to find out: ${openRequests.map((item) => item.prompt.replace(/^KnowItAll2 does not know (.*?)\. If.*$/, '$1')).join('; ')}.</p>` : ''}
-    ${labels.length ? html`<p class="faint small mt-8">If you know one of these, tell KnowItAll2 below.</p>` : ''}`;
+    ${labels.length ? html`<p class="faint small mt-8">${SERVER ? 'If you know one of these, tell KnowItAll2 in a computer’s app.' : 'If you know one of these, tell KnowItAll2 below.'}</p>` : ''}`;
 }
 
 function findingResult(finding) {
@@ -1280,7 +1304,8 @@ async function memoryDetail(id, token) {
     <section class="card">
       <p class="muted small">Exact wording</p>
       <div class="memory-text">${item.text}</div>
-      <div class="btn-row" id="memory-actions">
+      ${SERVER ? html`<p class="faint small">To change or forget it, open KnowItAll2 on one of your computers.</p>` : ''}
+      <div class="btn-row" id="memory-actions" ${SERVER ? raw('hidden') : ''}>
         ${active && item.verification !== 'user_stated' ? html`<button type="button" class="btn" data-act="confirm" title="It becomes your own words: it will not fade, and only you can change it">This is right</button>` : ''}
         ${active ? html`<button type="button" class="btn" data-act="correct">Correct it…</button>` : ''}
         ${active ? html`<button type="button" class="btn danger" data-act="forget">Forget it…</button>` : ''}
@@ -1288,7 +1313,7 @@ async function memoryDetail(id, token) {
       </div>
       <div id="memory-form"></div>
     </section>
-    ${data.questions.length ? html`<div class="notice info">There is an open question about this. <a href="#/questions">See it</a></div>` : ''}
+    ${data.questions.length && !SERVER ? html`<div class="notice info">There is an open question about this. <a href="#/questions">See it</a></div>` : ''}
     <div class="two even">
       <section class="card">
         <h2 class="card-title">About it</h2>
@@ -1974,6 +1999,149 @@ function activityHead(group, run, memory) {
     </nav>`;
 }
 
+/* ---------- The server: every computer, and the shared memory ---------- */
+
+const SERVER_VIEWS = ['home', 'computers', 'knowledge', 'memories'];
+
+function serverNav() {
+  const list = document.querySelector('.nav');
+  const svg = (path) => raw(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">${path}</svg>`);
+  list.innerHTML = part(html`
+    <li><a href="#/home" data-view="home">${svg('<path d="M3 11 12 4l9 7v9H3z"/>')}Home</a></li>
+    <li><a href="#/computers" data-view="computers">${svg('<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>')}Computers</a></li>
+    <li><a href="#/knowledge" data-view="knowledge">${svg('<path d="M4 5h7v14H4zM13 5h7v14h-7z"/>')}What it knows</a></li>
+    <li><a href="/">${svg('<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/>')}Server settings</a></li>`);
+  document.querySelector('.brand span').textContent = 'KnowItAll2 server';
+  document.title = 'KnowItAll2 server';
+}
+
+// What a computer is doing, in one line: learning now, idle, off, or not heard from.
+function computerState(item) {
+  if (!item.learning) return html`<span class="chip">No report yet</span>`;
+  return learningState(item.learning, item.waiting);
+}
+
+function seenWords(item) {
+  if (!item.last_seen_at) return html`<span class="chip">never checked in</span>`;
+  return item.active ? html`<span class="chip ok">active</span><span class="muted small">checked in ${timeTag(item.last_seen_at)}</span>`
+    : html`<span class="chip">quiet</span><span class="muted small">last checked in ${timeTag(item.last_seen_at)}</span>`;
+}
+
+function computerCard(item) {
+  const today = item.today;
+  return html`<a class="card computer-card" href="#/computers/${item.id}">
+    <div class="card-head"><h2>${item.name}</h2>${item.problem ? html`<span class="chip bad">needs attention</span>` : item.needs_you.length ? html`<span class="chip warn">needs you</span>` : ''}</div>
+    <p class="computer-line">${seenWords(item)}</p>
+    <p class="computer-line">${computerState(item)}</p>
+    ${today ? html`<p class="muted small">Today: ${plural(today.chats_read, 'chat')} read, ${plural(today.added, 'new thing')}, ${plural(today.looked_up, 'look-up')} that found something${today.projects.length ? html`; worked in ${listWords(today.projects)}` : ''}.</p>` : ''}
+    ${item.latest ? html`<p class="faint small">Latest: ${item.latest.summary} · ${timeTag(item.latest.at)}</p>` : ''}
+    <p class="faint small">${listWords(item.agents.map((agent) => agentWord(agent.agent) || agent.name), 4)}${item.versions.length ? ` · version ${item.versions.join(', ')}` : ''}${item.system ? ` · ${item.system}` : ''}</p>
+  </a>`;
+}
+
+function computersList(computers) {
+  if (!computers.length) return html`<p class="muted">No computers are connected yet. Add one on the <a href="/">server settings</a> page.</p>`;
+  return html`<div class="computer-grid">${computers.map(computerCard)}</div>`;
+}
+
+VIEWS.home = ((localHome) => async (args, params, token) => {
+  if (!SERVER) return localHome(args, params, token);
+  const data = await load(token, '/api/overview');
+  const m = data.memories;
+  const active = data.computers.filter((item) => item.active).length;
+  const learning = data.computers.filter((item) => item.learning && (item.learning.running || item.learning.now)).length;
+  setMain(html`<div class="page">
+    ${pageHead(greeting(), 'This is your KnowItAll2 server. Every computer connected to it shares one memory; here you see that memory and what each computer is doing.')}
+    <div class="tiles">
+      <div class="tile"><div class="big">${number(data.computers.length)}</div><div class="what">${data.computers.length === 1 ? 'computer' : 'computers'} connected, ${number(active)} active in the last 15 minutes</div></div>
+      <div class="tile"><div class="big">${number(learning)}</div><div class="what">learning right now</div></div>
+      <div class="tile"><div class="big">${number(m.active)}</div><div class="what">things known, in ${plural(m.projects, 'project')} and ${plural(m.systems, 'system')}</div></div>
+      <div class="tile"><div class="big">${data.server.last_backup ? timeTag(data.server.last_backup) : 'none yet'}</div><div class="what">last backup of the shared memory</div></div>
+    </div>
+    <section class="card" aria-labelledby="computers-title">
+      <div class="card-head"><h2 id="computers-title">Computers</h2><a href="#/computers">All computers</a></div>
+      <div id="computers">${computersList(data.computers)}</div>
+    </section>
+  </div>`, token);
+  state.refresh = async () => {
+    const fresh = await load(token, '/api/overview');
+    document.getElementById('computers').innerHTML = part(computersList(fresh.computers));
+  };
+})(VIEWS.home);
+
+VIEWS.computers = async (args, params, token) => {
+  if (args[0]) return computerPage(args[0], token);
+  const data = await load(token, '/api/computers');
+  setMain(html`<div class="page">
+    ${pageHead('Computers', 'Each computer connected to this server, and what it last said it was doing. A computer reports every few minutes while it syncs or its app runs.')}
+    <div id="computers">${computersList(data.computers)}</div>
+  </div>`, token);
+  state.refresh = async () => {
+    const fresh = await load(token, '/api/computers');
+    document.getElementById('computers').innerHTML = part(computersList(fresh.computers));
+  };
+};
+
+function computerBody(item) {
+  const report = item.report;
+  const agents = html`<section class="card" aria-labelledby="agents-title">
+      <div class="card-head"><h2 id="agents-title">Agents on this computer</h2></div>
+      <ul class="conn">${item.agents.map((agent) => html`<li>
+        <span>${agent.name}${agent.agent ? html` <span class="muted small">${agentWord(agent.agent)}</span>` : ''}</span>
+        <span class="muted small">${agent.version ? `version ${agent.version} · ` : ''}${agent.last_seen_at ? html`checked in ${timeTag(agent.last_seen_at)}` : 'never checked in'}</span>
+      </li>`)}</ul>
+    </section>`;
+  if (!report) {
+    return html`${agents}<div class="notice">This computer has not sent a report yet. It sends one with KnowItAll2 0.14.0 or later, during a sync or while its app is open.</div>`;
+  }
+  // Its "needs you" items lead to pages on that computer, so they are shown without their buttons.
+  const health = { ...report.health, items: (report.health.items || []).map((entry) => ({ ...entry, action: entry.action && entry.action.hint ? { hint: entry.action.hint } : null })) };
+  return html`
+    <p class="muted small">Reported ${timeTag(item.reported_at)}${report.system ? ` · ${report.system}` : ''}${report.version ? ` · KnowItAll2 ${report.version}` : ''}</p>
+    <div id="needs-you">${needsYou({ ...report, health })}</div>
+    <section class="card flow-card" aria-labelledby="flow-title">
+      <div class="card-head"><h2 id="flow-title">Today on ${item.name}</h2><span class="sub">In that computer’s own time zone</span></div>
+      <div class="flow">${stages(report)}</div>
+    </section>
+    <div class="two">
+      <section class="card" aria-labelledby="feed-title">
+        <div class="card-head"><h2 id="feed-title">What it did lately</h2></div>
+        ${report.recent.length ? html`<ul class="feed">${report.recent.map((event) => eventRow(event))}</ul>` : html`<p class="muted">Nothing yet.</p>`}
+      </section>
+      <div class="stack">
+        <section class="card" aria-labelledby="connections-title">
+          <div class="card-head"><h2 id="connections-title">Its connections</h2></div>
+          ${connections(report, { checkable: false })}
+        </section>
+        ${agents}
+        ${report.problems.length ? html`<section class="card" aria-labelledby="problems-title">
+          <div class="card-head"><h2 id="problems-title">Problems this week</h2></div>
+          <ul class="feed">${report.problems.map(problemRow)}</ul>
+        </section>` : ''}
+      </div>
+    </div>
+    <section class="card" aria-labelledby="trend-title">
+      <div class="card-head"><h2 id="trend-title">The last 14 days on ${item.name}</h2></div>
+      ${chart(report.daily)}
+    </section>`;
+}
+
+async function computerPage(id, token) {
+  const data = await load(token, '/api/computers/' + encodeURIComponent(id));
+  const item = data.computer;
+  setMain(html`<div class="page">
+    ${pageHead(item.name, html`${seenWords(item)}`, { back: ['#/computers', 'Computers'] })}
+    <div id="computer" class="stack">${computerBody(item)}</div>
+  </div>`, token);
+  state.refresh = async () => {
+    const fresh = await load(token, '/api/computers/' + encodeURIComponent(id));
+    if (fresh.computer.reported_at !== item.reported_at || fresh.computer.last_seen_at !== item.last_seen_at) {
+      Object.assign(item, fresh.computer);
+      document.getElementById('computer').innerHTML = part(computerBody(item));
+    }
+  };
+}
+
 /* ---------- Start ---------- */
 
 document.querySelector('.skip').addEventListener('click', (event) => {
@@ -1981,9 +2149,10 @@ document.querySelector('.skip').addEventListener('click', (event) => {
   main().focus();
 });
 
-if (!state.key) {
-  showLocked();
-} else {
+if (SERVER) serverNav();
+
+// Signed in by cookie, the page works with no key; a page that is not signed in shows how to fix it.
+signIn().then(() => {
   heartbeat();
   route();
-}
+});

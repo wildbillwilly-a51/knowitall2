@@ -11,6 +11,8 @@ computers, which send what they learned.
 - ``exchange``: changes in and out, usage, the maintenance lease, and full
   copies for new computers.
 - ``backups``: the daily backup.
+- ``devices`` and ``dashboard``: what each computer reports about itself, and
+  the dashboard page that shows them with the shared memory.
 - ``web``: the web service agents use; ``admin_routes`` and ``static/``
   add the admin page.
 
@@ -89,6 +91,11 @@ CREATE TABLE IF NOT EXISTS server_conflicts (
     outcome TEXT NOT NULL,
     incoming TEXT NOT NULL,
     kept TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS server_reports (
+    connection_id TEXT PRIMARY KEY,
+    at TEXT NOT NULL,
+    report TEXT NOT NULL
 );
 """
 

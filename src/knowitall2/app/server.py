@@ -1,4 +1,4 @@
-"""The app's local web server: loopback only, one key per launch, and gone when the window closes.
+"""The app's local web server: loopback only, at an address the browser can bookmark.
 
 Everything the page shows comes from the live database at the moment it asks;
 nothing is precomputed, so nothing can go stale. The page is plain HTML,
@@ -7,18 +7,23 @@ CSS, and JavaScript shipped in the package, with no build step.
 Security, in layers:
 - The server binds to 127.0.0.1 only and answers only requests whose Host is
   that address and port, which defeats DNS rebinding.
-- Every API request must carry the launch key in the ``X-KnowItAll2-Key``
-  header. A custom header also means another web page cannot send the
-  request without a CORS preflight, which is always refused.
+- Every API request must show either the launch key (made new each time the
+  server starts, in the ``X-KnowItAll2-Key`` header) or this browser's
+  sign-in cookie. Opening the app from its shortcut hands the page the launch
+  key once, which it trades for the cookie (``HttpOnly``, ``SameSite=Strict``),
+  so a bookmark works from then on.
+- A request with only the cookie must also carry the ``X-KnowItAll2-Window``
+  header, which another web page cannot send without a CORS preflight, which
+  is always refused; and a browser that says the request came from another
+  site is refused outright.
 - A request that changes something must be a JSON POST from this page's own
   origin.
 - The page is served with a strict Content-Security-Policy and cannot be
   framed.
 
-Lifetime: the page says goodbye when its window closes, and the server stops
-a few seconds later unless the page comes back (a reload). A page that goes
-silent (a crashed browser) stops the server after ``IDLE_SECONDS``; time the
-computer spent asleep does not count.
+Lifetime: the server keeps running when its tab closes, so the bookmark keeps
+working. It stops when the computer signs out, or when a newer version of
+KnowItAll2 replaces it (``/api/stop``, which needs the launch key).
 """
 
 from __future__ import annotations
@@ -28,9 +33,9 @@ import json
 import re
 import sys
 import threading
-import time
 import traceback
 from http import HTTPStatus
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -47,11 +52,14 @@ STATIC_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=
                 ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml; charset=utf-8"}
 KEY_HEADER = "X-KnowItAll2-Key"
 WINDOW_HEADER = "X-KnowItAll2-Window"
-IDLE_SECONDS = 10 * 60
-GOODBYE_GRACE_SECONDS = 8
-# A window checks in at least once a minute, even minimized.
-WINDOW_ALIVE_SECONDS = 90
-WATCH_INTERVAL_SECONDS = 5
+COOKIE = "knowitall2_app"
+# The browser keeps its sign-in this long (the most browsers allow), renewed on each sign-in.
+COOKIE_SECONDS = 400 * 24 * 60 * 60
+# While the app runs, a connected computer tells the server what it is doing this often (``device``).
+REPORT_SECONDS = 5 * 60
+REPORT_DELAY_SECONDS = 30
+# What a browser may say about where a request came from, for a request signed in by cookie only.
+OWN_SITE = {"same-origin", "none"}
 MAX_BODY_BYTES = 64 * 1024
 # Of a body too large to take, this much is read and dropped before the connection closes, so a caller
 # that sends the whole body before reading the answer still gets its 413.
@@ -75,60 +83,19 @@ class AppServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
 
-    def __init__(
-        self, key: str, *, port: int = 0, idle_seconds: float = IDLE_SECONDS,
-        watch_interval: float = WATCH_INTERVAL_SECONDS,
-    ) -> None:
+    def __init__(self, key: str, *, port: int = 0, browser_secret: str | None = None) -> None:
         super().__init__(("127.0.0.1", port), AppHandler)
         self.key = key
-        self.idle_seconds = idle_seconds
-        self.watch_interval = watch_interval
+        # What a signed-in browser's cookie holds: kept in the data home, so a bookmark outlives a restart.
+        self.browser_secret = browser_secret or key
         self.port = self.server_address[1]
         self.hosts = {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
         self.origins = {f"http://{host}" for host in self.hosts}
-        self._last_seen = time.monotonic()
-        self._windows: dict[str, float] = {}
-        self._goodbye_at: float | None = None
-        self._lock = threading.Lock()
         self._stopping = threading.Event()
 
     @property
     def url(self) -> str:
         return f"http://127.0.0.1:{self.port}/"
-
-    def seen(self, window: str | None = None) -> None:
-        with self._lock:
-            self._last_seen = time.monotonic()
-            self._goodbye_at = None
-            if window:
-                self._windows[window[:64]] = self._last_seen
-
-    def goodbye(self, window: str | None = None) -> None:
-        """A window closed; stop soon unless another window is still checking in."""
-
-        with self._lock:
-            self._windows.pop((window or "")[:64], None)
-            moment = time.monotonic()
-            others = [seen for seen in self._windows.values() if moment - seen < WINDOW_ALIVE_SECONDS]
-            if not others:
-                self._goodbye_at = moment + GOODBYE_GRACE_SECONDS
-
-    def watch(self) -> None:
-        """Stop serving when the page said goodbye or went silent; runs in its own thread."""
-
-        previous = time.monotonic()
-        while not self._stopping.wait(self.watch_interval):
-            moment = time.monotonic()
-            with self._lock:
-                if moment - previous > max(self.watch_interval * 6, 30):
-                    # The computer was asleep: give the page time to wake up and check in.
-                    self._last_seen = moment
-                previous = moment
-                done = (self._goodbye_at is not None and moment >= self._goodbye_at) or (
-                    moment - self._last_seen > self.idle_seconds
-                )
-            if done:
-                self.stop()
 
     def stop(self) -> None:
         if not self._stopping.is_set():
@@ -142,8 +109,21 @@ class AppServer(ThreadingHTTPServer):
             return
         journal.problem("app", f"the app server failed on a request: {type(error).__name__}: {error}")
 
+    def _report_loop(self) -> None:
+        if self._stopping.wait(REPORT_DELAY_SECONDS):
+            return
+        while True:
+            try:
+                from ..device import send_now
+
+                send_now()
+            except Exception as exc:  # never let the report stop the app
+                journal.problem("app", f"could not send this computer's report to the server: {exc}")
+            if self._stopping.wait(REPORT_SECONDS):
+                return
+
     def serve(self) -> None:
-        threading.Thread(target=self.watch, daemon=True, name="knowitall2-app-watch").start()
+        threading.Thread(target=self._report_loop, daemon=True, name="knowitall2-report").start()
         try:
             self.serve_forever(poll_interval=0.5)
         finally:
@@ -196,18 +176,23 @@ class AppHandler(BaseHTTPRequestHandler):
                 return
             if not parts.path.startswith("/api/"):
                 raise RequestError(HTTPStatus.NOT_FOUND, "not found")
-            if parts.path == "/api/bye" and method == "POST":
-                # A closing page can only send a plain beacon: "<key> <window id>" in the body.
-                key, _, window = self._read_body().decode("utf-8", errors="replace").strip().partition(" ")
-                self._check_key(key)
-                self.server.goodbye(window)
-                self._send_json(HTTPStatus.OK, {"ok": True})
+            if parts.path == "/api/sign-in" and method == "POST":
+                # The page opened from the shortcut trades the launch key for this browser's cookie.
+                self._check_key(self.headers.get(KEY_HEADER, ""))
+                self._read_json()
+                self._send_json(HTTPStatus.OK, {"ok": True}, self._cookie())
                 return
-            self._check_key(self.headers.get(KEY_HEADER, ""))
+            if parts.path == "/api/stop" and method == "POST":
+                # A newer KnowItAll2 replacing this server: only a program that read the launch key can ask.
+                self._check_key(self.headers.get(KEY_HEADER, ""))
+                self._read_json()
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                self.server.stop()
+                return
+            self._check_access()
             body: dict[str, Any] = {}
             if method == "POST":
                 body = self._read_json()
-            self.server.seen(self.headers.get(WINDOW_HEADER))
             route, match = _find_route(method, parts.path)
             result = route(parse_qs(parts.query), body, match)
             self._send_json(HTTPStatus.OK, result)
@@ -234,6 +219,36 @@ class AppHandler(BaseHTTPRequestHandler):
     def _check_key(self, offered: str) -> None:
         if not hmac.compare_digest(offered.encode("utf-8"), self.server.key.encode("utf-8")):
             raise RequestError(HTTPStatus.UNAUTHORIZED, "this window's key is missing or out of date")
+
+    def _check_access(self) -> None:
+        """The launch key, or this browser's cookie from a page of this app's own."""
+
+        offered = self.headers.get(KEY_HEADER, "")
+        if offered and hmac.compare_digest(offered.encode("utf-8"), self.server.key.encode("utf-8")):
+            return
+        cookie = self._browser_cookie()
+        if cookie is None or not hmac.compare_digest(cookie.encode("utf-8"),
+                                                      self.server.browser_secret.encode("utf-8")):
+            raise RequestError(HTTPStatus.UNAUTHORIZED, "this browser is not signed in to KnowItAll2")
+        if not self.headers.get(WINDOW_HEADER):
+            raise RequestError(HTTPStatus.FORBIDDEN, "this request did not come from the app's own page")
+        site = self.headers.get("Sec-Fetch-Site")
+        if site is not None and site not in OWN_SITE:
+            raise RequestError(HTTPStatus.FORBIDDEN, "this request came from another site")
+
+    def _browser_cookie(self) -> str | None:
+        raw = self.headers.get("Cookie")
+        if not raw:
+            return None
+        try:
+            found = SimpleCookie(raw).get(COOKIE)
+        except CookieError:
+            return None
+        return found.value if found else None
+
+    def _cookie(self) -> dict[str, str]:
+        return {"Set-Cookie": f"{COOKIE}={self.server.browser_secret}; Max-Age={COOKIE_SECONDS}; Path=/; HttpOnly; "
+                              "SameSite=Strict"}
 
     def _read_body(self) -> bytes:
         try:
@@ -303,10 +318,11 @@ class AppHandler(BaseHTTPRequestHandler):
         kind = STATIC_TYPES[Path(name).suffix]
         self._send(HTTPStatus.OK, (STATIC_DIR / name).read_bytes(), kind)
 
-    def _send_json(self, status: HTTPStatus, payload: Any) -> None:
-        self._send(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+    def _send_json(self, status: HTTPStatus, payload: Any, extra: dict[str, str] | None = None) -> None:
+        self._send(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8",
+                   extra)
 
-    def _send(self, status: HTTPStatus, data: bytes, kind: str) -> None:
+    def _send(self, status: HTTPStatus, data: bytes, kind: str, extra: dict[str, str] | None = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(data)))
@@ -315,6 +331,8 @@ class AppHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+        for name, value in (extra or {}).items():
+            self.send_header(name, value)
         if self.close_connection:
             self.send_header("Connection", "close")
         self.end_headers()

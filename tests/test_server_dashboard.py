@@ -1,0 +1,202 @@
+"""The server's dashboard: computers' reports, the page under /dashboard/, and its read-only routes."""
+
+import json
+import os
+import tempfile
+import threading
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+import _support  # noqa: F401  (keeps the journal out of the real data home)
+from test_server_admin import PASSWORD, Browser
+
+from knowitall2 import device
+from knowitall2.memory import Memory
+from knowitall2.remote import RemoteClient, RemoteError
+from knowitall2.server import devices, open_store
+from knowitall2.server.web import KnowItAll2Server
+
+
+def a_report(computer: str = "laptop", **changes) -> dict:
+    report = {
+        "computer": computer, "system": "Windows 10", "version": "0.14.0", "at": "2026-12-06T12:00:00Z",
+        "health": {"items": [{"level": "problem", "text": "Learning stopped", "action": {"route": "#/learning",
+                                                                                      "label": "Open", "hint": "Look"}}]},
+        "sharing": None,
+        "learning": {"enabled": True, "engine": "Claude", "engine_found": True, "running": True, "now": None,
+                     "last_run": {"at": "2026-12-06T11:00:00Z", "kind": "learning", "outcome": "ok",
+                                  "agent": "learner", "summary": "Read 2 chats", "details": {"big": "x"}},
+                     "engines": [], "calls_today": 3, "calls_per_day": 60},
+        "periods": {}, "memories": {"active": 5}, "questions": 0, "questions_in_progress": 0, "problems": [],
+        "agents": [], "daily": [],
+        "recent": [{"seq": 9, "at": "2026-12-06T11:59:00Z", "kind": "remember", "outcome": "saved", "agent": "codex",
+                    "summary": "Saved a fact", "details": {}}],
+        "stages": {"agents": {"projects": ["knowitall2"], "working_now": ["knowitall2"]},
+                   "learns": {"chats": 2}, "remembers": {"added": 1, "tidied": 0},
+                   "helps": {"briefing_hits": 4, "search_hits": 3, "searches": 5}, "waiting": {"ready": 7}},
+    }
+    report.update(changes)
+    return report
+
+
+class DashboardTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.home = Path(self.temporary.name) / "home"
+        self.server = KnowItAll2Server(self.home, port=0)
+        self.thread = threading.Thread(target=self.server.serve, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.thread.join, 5)
+        self.addCleanup(self.server.stop)
+        self.browser = Browser(self.server.port)
+        self.address = f"http://127.0.0.1:{self.server.port}"
+
+    def sign_in(self) -> None:
+        status, data, _ = self.browser.request("POST", "/admin/api/setup", {
+            "username": "keeper", "new_password": PASSWORD, "setup_code": self.server.setup_code})
+        self.assertEqual(status, 200, data)
+
+    def agent(self, computer: str, agent: str = "codex") -> RemoteClient:
+        status, made, _ = self.browser.request("POST", "/admin/api/agents/add", {"name": f"{computer} - {agent}"})
+        self.assertEqual(status, 200, made)
+        client = RemoteClient(self.address, agent=agent, computer=computer)
+        client.join(made["code"])
+        return client
+
+    def test_the_page_is_the_apps_page_marked_as_the_servers(self) -> None:
+        status, body, headers = self.browser.request("GET", "/dashboard")
+        self.assertEqual((status, headers["Location"]), (302, "/dashboard/"))
+        status, body, headers = self.browser.request("GET", "/dashboard/")
+        self.assertEqual(status, 200)
+        self.assertIn(b'<body data-place="server">', body)
+        self.assertIn("script-src 'self'", headers["Content-Security-Policy"])
+        for path, kind in (("/dashboard/app.js", "text/javascript"), ("/dashboard/app.css", "text/css"),
+                           ("/dashboard/icon.svg", "image/svg+xml")):
+            status, _, headers = self.browser.request("GET", path)
+            self.assertEqual(status, 200, path)
+            self.assertTrue(headers["Content-Type"].startswith(kind), path)
+        self.assertEqual(self.browser.request("GET", "/dashboard/nothing")[0], 404)
+
+    def test_signed_out_visitors_see_nothing_and_signed_in_ones_only_read(self) -> None:
+        self.sign_in()
+        stranger = Browser(self.server.port)
+        for path in ("/dashboard/api/overview", "/dashboard/api/computers", "/dashboard/api/memories",
+                     "/dashboard/api/knowledge"):
+            self.assertEqual(stranger.request("GET", path)[0], 401, path)
+        status, data, _ = self.browser.request("POST", "/dashboard/api/memories", {})
+        self.assertEqual(status, 405)
+        self.assertIn("only reads", data["error"])
+        self.assertEqual(self.browser.request("GET", "/dashboard/api/nothing")[0], 404)
+        self.assertEqual(self.browser.request("GET", "/dashboard/api/ping")[1]["place"], "server")
+
+    def test_a_computers_report_is_shown_by_computer(self) -> None:
+        self.sign_in()
+        codex = self.agent("laptop", "codex")
+        claude = self.agent("laptop", "claude-code")
+        self.agent("desktop", "codex")
+        codex.report(a_report())
+        claude.report(a_report(at="2026-12-06T12:05:00Z", recent=[]))
+        overview = self.browser.request("GET", "/dashboard/api/overview")[1]
+        self.assertEqual(overview["place"], "server")
+        names = [item["name"] for item in overview["computers"]]
+        self.assertEqual(names, ["desktop", "laptop"])
+        desktop, laptop = overview["computers"]
+        self.assertIsNone(desktop["learning"])
+        self.assertEqual(len(laptop["agents"]), 2)
+        self.assertTrue(laptop["active"])
+        self.assertTrue(laptop["problem"])
+        self.assertEqual(laptop["needs_you"], ["Learning stopped"])
+        self.assertEqual(laptop["today"], {"projects": ["knowitall2"], "working_now": ["knowitall2"],
+                                           "chats_read": 2, "added": 1, "looked_up": 7})
+        self.assertNotIn("details", laptop["learning"]["last_run"])
+        self.assertNotIn("report", laptop)
+        status, one, _ = self.browser.request("GET", f"/dashboard/api/computers/{laptop['id']}")
+        self.assertEqual(status, 200)
+        self.assertEqual(one["computer"]["report"]["learning"]["calls_today"], 3)
+        self.assertEqual(laptop["id"], devices.device_id("laptop"))
+        self.assertEqual(self.browser.request("GET", "/dashboard/api/computers/dev-000000000000")[0], 404)
+
+    def test_reports_are_checked_for_shape_size_and_key(self) -> None:
+        self.sign_in()
+        client = self.agent("laptop")
+        with self.assertRaises(RemoteError) as caught:
+            client._json("POST", "/api/v1/report", {"report": "not a report"})
+        self.assertEqual(caught.exception.status, 400)
+        with self.assertRaises(RemoteError) as caught:
+            client.report(a_report(recent=[{"summary": "x" * 1000}] * 400))
+        self.assertIn(caught.exception.status, (400, 413))
+        stranger = RemoteClient(self.address, key="kia2_wrong", agent="codex")
+        with self.assertRaises(RemoteError) as caught:
+            stranger.report(a_report())
+        self.assertEqual(caught.exception.status, 401)
+
+    def test_the_shared_memory_is_read_through_the_apps_own_routes(self) -> None:
+        self.sign_in()
+        store = open_store(self.home / "knowitall2.db")
+        try:
+            Memory(store, agent="codex").remember("The NAS is nas01.", subjects=["NAS"])
+        finally:
+            store.close()
+        listing = self.browser.request("GET", "/dashboard/api/memories?q=NAS")[1]
+        [item] = listing["items"]
+        self.assertEqual(item["text"], "The NAS is nas01.")
+        status, detail, _ = self.browser.request("GET", f"/dashboard/api/memories/{item['id']}")
+        self.assertEqual((status, detail["memory"]["id"]), (200, item["id"]))
+        self.assertEqual(self.browser.request("GET", "/dashboard/api/memories/k-missing")[0], 404)
+        self.assertEqual(self.browser.request("GET", "/dashboard/api/projects")[0], 200)
+        self.assertIn("areas", self.browser.request("GET", "/dashboard/api/knowledge")[1])
+        self.assertEqual(self.browser.request("GET", "/dashboard/api/memories?kind=nonsense")[0], 400)
+
+
+class ComputerReportTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        environment = mock.patch.dict(os.environ, {"KNOWITALL2_HOME": str(Path(self.temporary.name) / "home")})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def test_a_report_is_sent_at_most_every_few_minutes(self) -> None:
+        remote = mock.Mock()
+        with mock.patch.object(device, "snapshot", return_value={"version": "x"}):
+            self.assertTrue(device.send(remote))
+            self.assertFalse(device.send(remote))
+            self.assertTrue(device.send(remote, force=True))
+        self.assertEqual(remote.report.call_count, 2)
+        later = datetime.now(timezone.utc) + timedelta(seconds=device.EVERY_SECONDS + 1)
+        self.assertTrue(device.due(now=later))
+
+    def test_an_older_server_is_asked_again_only_the_next_day(self) -> None:
+        remote = mock.Mock()
+        remote.report.side_effect = RemoteError("not found", status=404)
+        with mock.patch.object(device, "snapshot", return_value={}):
+            self.assertFalse(device.send(remote))
+            self.assertFalse(device.send(remote, force=True))
+        self.assertEqual(remote.report.call_count, 1)
+        self.assertTrue(device.due(now=datetime.now(timezone.utc) + timedelta(days=1, minutes=1)))
+
+    def test_a_failure_never_breaks_a_sync(self) -> None:
+        remote = mock.Mock()
+        remote.report.side_effect = RemoteError("cannot reach", status=None)
+        with mock.patch.object(device, "snapshot", return_value={}):
+            self.assertFalse(device.send(remote))
+        with mock.patch.object(device, "snapshot", side_effect=RuntimeError("broken")):
+            self.assertFalse(device.send(remote, force=True))
+        self.assertFalse(device.send(object()))   # a client without reports, such as a test's stand-in
+
+    def test_the_report_is_the_apps_home_numbers_kept_small(self) -> None:
+        from knowitall2.app import api
+
+        with mock.patch.object(api, "engine_path", return_value=None):
+            report = device.snapshot()
+        for name in ("computer", "version", "at", "health", "learning", "stages", "recent", "agents", "daily"):
+            self.assertIn(name, report)
+        self.assertLessEqual(len(json.dumps(report).encode("utf-8")), device.MAX_BYTES)
+        self.assertNotIn("key", json.dumps(report.get("sharing") or {}))
+
+
+if __name__ == "__main__":
+    unittest.main()

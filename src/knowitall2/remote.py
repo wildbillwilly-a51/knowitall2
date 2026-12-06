@@ -128,6 +128,11 @@ class RemoteClient:
     def usage(self, uses: Sequence[dict[str, Any]]) -> dict[str, Any]:
         return self._json("POST", "/api/v1/usage", {"uses": list(uses)})
 
+    def report(self, report: dict[str, Any]) -> dict[str, Any]:
+        """This computer's report for the server's dashboard (``device``); a server before 0.14.0 answers 404."""
+
+        return self._json("POST", "/api/v1/report", {"report": report})
+
     def lease(self, name: str, *, seconds: int = 1800, release: bool = False, grant: str | None = None,
               want_grant: bool = False) -> dict[str, Any]:
         body: dict[str, Any] = {"name": name, "seconds": seconds, "release": release}

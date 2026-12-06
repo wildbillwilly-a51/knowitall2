@@ -1,25 +1,29 @@
 # Changelog
 
-## 0.13.5 (2026-12-06)
+## 0.14.0 (2026-12-06)
 
-Only the computers change; the server stays as it is.
+The computers and the server both change. Update the server to see the
+computers on its dashboard; a computer works with an older server as before.
 
-- **A usage limit is known by what it says, not its name.** Claude's newer
-  message, "You've hit your 5-hour limit · resets 3am", matched none of the
-  names KnowItAll2 knew ("usage limit", "session limit", "weekly limit"), so
-  each learning call was taken as a failed chat: Claude was never paused and
-  its chats did not move to Codex, and the app counted a problem. Now a
-  message that says a limit was hit or reached, or that a limit resets, is
-  read as a usage limit for Claude and Codex alike: that engine waits until
-  the reset and the other one takes its chats. A limit of the chat itself (a
-  context or token limit) still counts against the chat, since waiting would
-  not change it.
-- **An app left open through an update asks to be reopened.** A window
-  opened before an update judged the new agent settings with its old code
-  and said both agents were "not fully connected". The app now notes the
-  version set up when it started; when another is installed, it says
-  "KnowItAll2 was updated to … while this window was open" with how to
-  reopen it, and leaves the agents unchecked until then.
+- **The app is a web page you can bookmark.** It opens in a normal tab of
+  your browser at http://127.0.0.1:4190/ instead of a window of its own, and
+  keeps running when the tab closes, so the bookmark keeps working. It
+  starts in the background when you sign in to the computer (Windows'
+  Startup folder, or the desktop's autostart folder on Linux), and opening
+  it from the Start menu opens another tab. The address is still reachable
+  only from this computer: the page signs the browser in with a cookie the
+  first time it is opened from the shortcut, and refuses requests from
+  other sites. An update restarts a running app so the bookmark shows the
+  new version.
+- **The server has a dashboard.** The server's page, once you sign in, links
+  to a dashboard at /dashboard/ that looks like the app. It lists every
+  computer connected to the server, whether it is active, and what it is
+  doing: learning now or idle, chats waiting, today's work, what needs you,
+  and what it did lately. Each computer sends that report every few minutes
+  while it syncs or its app runs. The dashboard also shows the shared
+  memory (What it knows, each system and memory); it only reads, so changes
+  are still made in a computer's app.
+
 ## 0.13.4 (2026-12-05)
 
 Only the computers change; the server stays as it is.
