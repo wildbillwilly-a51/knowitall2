@@ -79,7 +79,9 @@ The server's page lists the connected agents and when each last checked in.
 ## Reaching the server
 
 - **Default binding.** On the server itself, use `http://127.0.0.1:4191/`.
-  From another computer, use HTTPS or an encrypted private network.
+  The default listens only on loopback. For remote access, use a tunnel, a
+  proxy that can reach loopback, or the custom binding below. Use HTTPS
+  or an encrypted private network between computers.
 - **Custom binding.** Set `KNOWITALL2_BIND_ADDRESS` to the host interface
   your clients or proxy can reach. For example:
 

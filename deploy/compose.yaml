@@ -14,9 +14,8 @@ services:
     image: knowitall2-server:local
     restart: unless-stopped
     ports:
-      # To use another port on this computer, change the first number only. Behind a reverse proxy, bind it
-      # to the one address the proxy reaches, such as "10.0.0.5:4191:4191", so the server is not also open,
-      # without the proxy's HTTPS and sign-in, on every network this computer is on.
+      # To use another host port, change the first port number only. Behind a reverse proxy, set
+      # KNOWITALL2_BIND_ADDRESS to the one host address the proxy reaches. See docs/server.md.
       - "${KNOWITALL2_BIND_ADDRESS:-127.0.0.1}:4191:4191"
     volumes:
       # The memories, the admin account, and the daily backups live here. Recreating the container keeps

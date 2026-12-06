@@ -103,12 +103,13 @@ with these commands:
 | --- | --- |
 | `known --list` | Show export locations and settings. |
 | `known --off` | Disable exports on this computer and remove the files KnowItAll2 manages. |
-| `known --off --project <folder>` | Disable exports and remove managed files for one Git project. |
+| `known --off --project <folder>` | Disable exports and remove managed files for one Git checkout. |
 
 Turning off exports leaves the memory database, backups, server copies,
 and previously copied files in place. Finish uninstalling before deleting
 the data folder so KnowItAll2 can use its export records to clean up
-project folders. Review any cleanup messages before deleting the folder.
+project folders. Resolve any reported cleanup failures before deleting
+the data folder.
 
 ## Learning allowances
 

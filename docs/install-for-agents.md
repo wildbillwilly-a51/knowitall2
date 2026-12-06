@@ -96,8 +96,8 @@ Find which supported agents are installed:
 - Claude Code uses `CLAUDE_CONFIG_DIR` when set. Check that folder or
   its `.claude.json`. If unset, check `~/.claude/` or `~/.claude.json`.
 
-Run setup and doctor with the same config directory variables the agents
-use when they run.
+Use the same config directory variables as the agents when running setup,
+doctor, updates, or uninstall.
 
 Ask the user which of them to set up.
 
