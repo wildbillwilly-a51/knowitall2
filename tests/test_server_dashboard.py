@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -149,6 +150,76 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(self.browser.request("GET", "/dashboard/api/projects")[0], 200)
         self.assertIn("areas", self.browser.request("GET", "/dashboard/api/knowledge")[1])
         self.assertEqual(self.browser.request("GET", "/dashboard/api/memories?kind=nonsense")[0], 400)
+
+
+class LiveComputerTests(DashboardTests):
+    """A computer's own app on the dashboard, its reads relayed to the computer and answered there."""
+
+    def answer_reads(self, client: RemoteClient, answers: dict, stop: threading.Event) -> threading.Thread:
+        def run() -> None:
+            while not stop.is_set():
+                for request in client.relay_wait(1):
+                    path = request["path"].split("?")[0]
+                    status, body = answers.get(path, (404, {"error": "not found"}))
+                    client.relay_answer(request["id"], status, body)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread
+
+    def test_a_computers_page_is_its_own_app_answered_live(self) -> None:
+        self.sign_in()
+        client = self.agent("laptop")
+        laptop = devices.device_id("laptop")
+        status, body, _ = self.browser.request("GET", f"/dashboard/computers/{laptop}/")
+        self.assertEqual(status, 200)
+        self.assertIn(f'<body data-place="computer" data-computer="{laptop}">'.encode(), body)
+        self.assertEqual(self.browser.request("GET", f"/dashboard/computers/{laptop}/app.js")[0], 200)
+        self.assertEqual(self.browser.request("GET", f"/dashboard/computers/{laptop}")[0], 302)
+        status, data, _ = self.browser.request("GET", f"/dashboard/computers/{laptop}/api/overview")
+        self.assertEqual(status, 503)
+        self.assertIn("laptop is not answering", data["error"])
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+        self.answer_reads(client, {"/api/overview": (200, {"version": "x", "from": "laptop"}),
+                                   "/api/memories/k-x": (404, {"error": "There is no memory [k-x]."})}, stop)
+        for _ in range(50):
+            if self.browser.request("GET", "/dashboard/api/computers")[1]["computers"][0]["live"]:
+                break
+            time.sleep(0.05)
+        status, data, _ = self.browser.request("GET", f"/dashboard/computers/{laptop}/api/overview?tz=0")
+        self.assertEqual((status, data), (200, {"version": "x", "from": "laptop"}))
+        status, data, _ = self.browser.request("GET", f"/dashboard/computers/{laptop}/api/memories/k-x")
+        self.assertEqual(status, 404)
+        status, data, _ = self.browser.request("POST", f"/dashboard/computers/{laptop}/api/doctor", {})
+        self.assertEqual(status, 405)
+        stranger = Browser(self.server.port)
+        self.assertEqual(stranger.request("GET", f"/dashboard/computers/{laptop}/api/overview")[0], 401)
+        self.assertEqual(self.browser.request("GET", "/dashboard/computers/dev-000000000000/api/ping")[0], 404)
+
+    def test_a_computer_answers_only_its_own_reads(self) -> None:
+        from knowitall2.server import relay
+
+        line = relay.Relay()
+        results = {}
+
+        def ask() -> None:
+            try:
+                results["answer"] = line.ask("dev-a", "/api/ping", seconds=2)
+            except relay.NotAnswering:
+                results["answer"] = None
+
+        with self.assertRaises(relay.NotAnswering):
+            line.ask("dev-a", "/api/ping", seconds=0.1)   # never asked for reads: not answering
+        self.assertEqual(line.wait("dev-a", 0), [])
+        asker = threading.Thread(target=ask)
+        asker.start()
+        [request] = line.wait("dev-a", 2)
+        self.assertFalse(line.answer("dev-b", request["id"], 200, {"ok": "wrong computer"}))
+        self.assertTrue(line.answer("dev-a", request["id"], 200, {"ok": True}))
+        asker.join(5)
+        self.assertEqual(results["answer"], {"status": 200, "body": {"ok": True}})
+        self.assertFalse(line.answer("dev-a", request["id"], 200, {}))   # late: dropped
 
 
 class ComputerReportTests(unittest.TestCase):

@@ -18,6 +18,8 @@ Routes, all JSON unless noted:
 - ``POST /api/v1/lease``: hold or release a job such as maintenance.
 - ``GET /api/v1/copy``: a full copy of the shared memory (an SQLite file).
 - ``POST /api/v1/report``: what the calling computer is doing, for the dashboard.
+- ``GET /api/v1/relay`` and ``POST /api/v1/relay``: a computer's open request for
+  reads from its page on the dashboard, and its answers (``relay``).
 
 The admin page is ``/`` with its files from ``static/`` and its own routes
 under ``/admin/api/`` (see ``admin_routes``). The dashboard, for the signed-in
@@ -49,7 +51,7 @@ from ..paths import DATABASE_NAME, data_home
 from ..store import Store, StoreError
 from ..sync import SyncError, changes_since, history_matches
 from ..sync import history_witness as sync_history_witness
-from . import API_VERSION, accounts, admin, backups, dashboard, devices, exchange, open_store
+from . import API_VERSION, accounts, admin, backups, dashboard, devices, exchange, open_store, relay
 
 DEFAULT_PORT = 4191
 MAX_BODY_BYTES = 8 * 1024 * 1024
@@ -58,9 +60,10 @@ SMALL_BODY_BYTES = 256 * 1024
 JOIN_BODY_BYTES = 16 * 1024
 REPORT_BODY_BYTES = devices.MAX_REPORT_BYTES + 16 * 1024
 BODY_LIMITS = {"/api/v1/push": MAX_BODY_BYTES, "/api/v1/history/push": MAX_BODY_BYTES, "/api/v1/usage": MAX_BODY_BYTES,
-               "/api/v1/join": JOIN_BODY_BYTES, "/api/v1/report": REPORT_BODY_BYTES}
+               "/api/v1/join": JOIN_BODY_BYTES, "/api/v1/report": REPORT_BODY_BYTES, "/api/v1/relay": MAX_BODY_BYTES}
 # Routes that need an agent's key: it is checked before the body is read.
-KEY_ROUTES = frozenset({"/api/v1/push", "/api/v1/history/push", "/api/v1/usage", "/api/v1/lease", "/api/v1/report"})
+KEY_ROUTES = frozenset({"/api/v1/push", "/api/v1/history/push", "/api/v1/usage", "/api/v1/lease", "/api/v1/report",
+                        "/api/v1/relay"})
 # Of a body too large to take, this much is read and dropped before the connection closes, so a caller
 # that sends the whole body before reading the answer still gets its 413.
 DROP_AT_MOST_BYTES = 4 * MAX_BODY_BYTES
@@ -205,6 +208,7 @@ class KnowItAll2Server(ThreadingHTTPServer):
         self.join_guard = Throttle()
         self.signin_guard = Throttle()
         self.export_slots = threading.BoundedSemaphore(2)
+        self.relay = relay.Relay()
         self._proxy_noted = False
         self.housekeeping_seconds = housekeeping_seconds
         self.housekeeping_delay = housekeeping_delay
@@ -363,6 +367,9 @@ class ServerHandler(BaseHTTPRequestHandler):
 
         if parts.path.startswith(dashboard.PREFIX + "api/"):
             dashboard.answer(self, method, parts.path, parse_qs(parts.query))
+            return
+        if parts.path.startswith(dashboard.PREFIX + "computers/"):
+            dashboard.computer_view(self, method, parts)
             return
         if method != "GET":
             raise RequestError(HTTPStatus.METHOD_NOT_ALLOWED, "use GET")
@@ -695,6 +702,30 @@ def _report(handler: ServerHandler, query: dict[str, list[str]], body: dict[str,
     _with_store(handler, work)
 
 
+def _relay_wait(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, Any]) -> None:
+    """A computer's open request: the reads waiting for it from its page on the dashboard."""
+
+    seconds = _number(query, "wait", relay.WAIT_SECONDS, low=0, high=relay.WAIT_SECONDS)
+    store = handler.server.open()
+    try:
+        connection = handler.authenticated(store)
+    finally:
+        store.close()   # not held while waiting
+    computer = devices.device_id(connection["computer"] or connection["name"])
+    handler._send_json(HTTPStatus.OK, {"requests": handler.server.relay.wait(computer, seconds)})
+
+
+def _relay_answer(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, Any]) -> None:
+    store = handler.server.open()
+    try:
+        connection = handler.authenticated(store)
+    finally:
+        store.close()
+    computer = devices.device_id(connection["computer"] or connection["name"])
+    taken = handler.server.relay.answer(computer, body.get("id"), body.get("status"), body.get("body"))
+    handler._send_json(HTTPStatus.OK, {"taken": taken})
+
+
 def _lease(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, Any]) -> None:
     def work(store: Store) -> dict[str, Any]:
         connection = handler.authenticated(store)
@@ -727,6 +758,8 @@ ROUTES: dict[tuple[str, str], Callable[[ServerHandler, dict[str, list[str]], dic
     ("POST", "/api/v1/usage"): _usage,
     ("POST", "/api/v1/lease"): _lease,
     ("POST", "/api/v1/report"): _report,
+    ("GET", "/api/v1/relay"): _relay_wait,
+    ("POST", "/api/v1/relay"): _relay_answer,
     ("GET", "/api/v1/copy"): _copy,
 }
 

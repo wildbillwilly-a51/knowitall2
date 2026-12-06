@@ -6,9 +6,13 @@
 'use strict';
 
 // The same page runs on the KnowItAll2 server, under /dashboard/, where it shows the shared memory and every
-// connected computer; there it only reads, and the admin's sign-in stands in for the key.
-const SERVER = document.body.dataset.place === 'server';
-const BASE = SERVER ? '/dashboard' : '';
+// connected computer; there it only reads, behind the admin's sign-in. Under /dashboard/computers/<id>/ it is
+// one computer's own app, exactly as it looks there, with every read answered live by that computer.
+const PLACE = document.body.dataset.place || 'local';
+const SERVER = PLACE === 'server';
+const COMPUTER = PLACE === 'computer' ? document.body.dataset.computer : null;
+const BASE = SERVER ? '/dashboard' : COMPUTER ? `/dashboard/computers/${COMPUTER}` : '';
+const READ_ONLY_WORDS = 'This is a view of that computer from the server, so it only looks. To change something, use KnowItAll2 on that computer.';
 
 const REFRESH_MS = 5000;
 const FEED_MS = 3000;
@@ -39,29 +43,10 @@ function storageSet(name, value) {
   try { window.sessionStorage.setItem(name, value); } catch (e) { /* this window only */ }
 }
 
-// Opened from the shortcut, the address carries the server's launch key once. The page trades it for
-// this browser's sign-in cookie, so the plain address (http://127.0.0.1:4190/) can be bookmarked; the key is
-// also kept for this tab, in case the browser refuses cookies.
-(function readKey() {
-  const found = /[#&]key=([A-Za-z0-9_-]+)/.exec(location.hash);
-  if (found) {
-    state.key = found[1];
-    storageSet('knowitall2-key', found[1]);
-    history.replaceState(null, '', location.pathname + '#/home');
-  } else {
-    state.key = storageGet('knowitall2-key');
-  }
+// An address from an older shortcut may still carry a key; the page needs none, so it is dropped.
+(function dropKey() {
+  if (/[#&]key=/.test(location.hash)) history.replaceState(null, '', location.pathname + '#/home');
 })();
-
-async function signIn() {
-  if (SERVER || !state.key) return;
-  try {
-    await fetch('/api/sign-in', {
-      method: 'POST', cache: 'no-store', body: '{}',
-      headers: { 'X-KnowItAll2-Key': state.key, 'X-KnowItAll2-Window': state.window, 'Content-Type': 'application/json' },
-    });
-  } catch (e) { /* the key still works for this tab */ }
-}
 
 /* ---------- HTML that is always escaped ---------- */
 
@@ -89,7 +74,8 @@ class AppError extends Error {}
 class Stale extends Error {}
 
 async function api(path, options = {}) {
-  const headers = { 'X-KnowItAll2-Key': state.key || '', 'X-KnowItAll2-Window': state.window };
+  if (COMPUTER && options.method && options.method !== 'GET') throw new AppError(READ_ONLY_WORDS);
+  const headers = { 'X-KnowItAll2-Window': state.window };
   const init = { method: options.method || 'GET', headers, cache: 'no-store' };
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -100,7 +86,7 @@ async function api(path, options = {}) {
     response = await fetch(BASE + path, init);
   } catch (e) {
     setOnline(false);
-    throw new AppError(SERVER ? 'The KnowItAll2 server is not answering. This page comes back when it does.'
+    throw new AppError(SERVER || COMPUTER ? 'The KnowItAll2 server is not answering. This page comes back when it does.'
       : 'KnowItAll2 is not running. Open it from its shortcut in the Start menu, and this page comes back.');
   }
   setOnline(true);
@@ -155,6 +141,7 @@ function updateStatus() {
 function heartbeat() {
   api('/api/ping').then((data) => {
     document.getElementById('version').textContent = (SERVER ? 'Server version ' : 'Version ') + data.version;
+    if (COMPUTER) setOnline(true);
   }).catch(() => {});
 }
 
@@ -327,7 +314,7 @@ function details(content, { show = 'Details', open = false, className = '' } = {
 function showLocked() {
   state.refresh = null;
   stopTimers();
-  if (SERVER) {
+  if (SERVER || COMPUTER) {
     main().innerHTML = part(html`
       <div class="locked">
         <img src="icon.svg" alt="" width="56" height="56">
@@ -340,14 +327,14 @@ function showLocked() {
   main().innerHTML = part(html`
     <div class="locked">
       <img src="icon.svg" alt="" width="56" height="56">
-      <h1>Open KnowItAll2 from its shortcut once</h1>
-      <p>This browser is not signed in to KnowItAll2 yet. Open KnowItAll2 once from the Start menu or the desktop; it opens in this browser and signs it in.</p>
-      <p>After that, this address works on its own, so you can bookmark it: <strong>${location.origin}/</strong></p>
+      <h1>KnowItAll2 refused this page</h1>
+      <p>Open it at <strong>http://127.0.0.1:4190/</strong> in a browser on this computer.</p>
     </div>`);
 }
 
 function showError(error) {
-  main().innerHTML = part(html`<div class="page"><div class="notice bad" role="alert">${error.message || String(error)}</div></div>`);
+  main().innerHTML = part(html`<div class="page"><div class="notice bad" role="alert">${error.message || String(error)}</div>
+    ${COMPUTER ? html`<p><a href="/dashboard/#/computers/${COMPUTER}">See what it last reported</a> · <a href="/dashboard/#/computers">All computers</a></p>` : ''}</div>`);
 }
 
 const VIEWS = {};
@@ -2030,8 +2017,10 @@ function seenWords(item) {
 
 function computerCard(item) {
   const today = item.today;
-  return html`<a class="card computer-card" href="#/computers/${item.id}">
-    <div class="card-head"><h2>${item.name}</h2>${item.problem ? html`<span class="chip bad">needs attention</span>` : item.needs_you.length ? html`<span class="chip warn">needs you</span>` : ''}</div>
+  // A computer whose app answers opens as its own app; one that does not shows what it last reported.
+  const href = item.live ? `/dashboard/computers/${item.id}/` : `#/computers/${item.id}`;
+  return html`<a class="card computer-card" href="${href}">
+    <div class="card-head"><h2>${item.name}</h2>${item.live ? html`<span class="chip ok">live</span>` : ''}${item.problem ? html`<span class="chip bad">needs attention</span>` : item.needs_you.length ? html`<span class="chip warn">needs you</span>` : ''}</div>
     <p class="computer-line">${seenWords(item)}</p>
     <p class="computer-line">${computerState(item)}</p>
     ${today ? html`<p class="muted small">Today: ${plural(today.chats_read, 'chat')} read, ${plural(today.added, 'new thing')}, ${plural(today.looked_up, 'look-up')} that found something${today.projects.length ? html`; worked in ${listWords(today.projects)}` : ''}.</p>` : ''}
@@ -2132,6 +2121,7 @@ async function computerPage(id, token) {
   const item = data.computer;
   setMain(html`<div class="page">
     ${pageHead(item.name, html`${seenWords(item)}`, { back: ['#/computers', 'Computers'] })}
+    ${item.live ? html`<p><a class="btn primary" href="/dashboard/computers/${item.id}/">Open its app, live</a></p>` : html`<p class="muted small">Its app is not answering now, so this is what it last reported. When it runs, this computer opens as its own app.</p>`}
     <div id="computer" class="stack">${computerBody(item)}</div>
   </div>`, token);
   state.refresh = async () => {
@@ -2152,8 +2142,19 @@ document.querySelector('.skip').addEventListener('click', (event) => {
 
 if (SERVER) serverNav();
 
-// Signed in by cookie, the page works with no key; a page that is not signed in shows how to fix it.
-signIn().then(() => {
-  heartbeat();
-  route();
-});
+// One computer's app, seen from the server: the same page, plus its name and the way back to all computers.
+async function computerFrame() {
+  document.querySelector('.nav').insertAdjacentHTML('beforebegin', part(html`<p class="computer-back"><a href="/dashboard/#/computers">← All computers</a></p>`));
+  try {
+    const response = await fetch('/dashboard/api/computers/' + COMPUTER, { cache: 'no-store', headers: { 'X-KnowItAll2-Window': state.window } });
+    const data = await response.json();
+    if (data.computer) {
+      document.querySelector('.brand span').textContent = data.computer.name;
+      document.title = `${data.computer.name} · KnowItAll2`;
+    }
+  } catch (e) { /* the page still works */ }
+}
+if (COMPUTER) computerFrame();
+
+heartbeat();
+route();

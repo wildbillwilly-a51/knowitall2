@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.14.4 (2026-12-06)
+
+The computers and the server both change. Update the server for the live
+computer pages; a computer works with an older server as before.
+
+- **The app's address works on its own.** http://127.0.0.1:4190/ opens the
+  app in any browser on the computer, with nothing to open first and no
+  sign-in. Setup and every update start the app in the background, so the
+  address works at once, and it starts again whenever you sign in to the
+  computer. Other web sites still cannot read or change anything in it.
+- **Each computer on the server's dashboard is its own app, live.** Opening
+  a computer on the dashboard shows that computer's app exactly as it looks
+  there (Home, What it knows, Questions, Learning, Activity), with every
+  number read from the computer at that moment. It only looks: a button that
+  would change something says to use KnowItAll2 on that computer. A computer
+  whose app is not running (asleep, off, or a computer without a desktop)
+  shows what it last reported instead.
 ## 0.14.3 (2026-12-06)
 
 The computers and the server both change. Update the server, then the

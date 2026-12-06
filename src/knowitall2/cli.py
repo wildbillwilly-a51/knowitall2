@@ -735,10 +735,19 @@ def _install_app_shortcut() -> list[str]:
     from .app import shortcut
 
     try:
-        return shortcut.install()
+        changes = shortcut.install()
     except Exception as exc:
         # The agent is set up either way; the shortcut can be added later.
         return [f"could not add the KnowItAll2 app shortcut ({exc}); add it with: knowitall2 app --shortcut"]
+    try:
+        from .app import ensure_running
+
+        if started := ensure_running():
+            changes.append(started)
+    except Exception as exc:  # it starts at the next sign-in anyway
+        changes.append(f"could not start the KnowItAll2 app in the background yet ({exc}); it starts when you "
+                       "next sign in")
+    return changes
 
 
 def _ledger_lines(since: datetime) -> list[str]:

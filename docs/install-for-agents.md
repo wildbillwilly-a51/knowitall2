@@ -147,8 +147,9 @@ PYTHONPATH="$HOME/.knowitall2/app/src" python3 -P -m knowitall2 setup claude-cod
 `setup` also installs the KnowItAll2 app, a local web page that shows what
 KnowItAll2 knows and does: it adds a KnowItAll2 shortcut to the Start menu on
 Windows, or to the applications menu on Linux, and an entry that starts the
-app in the background when the user signs in. The app opens in a browser tab
-at http://127.0.0.1:4190/, which the user can bookmark. Setting up a second
+app in the background when the user signs in, and starts it now. The app is
+at http://127.0.0.1:4190/ in any browser on the computer, with no sign-in;
+the user can bookmark it. Setting up a second
 agent does not add it again. On Windows, a coding agent running inside a packaged
 desktop app (such as the Claude desktop app) cannot add to the Start menu;
 setup then puts the shortcut on the desktop, and the app adds itself to the
@@ -230,8 +231,7 @@ Tell the user:
   chooses). Ask the user; do not enable it on their behalf.
 - where to find the KnowItAll2 app, as setup reported it: in the Start menu
   or the applications menu, or on the desktop. It opens in a browser tab at
-  http://127.0.0.1:4190/ (bookmark it after opening it once from the
-  shortcut) and shows KnowItAll2's health, activity, memories, learning, and
+  http://127.0.0.1:4190/ (it works at once; bookmark it) and shows KnowItAll2's health, activity, memories, learning, and
   questions. It keeps running in the background.
 
 ## Updating

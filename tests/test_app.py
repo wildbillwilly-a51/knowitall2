@@ -19,7 +19,6 @@ from knowitall2.paths import database_path
 from knowitall2.store import Store
 
 KEY = "test-key-0123456789"
-SECRET = "browser-secret-0123456789abcdefghijklmnop"
 
 
 class AppTestCase(unittest.TestCase):
@@ -39,7 +38,7 @@ class AppTestCase(unittest.TestCase):
         api._elsewhere_cache.clear()
         self.engines = mock.patch.object(api, "engine_path", return_value=None)
         self.engines.start()
-        self.server = server.AppServer(KEY, browser_secret=SECRET)
+        self.server = server.AppServer(KEY, relay=False)
         self.thread = threading.Thread(target=self.server.serve, daemon=True)
         self.thread.start()
 
@@ -92,8 +91,8 @@ class SecurityTests(AppTestCase):
         self.assertEqual((200, "text/javascript; charset=utf-8"), (status, headers["content-type"]))
 
     def test_the_api_needs_the_key_and_this_host(self) -> None:
-        self.assertEqual(401, self.request("GET", "/api/overview", key=None)[0])
-        self.assertEqual(401, self.request("GET", "/api/overview", key="wrong")[0])
+        self.assertEqual(403, self.request("GET", "/api/overview", key=None)[0])
+        self.assertEqual(403, self.request("GET", "/api/overview", key="wrong")[0])
         self.assertEqual(403, self.request("GET", "/api/overview", host="evil.example.com")[0])
         self.assertEqual(403, self.request("GET", "/", key=None, host=f"attacker.test:{self.server.port}")[0])
         self.assertEqual(200, self.request("GET", "/api/ping")[0])
@@ -115,43 +114,42 @@ class SecurityTests(AppTestCase):
         self.assertEqual(404, self.request("GET", "/api/nothing-here")[0])
 
 
-class SignInTests(AppTestCase):
-    def cookie_request(self, path: str = "/api/overview", *, cookie: str = SECRET, headers=None, method="GET",
-                       body=None) -> int:
-        sent = {"Cookie": f"{server.COOKIE}={cookie}", server.WINDOW_HEADER: "tab-1"}
+class NoSignInTests(AppTestCase):
+    def page_request(self, path: str = "/api/overview", *, headers=None, method="GET", body=None) -> int:
+        sent = {server.WINDOW_HEADER: "tab-1"}
         sent.update(headers or {})
         return self.request(method, path, key=None, headers=sent, body=body)[0]
 
-    def test_the_launch_key_is_traded_for_a_cookie_that_works_from_a_bookmark(self) -> None:
-        self.assertEqual(401, self.request("POST", "/api/sign-in", body={}, key="wrong")[0])
-        status, _, headers = self.request("POST", "/api/sign-in", body={})
-        self.assertEqual(200, status)
-        cookie = headers["set-cookie"]
-        self.assertIn(f"{server.COOKIE}={SECRET}", cookie)
-        for attribute in ("HttpOnly", "SameSite=Strict", "Path=/", "Max-Age="):
-            self.assertIn(attribute, cookie)
-        self.assertEqual(200, self.cookie_request())
-        self.assertEqual(200, self.cookie_request("/api/doctor", method="POST", body={}))
+    def test_the_bookmark_works_with_no_key_and_no_sign_in(self) -> None:
+        self.assertEqual(200, self.page_request())
+        self.assertEqual(200, self.page_request(headers={"Sec-Fetch-Site": "same-origin"}))
+        self.assertEqual(200, self.page_request(headers={"Sec-Fetch-Site": "none"}))   # the address typed in
+        self.assertEqual(200, self.page_request("/api/doctor", method="POST", body={}))
+        self.assertEqual(404, self.page_request("/api/sign-in", method="POST", body={}))
 
-    def test_a_cookie_alone_is_refused_from_another_page_or_site(self) -> None:
-        self.assertEqual(401, self.cookie_request(cookie="wrong"))
-        self.assertEqual(403, self.cookie_request(headers={server.WINDOW_HEADER: ""}))
-        self.assertEqual(403, self.cookie_request(headers={"Sec-Fetch-Site": "cross-site"}))
-        self.assertEqual(403, self.cookie_request(headers={"Sec-Fetch-Site": "same-site"}))
-        self.assertEqual(200, self.cookie_request(headers={"Sec-Fetch-Site": "same-origin"}))
-        self.assertEqual(403, self.cookie_request("/api/doctor", method="POST", body={},
-                                                  headers={"Origin": "http://127.0.0.1:1"}))
+    def test_another_page_or_site_is_refused(self) -> None:
+        self.assertEqual(403, self.page_request(headers={server.WINDOW_HEADER: ""}))
+        self.assertEqual(403, self.page_request(headers={"Sec-Fetch-Site": "cross-site"}))
+        self.assertEqual(403, self.page_request(headers={"Sec-Fetch-Site": "same-site"}))
+        self.assertEqual(403, self.page_request("/api/doctor", method="POST", body={},
+                                                headers={"Origin": "http://127.0.0.1:1"}))
+        self.assertEqual(403, self.request("OPTIONS", "/api/overview", key=None)[0])
+        self.assertEqual(403, self.page_request(headers={"Host": "attacker.test"}))
 
-    def test_an_out_of_date_key_falls_back_to_the_cookie(self) -> None:
-        status = self.request("GET", "/api/overview", key="old-launch-key", headers={
-            "Cookie": f"{server.COOKIE}={SECRET}", server.WINDOW_HEADER: "tab-1"})[0]
-        self.assertEqual(200, status)
 
-    def test_the_browser_secret_is_kept_private_and_stays_the_same(self) -> None:
-        first = app_module.browser_secret()
-        self.assertGreaterEqual(len(first), 32)
-        self.assertEqual(first, app_module.browser_secret())
-        self.assertNotEqual(first, KEY)
+class RelayAnswerTests(AppTestCase):
+    def test_reads_are_answered_as_the_page_gets_them_and_changes_are_refused(self) -> None:
+        from knowitall2.app import relay
+
+        status, body = relay.answer("/api/ping")
+        self.assertEqual((200, True), (status, body["ok"]))
+        status, body = relay.answer("/api/memories?q=nothing")
+        self.assertEqual((200, 0), (status, body["total"]))
+        self.assertEqual(404, relay.answer("/api/memories/k-missing")[0])
+        self.assertEqual(400, relay.answer("/api/memories?kind=nonsense")[0])
+        self.assertEqual(404, relay.answer("/api/doctor")[0])          # a change, even asked as a read
+        self.assertEqual(404, relay.answer("/api/learning/run")[0])
+        self.assertEqual(404, relay.answer("/admin/api/state")[0])
 
 
 class LifetimeTests(AppTestCase):
@@ -161,9 +159,8 @@ class LifetimeTests(AppTestCase):
         self.assertEqual(404, self.request("POST", "/api/bye", body={})[0])
 
     def test_only_the_launch_key_stops_the_server(self) -> None:
-        status = self.request("POST", "/api/stop", body={}, key=None, headers={
-            "Cookie": f"{server.COOKIE}={SECRET}", server.WINDOW_HEADER: "tab-1"})[0]
-        self.assertEqual(401, status)
+        status = self.request("POST", "/api/stop", body={}, key=None, headers={server.WINDOW_HEADER: "tab-1"})[0]
+        self.assertEqual(401, status)   # the page itself cannot stop it
         self.assertTrue(self.thread.is_alive())
         self.assertEqual(200, self.request("POST", "/api/stop", body={})[0])
         self.thread.join(timeout=5)
@@ -201,7 +198,7 @@ class LifetimeTests(AppTestCase):
                 mock.patch.object(app_module, "_finish_shortcut"):
             self.assertEqual(0, app_module.run())
             self.assertEqual(0, app_module.run(background=True))
-        opened.assert_called_once_with(f"http://127.0.0.1:{self.server.port}/#key={KEY}")
+        opened.assert_called_once_with(f"http://127.0.0.1:{self.server.port}/")
         self.assertTrue(self.thread.is_alive())
 
     def test_a_newer_version_replaces_a_running_server(self) -> None:
@@ -223,24 +220,37 @@ class LifetimeTests(AppTestCase):
     def test_an_update_restarts_a_running_server_of_another_version(self) -> None:
         from knowitall2.app import shortcut
 
-        self.assertIsNone(app_module.refresh_after_update())  # nothing runs: nothing starts
+        self.assertIsNone(app_module.ensure_running())  # nothing runs and no sign-in entry: nothing starts
         app_module.instance_path().parent.mkdir(parents=True, exist_ok=True)
         app_module.instance_path().write_text(json.dumps({"port": self.server.port, "key": KEY}), encoding="utf-8")
         with mock.patch.object(app_module.subprocess, "Popen") as popen:
-            self.assertIsNone(app_module.refresh_after_update())  # the same version keeps running
+            self.assertIsNone(app_module.ensure_running())  # the same version keeps running
             shortcut.launcher_path().write_text("launcher", encoding="utf-8")
             with mock.patch.object(app_module, "__version__", "99.0.0"):
-                self.assertIn("restarted", app_module.refresh_after_update())
+                self.assertIn("restarted", app_module.ensure_running())
         self.thread.join(timeout=5)
         self.assertFalse(self.thread.is_alive())
         command = popen.call_args.args[0]
         self.assertEqual(command[1:], [str(shortcut.launcher_path()), "--background"])
 
+    def test_setup_starts_the_app_in_the_background_when_none_runs(self) -> None:
+        from knowitall2.app import shortcut
+
+        shortcut.launcher_path().parent.mkdir(parents=True, exist_ok=True)
+        shortcut.launcher_path().write_text("launcher", encoding="utf-8")
+        shortcut.save_state({"start_menu": "created", "startup": "created"})
+        with mock.patch.object(app_module.subprocess, "Popen") as popen:
+            self.assertIn("started the app in the background", app_module.ensure_running())
+            shortcut.save_state({"start_menu": "created", "startup": "removed"})
+            self.assertIsNone(app_module.ensure_running())   # the user removed the sign-in entry
+        popen.assert_called_once()
+        self.assertEqual(popen.call_args.args[0][1:], [str(shortcut.launcher_path()), "--background"])
+
     def test_the_usual_port_is_used_unless_another_program_holds_it(self) -> None:
         made = []
 
         class Fake:
-            def __init__(self, key, *, port, browser_secret):
+            def __init__(self, key, *, port):
                 if port == app_module.DEFAULT_PORT:
                     raise OSError("in use")
                 made.append(port)
