@@ -14,12 +14,12 @@ KnowItAll2 is source-available, not open source. It is a pre-release.
   liable for any damage arising from its use.
 
 Your memories stay on your own computer, or on a KnowItAll2 server you run
-and choose to connect. When you turn learning on, each learning call sends
-redacted session excerpts and may include related stored memories through
-your own Claude Code or Codex account, as described in docs/testing.md.
-"Ask an agent to find these out"
-in the app is different: it runs only when you press it, even with learning
-off, and sends one agent on that account to read a project's files itself,
-so nothing it reads is redacted first. On Claude Code 2.1 or later that
-agent cannot read outside the project folder; on an older Claude Code, or
-on Codex, whose read-only sandbox allows it, it can.
+and choose to connect. When you turn learning on, model requests can include
+redacted session excerpts and related stored memories. They use your own
+Claude Code or Codex account, as described in docs/testing.md.
+"Ask an agent to find these out" in the app runs only when you press it,
+even with learning off. The agent
+reads files directly without KnowItAll2 redacting them first. KnowItAll2
+uses Claude Code's restricted mode when the installed executable advertises
+--restricted. Without that capability, Claude Code can read outside the
+project folder. The Codex read-only sandbox can allow outside reads too.

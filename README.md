@@ -47,14 +47,14 @@ KnowItAll2 keeps working when the server is down.
   - `learn`: ask KnowItAll2 to learn from the current session now, such as
     when a task is finished.
 - A `knowitall2` command with the same operations, plus `stats`, which reports
-  how useful the memory has been, and `move`, which files memories under the
-  project they are about.
+  memory activity and retrieval counts, and `move`, which files memories
+  under the project they are about.
 - The KnowItAll2 app, installed by `setup` in the Start menu or the
   applications menu (or `knowitall2 app`): a local dashboard that opens
   in a browser tab.
   - Home: what KnowItAll2 is, in one sentence; what needs the user; the
     loop of its work today in four stages (agents work, it learns, it
-    remembers, agents get help) that light up as things happen; a live feed
+    remembers, agents look it up) that light up as things happen; a live feed
     in plain sentences; one real memory followed from the chat it came from
     to an agent that was given it; and the last two weeks. Enough for
     someone watching over the user's shoulder to follow; search words,
@@ -108,8 +108,10 @@ KnowItAll2 keeps working when the server is down.
   leave an empty settings section behind, or change the blank lines at the end
   of a file.
 - Project identity from Git, so moved and cloned copies share their memories.
-- Secret screening: KnowItAll2 stores where a credential is kept, never the
-  credential itself.
+- Secret screening: save where credentials are kept. KnowItAll2 screens for
+  recognized secrets when saving memories and redacts recognized secrets
+  from learning excerpts. Keep credentials and confidential material out of
+  what you ask it to remember. See [what leaves your computer](docs/testing.md#what-leaves-your-computer).
 - Learning from Claude Code and Codex session logs:
   - `knowitall2 learn --dry-run` lists sessions and planned calls.
     `knowitall2 learn --show <session>` displays the redacted session

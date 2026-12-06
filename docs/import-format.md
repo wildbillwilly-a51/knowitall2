@@ -33,8 +33,9 @@ JSON Lines in UTF-8: one JSON object per line, blank lines ignored.
 
 ## Behavior
 
-- Every line passes the same checks as `remember`. A line with a secret, tool
-  markup, or a rule without the user's words is rejected; the rest continue.
+- Every line passes the same checks as `remember`. The importer rejects a
+  line when it recognizes a secret, detects tool markup, or finds a rule
+  without the user's words. It continues processing the remaining lines.
 - A line whose text is already stored in the same scope confirms that memory
   instead of adding a copy, so importing the same file twice is harmless.
 - `--dry-run` runs the whole import and rolls it back, reporting each line's

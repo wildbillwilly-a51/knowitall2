@@ -62,7 +62,9 @@ agents you choose. Afterwards:
   your computer and your existing account. A learning request can include
   redacted excerpts from active or finished sessions and relevant memories
   already stored. Excerpts can contain messages, replies, commands and their
-  output. KnowItAll2 screens for passwords, tokens and keys before sending.
+  output. KnowItAll2 screens memories for recognized secrets and redacts
+  recognized secrets from learning excerpts. Screening can miss sensitive
+  details and unfamiliar credential formats.
   - `knowitall2 learn --dry-run` lists sessions and planned calls. Use the
     [terminal command format](#running-commands-in-a-terminal) below.
   - `knowitall2 learn --show <session>` displays the redacted session excerpts.
@@ -71,15 +73,30 @@ agents you choose. Afterwards:
   runs only when you press it, and also while learning is off. It starts one
   agent on the same engine and account in the system's project folder, and
   that agent reads the files itself, so nothing it reads is redacted first.
-  It changes nothing and is asked to stay in that folder. On Claude Code
-  2.1 or later it cannot read outside that folder (restricted mode); on an
-  older Claude Code, or on Codex, whose read-only sandbox lets it read
-  files anywhere on the computer, it can. What it finds is kept as
-  unverified.
-- Learning from your work (after a commit, at a session's end, or when you ask)
-  happens right away, with no daily limit. Background learning (sessions
-  that went quiet, catching up) uses at most 10 calls per run and 100 per day
-  by default, counting the calls your work used.
+  It changes nothing and is asked to stay in that folder. KnowItAll2 uses
+  Claude Code's restricted mode when the installed executable advertises
+  `--restricted`. Without that capability, Claude Code can read outside the
+  project. The Codex read-only sandbox can allow reads outside it too. What
+  the agent finds is kept as unverified.
+
+## Learning allowances
+
+These defaults apply on each computer. Usage limits on your Claude Code or
+Codex account apply independently.
+
+| Activity | Default allowance |
+| --- | --- |
+| Background learning from quiet sessions and ordinary catch-up | 10 calls per run, 100 per rolling 24 hours |
+| Background memory maintenance | 8 calls per rolling 24 hours |
+| Background cataloging | 2 calls per rolling 24 hours |
+| Background command-related upkeep | 2 calls per rolling 24 hours |
+| Maintenance reserve | Off until configured |
+
+Learning triggered by your work, such as a commit, a Claude Code session
+ending, or an explicit request to learn, runs outside the background
+allowance. By default, KnowItAll2 prefers the engine that ran the session.
+It can use the other engine if the preferred one is unavailable, signed out,
+or paused by a provider usage limit. A session waits if neither can run.
 
 ## What to try
 

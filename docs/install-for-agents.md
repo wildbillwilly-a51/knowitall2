@@ -18,8 +18,8 @@ clone is required for the updater.
   agent's global instructions (Claude Code's `CLAUDE.md`, Codex's
   `AGENTS.md`) that tells agents to read the briefing and look things up
   first. It keeps everything else in those files, with their line endings
-  and indentation, never writes into the user's projects, and never stores
-  secrets. Setup may write a short list in Claude Code's settings one item
+  and indentation, and never writes into the user's projects. Setup may
+  write a short list in Claude Code's settings one item
   per line. Uninstalling removes what setup added; it can leave an empty
   settings section behind, remove a settings file that holds nothing else,
   or change the blank lines at the end of a file.
@@ -210,7 +210,9 @@ Tell the user:
   computer; when connected to a server, that folder holds this computer's
   copy of the shared memory, kept in step in the background, so KnowItAll2
   keeps working when the server cannot be reached;
-- that KnowItAll2 never stores secrets, only where they are kept;
+- to save credential locations and keep credential values out of memories
+  and shared logs. KnowItAll2 screens for recognized secrets. See
+  [what leaves your computer](testing.md#what-leaves-your-computer);
 - that it can also learn from Claude Code and Codex sessions in the
   background. This is off until the user agrees. Learning can send redacted
   excerpts from active or finished sessions and related stored memories to a
