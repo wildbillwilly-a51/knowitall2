@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.14.1 (2026-12-06)
+
+The computers and the server both change, as in 0.14.0.
+
+- **0.14.0 together with 0.13.5.** 0.14.0 was built alongside 0.13.5 and
+  left out its two fixes (usage limits known by what they say, and an app
+  left open through an update asking to be reopened). 0.14.1 has both, with
+  everything in 0.14.0. Update to 0.14.1 rather than 0.14.0.
+
 ## 0.14.0 (2026-12-06)
 
 The computers and the server both change. Update the server to see the
@@ -23,6 +32,27 @@ computers on its dashboard; a computer works with an older server as before.
   while it syncs or its app runs. The dashboard also shows the shared
   memory (What it knows, each system and memory); it only reads, so changes
   are still made in a computer's app.
+
+## 0.13.5 (2026-12-06)
+
+Only the computers change; the server stays as it is.
+
+- **A usage limit is known by what it says, not its name.** Claude's newer
+  message, "You've hit your 5-hour limit · resets 3am", matched none of the
+  names KnowItAll2 knew ("usage limit", "session limit", "weekly limit"), so
+  each learning call was taken as a failed chat: Claude was never paused and
+  its chats did not move to Codex, and the app counted a problem. Now a
+  message that says a limit was hit or reached, or that a limit resets, is
+  read as a usage limit for Claude and Codex alike: that engine waits until
+  the reset and the other one takes its chats. A limit of the chat itself (a
+  context or token limit) still counts against the chat, since waiting would
+  not change it.
+- **An app left open through an update asks to be reopened.** A window
+  opened before an update judged the new agent settings with its old code
+  and said both agents were "not fully connected". The app now notes the
+  version set up when it started; when another is installed, it says
+  "KnowItAll2 was updated to … while this window was open" with how to
+  reopen it, and leaves the agents unchecked until then.
 
 ## 0.13.4 (2026-12-05)
 
