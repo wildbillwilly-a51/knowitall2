@@ -835,14 +835,17 @@ class UpkeepShareTests(CommandTestCase):
             yield True
 
         settings = LearnerSettings(enabled=True, max_calls_per_run=10, max_calls_per_day=60)
+        # A named fake engine keeps upkeep independent of agent installations on the test machine.
+        primary = SimpleNamespace(name="claude-cli")
         with mock.patch.multiple(command, learn=learn, maintain=step("maintenance"), run_catalog=step("catalog"),
                                  tag_waiting_commands=step("commands"), write_waiting_rules=step("rules"),
+                                 build_engine=mock.Mock(return_value=None),
                                  maintenance_turn=ours,
                                  renew_maintenance_turn=lambda: True, share_quietly=lambda store: None,
                                  record_learning_run=lambda *a, **k: None, session_logs=lambda: [],
                                  learn_requests=lambda *a, **k: SimpleNamespace(blocked=None, saved=[], engines={})), \
                 mock.patch("sys.stdout"):
-            command._learn_once(settings, object(), sweep=True)
+            command._learn_once(settings, primary, sweep=True)
         # Tool rules follow the tagging, from the same allowance for commands (2 a day), one call a run.
         self.assertEqual({"learning": 10, "maintenance": 8, "catalog": 2, "commands": 1, "rules": 1}, seen)
 
