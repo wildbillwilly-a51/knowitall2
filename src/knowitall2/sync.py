@@ -178,7 +178,7 @@ def screen_row(table: SyncedTable, row: dict[str, Any], existing: dict[str, Any]
             continue
         if column in table.json_columns:
             # Element by element: a list that keeps an old tag while losing another (closing a question takes off
-            # "disputed") is a cleanup, and the tag it keeps was there before (Codex's review of step A).
+            # "disputed") is a cleanup, and the tag it keeps was there before.
             before = _decoded_list(existing.get(column)) if existing is not None else []
             content.extend(item for item in _decoded_list(row[column]) if item not in before)
         else:
@@ -331,7 +331,7 @@ def note_seen(connection: sqlite3.Connection, name: str, key: str, seq: int, tok
     versions it was built on, newest first. ``sent``: the version is one sent from here and taken by the server,
     built on the versions it was sent with (in this history, or kept from the one before a restore). Otherwise it
     is the server's own (fetched, or kept over the one sent): it follows only what this computer saw of the row in
-    this same history, never the versions of a copy that lost to it (Codex's fourth review). ``deleted``: the
+    this same history, never the versions of a copy that lost to it. ``deleted``: the
     version deleted the row, which a delete sent again after a restore passes over to the version it ended. A
     number lower than the one kept changes nothing."""
 
@@ -349,11 +349,11 @@ def note_seen(connection: sqlite3.Connection, name: str, key: str, seq: int, tok
             earlier = []
         if deleted and not sent:
             # A delete fetched from the server ended a version this computer may never have seen (another
-            # computer's later edit): it proves nothing about the versions seen before (fresh Codex review).
+            # computer's later edit): it proves nothing about the versions seen before.
             earlier = []
         elif found is None:
             # Not seen in this history yet: a version sent again after a restore descends from the versions it
-            # was sent with, so a second restore of the same backup can still find its base (Codex's third review).
+            # was sent with, so a second restore of the same backup can still find its base.
             # A version fetched keeps them only when it is the very version they start with (the server already
             # held what was sent); any other is the server's own, and never takes a losing copy's versions.
             replay = connection.execute("SELECT lineage FROM sync_replay WHERE tbl = ? AND key = ?",
@@ -401,7 +401,7 @@ def move_cursor(store: Store, value: int) -> None:
 def history_uncovered(store: Store) -> bool:
     """Whether this computer moved on in the server's history without its witness: the cursor is not the one the
     witness covers, or a row is based on a change after it. Only an older version here does that (it syncs without
-    history), and what it fetched or sent may be on a history since put back (F-11, Codex review)."""
+    history), and what it fetched or sent may be on a history since put back."""
 
     kept = history(store)
     if kept is None:
@@ -524,8 +524,7 @@ def apply_pulled(store: Store, changes: Sequence[dict[str, Any]], *, cursor: int
                     row = {name: value for name, value in row.items() if name in table.columns}
                 row = check_row(table, key, row, existing=current)
                 # A secret in a reason or finding that reached the server before it screened them (an older
-                # version) is redacted here too, and the cleaned row sent back, so every copy loses it (Codex's
-                # review of step A). Memory text is left as it came: the store refuses new secrets, not old ones.
+                # version) is redacted here too, and the cleaned row sent back, so every copy loses it. Memory text is left as it came: the store refuses new secrets, not old ones.
                 if redact_prose(table, row, current) and store.get_meta(TRACK_KEY) is not None:
                     redacted.append((table.name, key))
                 write_row(connection, table, row)
@@ -902,7 +901,7 @@ def send_everything_again(store: Store, *, forget_before: str | None = None) -> 
         start = latest_change(store)
         # The server's versions each row here is built on go with it (``sync_replay``): the server honours the
         # newest one it still has, so a change it had accepted on a version it still holds keeps its place, such
-        # as an agent bringing back a memory that had run out (Codex's second review of F-11).
+        # as an agent bringing back a memory that had run out.
         connection.execute("INSERT OR REPLACE INTO sync_replay (tbl, key, lineage) "
                            "SELECT tbl, key, lineage FROM sync_seen WHERE lineage IS NOT NULL")
         # A deleted row (only receipts are deleted) is sent again as a delete, on the version it ended.
@@ -1055,7 +1054,7 @@ def _operation_id(connection: sqlite3.Connection, prefix: str, table: SyncedTabl
 def drop_met_after(store: Store, operations: Sequence[dict[str, Any]]) -> None:
     """Take ``after`` off an operation whose replacement wait is met (or gone) now that the waits were weighed
     (``unmet_dependencies``): the server already holds what it waited for, and a later, unrelated change of the
-    replacement must not be named in its place (Codex's third review of F-11)."""
+    replacement must not be named in its place."""
 
     connection = store.connection
     records = SYNCED_TABLES["records"]
@@ -1087,7 +1086,7 @@ def _replacements_after_theirs(connection: sqlite3.Connection, prefix: str,
             operation["successor_content"] = json.loads(noted[0])
         # Only the replacement's change the retirement was made against (its edge, noted then) is waited for on
         # the server; a later edit of the replacement is not, so losing that edit to a newer one elsewhere does
-        # not refuse the retirement (Codex check, 2026-12-05).
+        # not refuse the retirement.
         waited = connection.execute(
             "SELECT 1 FROM change_after WHERE tbl = 'records' AND key = ? AND seq <= ? AND dep_tbl = 'records' "
             "AND dep_key = ? AND kind = 'replacement' AND met IN (0, 2)", (operation["key"], operation["through"], successor)
@@ -1172,7 +1171,7 @@ def settle_turn_writes(store: Store, operation: dict[str, Any], outcome: str,
     or what was sent no longer said what the turn wrote), or refused (set aside here). Kept for every change
     (``change_settled``, what a change waiting for it reads) and for a maintenance turn's (``turn_writes``).
     ``kept``: the version the server holds, when its answer gives it (a copy folded into the same memory saved
-    elsewhere is held as replaced), which is what counts over the version sent (Codex check, 2026-12-05)."""
+    elsewhere is held as replaced), which is what counts over the version sent."""
 
     through = operation.get("through")
     if not isinstance(through, int):
@@ -1217,7 +1216,7 @@ def settle_turn_writes(store: Store, operation: dict[str, Any], outcome: str,
     else:
         # Settled: its waits stay, met, while it could be sent again after the server's history is put back
         # (``send_everything_again`` makes them waited for again; ``forget_settled`` lets them go with the
-        # settlement), so a receipt replayed then still waits for its edit (Codex's third review of F-11).
+        # settlement), so a receipt replayed then still waits for its edit.
         connection.execute("UPDATE change_after SET met = 1 WHERE tbl = ? AND key = ? AND seq <= ?",
                            (operation["table"], operation["key"], through))
 
@@ -1246,8 +1245,7 @@ def forget_settled(store: Store, *, before: str) -> None:
 def _wait_again(store: Store, item: dict[str, Any], seq: int, renewed: dict[tuple[str, str], int]) -> None:
     """The set-aside row ``item``, sent again as change ``seq``, waits again for every prerequisite it had
     (``waits``): the exact change and what it said, or, for a row sent again in the same retry (``renewed``),
-    its new change; a later edit of a prerequisite the server accepted is no stand-in (Codex release-candidate
-    review). An entry from before kept only the row it waits for: its latest change the server did not take."""
+    its new change; a later edit of a prerequisite the server accepted is no stand-in. An entry from before kept only the row it waits for: its latest change the server did not take."""
 
     connection = store.connection
     waits = item.get("waits")
@@ -1289,7 +1287,7 @@ def unmet_dependencies(store: Store, operations: Sequence[dict[str, Any]]
         for seq, dep_tbl, dep_key, dep_seq, dep_material, kind, reopened in waits:
             if kind == "replacement" and not (row.get("status") == "superseded" and row.get("superseded_by") == dep_key):
                 # Its version no longer is replaced by that memory (brought back, or replaced by another): the
-                # wait belonged to the version that made it (Codex's second review of F-11).
+                # wait belonged to the version that made it.
                 connection.execute("DELETE FROM change_after WHERE tbl = ? AND key = ? AND seq = ? AND dep_tbl = ? "
                                    "AND dep_key = ?", (operation["table"], operation["key"], seq, dep_tbl, dep_key))
                 continue
@@ -1309,7 +1307,7 @@ def unmet_dependencies(store: Store, operations: Sequence[dict[str, Any]]
             elif found is not None and kind == "replacement" and _content(dep_material) is not None:
                 # A memory replaced by it needs what it said there in use, however the server holds it (folded
                 # into the same memory saved elsewhere, a newer version saying the same): met when a version the
-                # server took or kept says it; the server checks the chain (Codex check, 2026-12-05).
+                # server took or kept says it; the server checks the chain.
                 met = any(outcome != "refused" and _content(material) == _content(dep_material)
                           for outcome, material in settled)
                 found = ("accepted", None) if met else (found[0] if found[0] != "accepted" else "overridden", None)
@@ -1342,7 +1340,7 @@ def unmet_dependencies(store: Store, operations: Sequence[dict[str, Any]]
                 break
         if verdict and verdict[0] == "blocked":
             # Every prerequisite not yet met goes with it, each the exact change and what it said, so a retry of
-            # any one of them never lets it go while another is still unmet (Codex release-candidate review).
+            # any one of them never lets it go while another is still unmet.
             remaining = [list(row) for row in connection.execute(
                 "SELECT dep_tbl, dep_key, dep_seq, dep_material, kind FROM change_after WHERE tbl = ? AND key = ? "
                 "AND seq <= ?", (operation["table"], operation["key"], through))]

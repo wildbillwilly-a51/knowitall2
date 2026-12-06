@@ -89,7 +89,7 @@ class EvidenceTests(ReviewTestCase):
                                                  self.store.get(second.id).status))
 
     def test_settling_for_a_newer_memory_never_drops_the_other_details_of_the_older(self) -> None:
-        # Codex review of the pilot, 2026-12-02: the newer memory corrects one detail of a memory that says more.
+        # The newer memory corrects one detail of a memory that says more.
         older = self.save("The NAS SMB service listens on port 1445 and its recovery page is /status.",
                           source="observed")
         newer = self.save("The NAS SMB service listens on port 445.", source="observed")
@@ -106,7 +106,7 @@ class EvidenceTests(ReviewTestCase):
         self.assertEqual("active", self.store.get(older.id).status)
 
     def test_a_week_without_an_answer_never_drops_what_only_the_older_memory_says(self) -> None:
-        # Codex review of the correction gate, 2026-12-02: worded on its own, the newer observation would replace
+        # Worded on its own, the newer observation would replace
         # the older after a week with no one looking, and the encryption fact would be gone.
         older = self.save("The service listens on port 1445 and encrypts backups.", source="observed")
         newer = self.save("The service listens on port 445.", source="observed")
@@ -120,7 +120,7 @@ class EvidenceTests(ReviewTestCase):
         self.assertEqual(("active", "active"), (self.store.get(older.id).status, self.store.get(newer.id).status))
 
     def test_an_incomplete_correction_of_what_the_user_said_about_a_system_is_the_agents_to_finish(self) -> None:
-        # Codex review of this gate: it was handed to the user as "the user's own words", though the agent may
+        # It was handed to the user as "the user's own words", though the agent may
         # correct a system fact the user stated, with the whole statement.
         older = self.save("The NAS SMB service listens on port 1445 and its recovery page is /status.",
                           source="user")
@@ -138,7 +138,7 @@ class EvidenceTests(ReviewTestCase):
         self.assertEqual(older.id, whole.replaced.id)
 
     def test_keeping_the_older_memory_never_drops_what_only_the_newer_says(self) -> None:
-        # Codex design review, 2026-12-02: "keep mine" retired the newer memory whole, with the claims only it had.
+        # "keep mine" retired the newer memory whole, with the claims only it had.
         older = self.save("The NAS SMB service listens on port 1445.", source="observed")
         newer = self.save("The NAS SMB service listens on port 445 and its recovery page is /status.",
                           source="observed")
@@ -220,7 +220,7 @@ class EvidenceTests(ReviewTestCase):
         self.assertEqual([], review.in_progress(self.store))
 
     def test_two_guesses_no_one_checked_stay_unresolved_and_hold_their_memories(self) -> None:
-        # Codex review 2026-11-15: choosing the newer of two guesses is a coin toss, not a check; nor is a fact
+        # Choosing the newer of two guesses is a coin toss, not a check; nor is a fact
         # about a system the user's to judge.
         older, newer, question, task = self.disagree(older_source="inferred", newer_source="inferred")
         counts = review.expire_tasks(self.memory, now=review._parse("2026-10-10T00:00:00Z"))
@@ -246,7 +246,7 @@ class EvidenceTests(ReviewTestCase):
         self.assertEqual(("active", "active"), (self.store.get(older.id).status, self.store.get(newer.id).status))
 
     def test_an_agent_that_could_not_tell_stops_the_evidence_ranking_too(self) -> None:
-        # Codex review 2026-11-15: observed against a guess was still settled by rank after an agent said it
+        # Observed against a guess was still settled by rank after an agent said it
         # could not tell.
         older, newer, question, task = self.disagree(older_source="observed", newer_source="inferred")
         review.settle_task(Memory(self.store, agent="codex", clock=self.clock), task, choice="keep_mine",
@@ -641,7 +641,7 @@ class NoticeTests(ReviewTestCase):
                       review.list_questions(self.memory, chat_project=None, in_chat=True))
 
     def test_a_conflict_lists_both_memories_whole(self) -> None:
-        # Codex implementation review, 2026-12-02: the command line and the chat showed a short summary of each.
+        # The command line and the chat showed a short summary of each.
         tail = " It also keeps 14 nightly snapshots, mirrors them to the offsite bucket, and alerts on failure."
         stated = self.save("The build server is build01 and it builds every branch on push." + tail * 3,
                            source="user")

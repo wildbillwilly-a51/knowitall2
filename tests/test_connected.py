@@ -381,7 +381,7 @@ class ReplacementTransitionTests(TwoComputers):
         self.assertEqual(("superseded", "superseded", "active"), tuple(map(self.on_server, (first, second, third))))
 
     def test_a_memory_replaced_by_one_whose_update_was_refused_stays_in_use(self) -> None:
-        # Codex's design review: the replacement existed on the server, but the update it was replaced for did not.
+        # The replacement existed on the server, but the update it was replaced for did not.
         self.connect("a")
         with self.on("a") as store:
             old = self.remember(store, "The build server is build-1.")
@@ -449,7 +449,7 @@ class TurnWritesTests(TwoComputers):
 
 
 class DependencyTests(TwoComputers):
-    """Codex's review of F8/F5 (2026-12-05): what a change waits for holds across batches, retries and turns."""
+    """What a change waits for holds across batches, retries and turns."""
 
     def test_a_retirement_waits_for_its_replacements_change_and_is_set_aside_when_it_was_overridden(self) -> None:
         self.connect("a")
@@ -502,7 +502,7 @@ class DependencyTests(TwoComputers):
                 app_store.close()
 
     def test_a_receipt_written_with_a_turns_change_undone_here_does_not_reach_the_server(self) -> None:
-        # Codex's final review of F8/F5: the turn's write counted overridden but its receipt went as accepted.
+        # The turn's write counted overridden but its receipt went as accepted.
         self.connect("a")
         with mock.patch.dict(os.environ, {"KNOWITALL2_HOME": str(self.root / "a")}):
             turn_store, app_store = Store.open(database_path()), Store.open(database_path())
@@ -554,7 +554,7 @@ class DependencyTests(TwoComputers):
         self.assertEqual(["k-needed", "k-second"], left)
 
     def test_a_receipt_set_aside_stays_aside_when_a_later_edit_of_its_memory_is_accepted(self) -> None:
-        # Codex's release-candidate review: the tag edit's acceptance let the receipt go though the retirement it
+        # The tag edit's acceptance let the receipt go though the retirement it
         # was written with never reached the server.
         self.connect("a")
         self.connect("b")
@@ -588,7 +588,7 @@ class DependencyTests(TwoComputers):
         self.assertEqual("active", self.on_server(old))
 
     def test_a_retirement_waits_for_what_its_replacement_said_not_a_later_version(self) -> None:
-        # Codex's release-candidate review: the replacement changed again before the sync, so the server got
+        # The replacement changed again before the sync, so the server got
         # another version of it than the one the memory was retired into.
         self.connect("a")
         with self.on("a") as store:
@@ -611,7 +611,7 @@ class DependencyTests(TwoComputers):
         self.assertEqual("active", self.on_server(old))
 
     def test_a_receipt_waits_for_every_change_it_was_written_with_through_a_retry(self) -> None:
-        # Codex's release-candidate review: the receipt kept only its first unmet prerequisite.
+        # The receipt kept only its first unmet prerequisite.
         self.connect("a")
         real = exchange.screen_row
 
@@ -649,7 +649,7 @@ class DependencyTests(TwoComputers):
             server.close()
 
     def test_a_prerequisite_folded_into_another_computers_copy_does_not_count_as_taken(self) -> None:
-        # Codex's check of 06882b3: retried, the new memory arrived as a copy of one another computer saved, and the
+        # Retried, the new memory arrived as a copy of one another computer saved, and the
         # server keeps it as replaced; the version it holds is not the one the receipt waited for.
         self.connect("a")
         self.connect("b")
@@ -689,7 +689,7 @@ class DependencyTests(TwoComputers):
             server.close()
 
     def test_a_correction_folded_into_the_same_correction_from_elsewhere_still_retires_the_old_one(self) -> None:
-        # Codex's check of 78d2865: the server folds B into another computer's identical C; A -> B -> C is valid,
+        # The server folds B into another computer's identical C; A -> B -> C is valid,
         # and A must still be retired.
         self.connect("a")
         self.connect("b")
@@ -707,7 +707,7 @@ class DependencyTests(TwoComputers):
         self.assertEqual(("superseded", "superseded"), (self.on_server(old), self.on_server(new)))
 
     def test_a_turns_replacement_folded_elsewhere_still_retires_and_its_receipt_stays_aside(self) -> None:
-        # Codex's check of e92992a: in a maintenance turn the fold marked the turn's write overridden and dropped
+        # In a maintenance turn the fold marked the turn's write overridden and dropped
         # what the server holds, so the retirement was set aside too.
         self.connect("a")
         self.connect("b")
@@ -730,7 +730,7 @@ class DependencyTests(TwoComputers):
         self.assertEqual(("superseded", "superseded"), (self.on_server(old), self.on_server(new)))
 
     def test_a_retirement_does_not_wait_on_the_server_for_a_later_edit_of_its_replacement(self) -> None:
-        # Codex's check of 23a93c6: the retirement was made when the replacement had no change to send; a tag edit
+        # The retirement was made when the replacement had no change to send; a tag edit
         # of the replacement queued after it lost to a newer one elsewhere, and the server refused the retirement.
         self.connect("a")
         self.connect("b")
@@ -753,7 +753,7 @@ class DependencyTests(TwoComputers):
         self.assertEqual("superseded", self.on_server(old))
 
     def test_a_store_from_an_earlier_build_gets_the_current_bookkeeping(self) -> None:
-        # Codex's check of e92992a: a store made by an earlier build of this release has the tables without their
+        # A store made by an earlier build of this release has the tables without their
         # newer columns, and the old triggers, which CREATE ... IF NOT EXISTS leaves in place.
         from knowitall2 import store as store_module
 
@@ -809,7 +809,7 @@ class DependencyTests(TwoComputers):
             store.close()
 
     def test_a_receipt_goes_once_both_its_changes_were_taken_in_either_retry_order(self) -> None:
-        # Codex's final release-candidate review: retrying the second prerequisite first left the receipt reading
+        # Retrying the second prerequisite first left the receipt reading
         # that one's first refusal after both had reached the server.
         self.connect("a")
         real = exchange.screen_row
@@ -1133,7 +1133,7 @@ class SyncingTests(TwoComputers):
                     self.assertFalse(connected.renew_maintenance_turn())
 
     def test_a_turn_that_ran_out_and_was_taken_meanwhile_is_not_renewed(self) -> None:
-        # Codex design review, 2026-12-02: renewing quietly began a new turn after another computer's whole turn.
+        # Renewing quietly began a new turn after another computer's whole turn.
         from datetime import datetime, timedelta, timezone
 
         from knowitall2.server import iso
@@ -1155,7 +1155,7 @@ class SyncingTests(TwoComputers):
                 self.assertTrue(again.renew())
 
     def test_a_turn_that_may_have_changed_the_memory_is_let_go_only_once_that_was_sent(self) -> None:
-        # Codex implementation review, 2026-12-02: an error after maintenance changed the memory (its state not
+        # An error after maintenance changed the memory (its state not
         # saved, say) let the turn go before the changes reached the server.
         with mock.patch.dict(os.environ, {"KNOWITALL2_HOME": str(self.root / "a")}):
             with self.assertRaises(RuntimeError):
@@ -1388,7 +1388,7 @@ class NudgeTests(TwoComputers):
 
 class DeletedReviewTests(TwoComputers):
     def test_a_computer_that_missed_a_delete_drops_its_version_and_can_make_the_row_again(self) -> None:
-        # Codex design review, 2026-12-02: its version came from before the delete and must not bring it back.
+        # Its version came from before the delete and must not bring it back.
         key = "maintenance-failed:member:k-1:v"
         self.connect("a")
         self.connect("b")
@@ -1424,7 +1424,7 @@ class DeletedReviewTests(TwoComputers):
 
 class LostReplyTests(TwoComputers):
     def test_a_refusal_whose_reply_was_lost_deletes_the_row_when_sent_again(self) -> None:
-        # Codex implementation review, 2026-12-02: the push alone (no pull) applies the delete, the server's
+        # The push alone (no pull) applies the delete, the server's
         # number for it, and the acknowledgement together.
         key = "maintenance-failed:member:k-1:v"
         self.connect("a")

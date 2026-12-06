@@ -3,8 +3,8 @@
 You are a coding agent, such as Codex or Claude Code, and the user has asked you
 to install KnowItAll2. Follow these steps in order.
 
-This pre-release version runs from a clone of the repository. A packaged
-install arrives with the first release.
+This pre-release version runs from a Git clone of the repository. The
+clone is required for the updater.
 
 ## Rules
 
@@ -154,8 +154,8 @@ with step 4 in the new session.
 
 Codex runs a hook only after the user trusts it. After setting up Codex, tell
 the user to start Codex, run `/hooks`, and trust the KnowItAll2 SessionStart,
-Stop, and UserPromptSubmit hooks once. Until then, Codex sessions still reach
-KnowItAll2 through its tools, but do not get the automatic briefing, learning
+Stop, UserPromptSubmit, and PostToolUse hooks once. Until then, Codex sessions
+still reach KnowItAll2 through its tools, but do not get the automatic briefing, learning
 after a commit, the messages about what was learned, or what is new since a
 chat started.
 
@@ -211,12 +211,12 @@ Tell the user:
   copy of the shared memory, kept in step in the background, so KnowItAll2
   keeps working when the server cannot be reached;
 - that KnowItAll2 never stores secrets, only where they are kept;
-- that it can also learn from finished Claude Code and Codex sessions in the
-  background. This is off until the user agrees, because each learning call
-  sends a redacted session excerpt to a model through the Claude Code or Codex
-  engine on this computer, on the user's existing login. `learn --dry-run`
-  shows what would be sent, and `learn --enable` turns it on with whichever
-  engine is installed (`--backend claude-cli` or `--backend codex-cli`
+- that it can also learn from Claude Code and Codex sessions in the
+  background. This is off until the user agrees. Learning can send redacted
+  excerpts from active or finished sessions and related stored memories to a
+  model through Claude Code or Codex on the user's existing login.
+  `learn --dry-run` lists sessions and planned calls, and `learn --enable` turns
+  it on with whichever engine is installed (`--backend claude-cli` or `--backend codex-cli`
   chooses). Ask the user; do not enable it on their behalf.
 - where to find the KnowItAll2 app, as setup reported it: in the Start menu
   or the applications menu, or on the desktop. It opens in a browser tab at
@@ -302,6 +302,6 @@ already set up (with `--send-memories` or `--replace-memories` when setup
 asks), and `knowitall2 server disconnect` keeps memory on this computer only
 again, keeping its copy.
 
-Uninstalling keeps the user's memories. To remove everything, including the
-memories and the app, delete the `.knowitall2` folder in the user's home
-afterwards.
+Uninstalling keeps the user's memories. To erase them too, remove the app
+shortcut as above, then sign out and back in (or restart) so the background
+app has stopped. Delete the `.knowitall2` folder in the user's home.

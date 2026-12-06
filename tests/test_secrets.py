@@ -489,7 +489,7 @@ REFERENCES = [
     "ap3g3-k9w8-tar.17_15_4_160.tar (" + HEX64.upper() + ")",
     "the host's public key " + HEX64,
     "Frigate healthy: FrigatehealthyunchangedSundayStartedAt10:44:41Z",
-    # Codex's review of step A: a repeated placeholder, a row's primary key, a password said to be forgotten.
+    # A repeated placeholder, a row's primary key, a password said to be forgotten.
     "a placeholder such as " + "AB12cd34" * 5 + " goes here",
     "the row's primary key is " + HEX64,
     "the object key " + HEX64 + " names the upload",

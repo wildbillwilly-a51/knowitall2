@@ -1840,7 +1840,7 @@ class Store:
     def open_question_record_ids(self) -> set[str]:
         """The memories an open question is about, which maintenance and corrections leave alone. An unresolved
         disagreement holds its memories too: a merge or a partial correction would replace one with a copy that
-        still disagrees, while the question about the original closed (Codex review 2026-11-15)."""
+        still disagrees, while the question about the original closed."""
 
         ids: set[str] = set()
         for row in self._connection.execute("SELECT record_ids FROM questions WHERE status = 'open'").fetchall():

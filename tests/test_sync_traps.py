@@ -213,7 +213,7 @@ class SyncTrapTests(ConnectedPair):
 
 
 class SecretSyncTests(ConnectedPair):
-    """Secrets that reached a store before the screening (Codex's review of step A)."""
+    """Secrets that reached a store before the screening."""
 
     def test_a_secret_in_a_finding_on_the_server_is_redacted_here_and_sent_back_clean(self) -> None:
         # Written by an older computer, or kept from before the server screened findings.

@@ -325,7 +325,7 @@ def push(store: Store, remote: RemoteClient, columns: dict[str, list[str]]) -> t
             pending = [operation for operation in pending if id(operation) not in set_aside]
         # A change that waits for another (a memory's retirement for its replacement's change, a receipt for the
         # change it was written with): set aside with it when that one was refused or overridden, held back
-        # until it is settled otherwise (Codex review of F8/F5, 2026-12-05).
+        # until it is settled otherwise.
         with store.transaction():
             blocked, held = sync.unmet_dependencies(store, pending)
             for operation, needed, waits in blocked:
@@ -367,7 +367,7 @@ def push(store: Store, remote: RemoteClient, columns: dict[str, list[str]]) -> t
                     and isinstance(operation.get("row"), dict)
                     and not sync.successor_present(store, operation["row"])):
                 # The memory that replaces it is not here either, so it can never be sent: retried, it would
-                # wait at every sync for ever (Codex review of F-11).
+                # wait at every sync for ever.
                 settled.append(operation)
                 refused += 1
                 rejected.append((operation, result.get("reason") or "the memory that replaces it is not on the "
@@ -535,7 +535,7 @@ def sync_now(store: Store, *, agent: str | None = None, remote: RemoteClient | N
                         if not remote.history_enabled:
                             # A server that no longer keeps history (an older version put back) is synced as
                             # before history, with every base kept; its epoch and newest change still show a
-                            # database put back (fresh Codex review of F-11).
+                            # database put back.
                             sync.forget_history(store)
                         if sync.server_went_back(store, hello):
                             sync.send_everything_again(store, forget_before=_days_ago(30))
@@ -661,7 +661,7 @@ class Turn:
 
     ``still_ours`` is asked before each step that calls a model or changes the memory: it renews the turn once
     half of it has passed, and is false once the turn is gone, so a long tidy-up never goes on after another
-    computer may have taken over (Codex design review, 2026-12-02).
+    computer may have taken over.
     """
 
     def __init__(self, granted: bool, *, remote: Any = None, grant: str | None = None, home: Path | None = None,
@@ -671,7 +671,7 @@ class Turn:
         # Kept when the turn ends without its changes confirmed on the server (``working`` without
         # ``published``, or ``hold_until_it_runs_out``), whatever ended it, an error included: the lease then
         # runs out on its own, and this computer's ordinary syncs send them meanwhile, before another computer
-        # can plan (Codex implementation review, 2026-12-02).
+        # can plan.
         self.keep = False
         self.unpublished = False
 

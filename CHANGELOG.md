@@ -5,7 +5,7 @@
 The computers and the server both change. Update the server, then the
 computers; a computer works with an older server as before.
 
-- **Nothing is lost when the server is put back from a backup.** Before,
+- **Clients detect when the server is restored from a backup.** Before,
   a server restored together with its whole volume kept counting from
   where the backup left off, so a computer that had already seen later
   changes could miss new ones, and changes the server had accepted after
@@ -13,13 +13,13 @@ computers; a computer works with an older server as before.
   random token, and each computer checks the newest one it saw at every
   sync. When the server's history no longer matches, the computer stops,
   fetches everything again and sends back what it has, each memory on the
-  version it was built on, so the server gets back what it lost without
-  undoing anything changed since.
+  version it was built on when available, so the server can recover
+  missing changes while keeping newer ones.
 - After the update, each computer sends everything once at its first sync
   with the new server. This is expected.
 - Computers on an older version keep syncing as before but are not
-  protected until they are updated. Design, rules and limits are in
-  `docs/restore-detection.md`.
+  protected until they are updated. See [Restoring a server backup](docs/server.md#putting-a-backup-back)
+  for the requirements and limits.
 - The secret filter no longer mistakes code that computes or looks up a
   value, such as `token = lower(hex(randomblob(16)))` or `token = row[1]`,
   for a written-down secret.
@@ -633,8 +633,7 @@ checks they do not send for.
   original, which stands, no longer provisional (outcome "kept (correction
   would lose details)"; no question, since nothing conflicts). A correction
   that changes exactly the disputed detail replaces the original as before,
-  and one that loses only ordinary words still passes. Review 2026-10-24,
-  F-07b; measured on a store copy in `docs/review-2026-10-24/gate-dry-run.md`.
+  and one that loses only ordinary words still passes.
 - **One gate for every retirement and replacement.** Every path that retires an
   active memory or puts another in its place (the final pass, an agent's settle
   report, maintenance, reconciliation, tool rules, restore, remember's
@@ -654,10 +653,7 @@ checks they do not send for.
   saying it again, and `replaces` with an already-known memory is judged by
   that memory's evidence. A correction may change details but never on weaker
   evidence than what it corrects; an operation the gate does not know is
-  refused. Review 2026-10-24, top action 1 (F-01 to F-05, F-07), with Codex's
-  review of the implementation. `scripts/replay_gate.py` replays a store
-  copy's past retirements and replacements through the gate, read-only, and
-  reports what it would refuse.
+  refused.
 
 ## 0.11.8 (2026-10-18)
 

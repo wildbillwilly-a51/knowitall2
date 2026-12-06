@@ -265,7 +265,7 @@ class StatusTests(MaintenanceTestCase):
 
 
 class TurnTests(StatusTests):
-    """Codex design review, 2026-12-02: maintenance works only while the maintenance turn is this computer's."""
+    """Maintenance works only while the maintenance turn is this computer's."""
 
     def test_a_run_whose_turn_ends_applies_nothing_more_and_marks_nothing_failed(self) -> None:
         from knowitall2.learning.maintenance import _failed_key, member_key
@@ -479,7 +479,7 @@ class GateTests(MaintenanceTestCase):
         self.assertEqual(("2026-09-28T12:00:00Z", ()), (holder.created_at, tuple(holder.tags)))
 
     def test_combined_memories_of_unknown_evidence_time_keep_it_unknown(self) -> None:
-        # Codex's final review of F3: two undated imports combined got the newer one's save date as a confirmation.
+        # Two undated imports combined got the newer one's save date as a confirmation.
         first = self.memory.remember("The NAS nas01 shares media over SMB.", project_path=self.project,
                                      subjects=["NAS"], undated=True).record
         self.clock.value = "2026-09-28T12:00:00Z"

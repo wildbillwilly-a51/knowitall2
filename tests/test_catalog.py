@@ -380,7 +380,7 @@ class QuestionFlowTests(CatalogTestCase):
         self.assertEqual(("KnowItAll2", "use_new"), (event["agent"], event["outcome"]))
 
     def test_the_review_never_settles_for_a_newer_memory_that_drops_what_the_older_says(self) -> None:
-        # Codex review of the correction gate, 2026-12-02: the newer side, worded on its own, does not say what the
+        # The newer side, worded on its own, does not say what the
         # older says besides the point they disagree on, so it goes to an agent, who can say the whole memory.
         older, newer, question = self.conflict(newer_source="observed")
         report = self.run_catalog(FakeEngine(review=[self.decide(question, "use_new", certain=True)]))
@@ -546,7 +546,7 @@ class QuestionFlowTests(CatalogTestCase):
         self.assertEqual("active", self.store.get(wanted.id).status)
 
     def test_a_memory_retired_while_the_model_looks_closes_the_question(self) -> None:
-        # Codex review 2026-11-15: the review kept the memories it read before the call, and an unsure answer then
+        # The review kept the memories it read before the call, and an unsure answer then
         # sent a question that no longer applied on to an agent or the user.
         older, newer, question = self.conflict()
         retire = lambda: self.store.retire(newer.id, reason="maintenance: temporary status", now=self.clock())

@@ -1,4 +1,4 @@
-"""Budget reservations: each budgeted model call is charged durably before it starts (Codex design review, 2026-12-02).
+"""Budget reservations: each budgeted model call is charged durably before it starts.
 
 Budgets count ``LearnerState.calls``, which the learner saves when a run ends: a run stopped midway (a crash, a
 restart, a killed process) lost every charge it had made, and the next run spent the day's allowance again. Now

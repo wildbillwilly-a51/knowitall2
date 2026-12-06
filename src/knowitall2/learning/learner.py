@@ -968,7 +968,7 @@ def _save_candidate(memory: Memory, candidate: dict[str, Any], dossier: Dossier,
             result = save(replaces)
         except CorrectionDropsDetails as refused:
             # It corrects the known memory but drops its other details: both stand, and a question asks which
-            # is right, as for a correction on weaker evidence (Codex review of the pilot, 2026-12-02). Asked
+            # is right, as for a correction on weaker evidence. Asked
             # also when the part was already known, since it still disagrees with the whole.
             replaces, older, dropping = None, refused.older, refused.older
             result = save(None)
@@ -1333,7 +1333,7 @@ def _observed(text: str, evidence: str, dossier: Dossier) -> bool:
     take the place of what the user said about a system and keeps weaker evidence from replacing it.
 
     Two tests, and both must pass: the rule as released before (``_observed_until_0_12_19``), which this one may
-    narrow and never widen (Codex implementation review, 2026-12-04: a widening slipped in twice), and
+    narrow and never widen, and
     ``_shown_by_one_command``. A quote found in what a command printed was enough by itself, with no word of the
     memory needed: a failed ping's first line made "nas01.lan is reachable" observed, and so did an unrelated
     claim beside the quote (review 2026-12-02, F2).
@@ -1378,7 +1378,7 @@ def _shown_by_one_command(text: str, evidence: str, dossier: Dossier) -> bool:
     printed, that command is the one.
 
     A ping shows something only by a reply: its first line also comes when the host never answers, and "Reply
-    from ...: Destination host unreachable" is a router saying it did not (Codex reviews, 2026-12-04). Where a
+    from ...: Destination host unreachable" is a router saying it did not. Where a
     name is, is for ``getent hosts`` to show.
 
     What this checks is words and numbers, not meaning: a number is not checked against the setting it belongs
@@ -1388,11 +1388,9 @@ def _shown_by_one_command(text: str, evidence: str, dossier: Dossier) -> bool:
     details, anchored = _checkable_details(text)
     if not anchored or _DENIES.search(text):
         # That something failed, is missing, or is not so is not what a printed detail shows, as a line that says
-        # so shows no detail: a reply from nas01.lan made "nas01.lan did not answer a ping" observed (Codex
-        # implementation review, 2026-12-04).
+        # so shows no detail: a reply from nas01.lan made "nas01.lan did not answer a ping" observed.
         return False
     # A detail counts whole: a hyphen is part of a host's name, so nas01.lan is not printed in old-nas01.lan
-    # (Codex implementation review, 2026-12-04).
     patterns = {detail: re.compile(r"(?<![\w.-])" + re.escape(detail) + r"(?![\w-]|\.\w)", re.IGNORECASE)
                 for detail in details | _numbers_beside(text, details)}
     calls = dossier.trusted_calls
@@ -1404,7 +1402,7 @@ def _shown_by_one_command(text: str, evidence: str, dossier: Dossier) -> bool:
             printed = [line for line in printed if _PING_REPLY.search(line)]
         on_lines = {item for item, pattern in patterns.items() if any(pattern.search(line) for line in printed)}
         # A number printed is checked, but it is not the detail the output must show: "admin_port: 9443" does not
-        # show what "listen_port 9443" says (Codex implementation review, 2026-12-04).
+        # show what "listen_port 9443" says.
         if on_lines & details and all(item in on_lines or pattern.search(command)
                                       for item, pattern in patterns.items()):
             return True
@@ -1413,7 +1411,7 @@ def _shown_by_one_command(text: str, evidence: str, dossier: Dossier) -> bool:
 
 # A line of a ping's output that is an echo reply: Linux, BSD and BusyBox number it ("64 bytes from 10.1.2.3:
 # icmp_seq=1 ttl=64", BusyBox "seq=0"), Windows gives its size. An ICMP error from a router on the way also starts
-# "36 bytes from 192.0.2.1: Time to live exceeded", with no number (Codex release review, 2026-12-04).
+# "36 bytes from 192.0.2.1: Time to live exceeded", with no number.
 _PING_REPLY = re.compile(r"\bbytes from [^:]+:\s*(?:icmp_[rs]eq|seq)=\d+|^\s*Reply from [^:]+:\s*bytes=\d+",
                          re.IGNORECASE)
 # A number in a memory: a port, a count, a size. One digit says too little to check. One inside a word joined by

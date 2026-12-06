@@ -335,7 +335,7 @@ class BackendChoiceTests(unittest.TestCase):
             self.assertIsNone(adopt_current_model())
             self.assertEqual("luna", load_settings().model)
         # Saved before the mark existed: every install had its former default moved already, so a model other
-        # than today's default was chosen (Codex's review of step A).
+        # than today's default was chosen.
         config = json.loads(config_path().read_text(encoding="utf-8"))
         config["learning"].pop("model_chosen")
         config["learning"].update(backend="claude-cli", model="haiku")

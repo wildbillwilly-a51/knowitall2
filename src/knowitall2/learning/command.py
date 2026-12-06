@@ -168,7 +168,7 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
             reset_reviews(store, state)
         # When connected to a server: learn knowing what other computers already learned.
         share_quietly(store)
-        reconcile_questions(store)   # before learning, which can stop early (Codex review 2026-11-15)
+        reconcile_questions(store)   # before learning, which can stop early
         requested = learn_requests(store, state, settings, extractor, engines=engines)
         if not sweep or requested.blocked:
             if sweep:
@@ -220,7 +220,7 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
         if upkeep_possible or settings.maintenance_calls_per_day:
             # The turn first, then a whole sync, then anything decided from the shared memory: what another
             # computer changed in its turn is here before this one plans, expires a status or reports health
-            # (Codex design review, 2026-12-02). A store that did not sync waits for the next good sync.
+            # A store that did not sync waits for the next good sync.
             with maintenance_turn() as ours:
                 synced = bool(ours) and sync_usable(share_quietly(store))
                 if ours and not synced:
@@ -269,7 +269,7 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
                                     RULE_CALLS_PER_RUN, _upkeep_budget(settings, state, "commands")))
                     # What this turn changed goes to the server while the turn is still this computer's, so the next
                     # holder plans from it. Unconfirmed, the turn is not let go: it runs out on its own while the
-                    # ordinary syncs send it (Codex implementation review, 2026-12-02).
+                    # ordinary syncs send it.
                     _publish_under(ours, still_ours, store, capture)
                 elif not ours:
                     print("Another computer sharing this memory is tidying it up, or the server cannot be "
@@ -422,7 +422,7 @@ def let_provisional_stand() -> None:
 
 def reconcile_questions(store: Store | None = None) -> None:
     """Close the questions whose memories changed, and take back from the user questions only about facts
-    (``review.reconcile``): needs no model, so it runs even when learning cannot (Codex review 2026-11-15). Never
+    (``review.reconcile``): needs no model, so it runs even when learning cannot. Never
     in the way of what called it."""
 
     from .. import review
@@ -1311,7 +1311,7 @@ def _documents(arguments: argparse.Namespace, settings: LearnerSettings) -> int:
                 # File what was learned, so "What it knows" and briefings show it by system.
                 run = new_run_id()
                 # The user's own run: its filing is charged as the user's calls, not the background catalog's
-                # daily allowance (Codex implementation review, 2026-12-02).
+                # daily allowance.
                 filing = run_catalog(memory=Memory(store, agent=CATALOG_AGENT), engine=extractor, state=state,
                                      run=run, budget=min(10, max(1, total // 2)), origin="user")
                 if filing.calls:

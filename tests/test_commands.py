@@ -768,7 +768,7 @@ class TaggingTests(CommandTestCase):
         self.assertEqual([reworded], [record.id for record in command_tags.waiting(self.store)])
 
     def test_a_refusal_is_not_counted_against_what_changed_or_was_looked_at_meanwhile(self) -> None:
-        # Codex plan review, 2026-12-03: another computer's "reviewed" (looked at, no command) arrives by sync during
+        # Another computer's "reviewed" (looked at, no command) arrives by sync during
         # the call, and the late refusal must not write "failed" over it.
         from knowitall2.learning.extractor import ExtractionError
 
@@ -791,7 +791,7 @@ class TaggingTests(CommandTestCase):
                                          self.store.review(prints[waiting])["failures"]))
 
     def test_a_review_that_arrived_while_the_model_was_asked_keeps_its_date(self) -> None:
-        # Codex implementation review, 2026-12-03: the run's own receipt, dated when the run began, went over
+        # The run's own receipt, dated when the run began, went over
         # another computer's later one.
         plain = self.lesson("Alpha's release notes are in CHANGELOG.md.")
         [record] = command_tags.waiting(self.store)
@@ -936,7 +936,7 @@ class BackgroundTests(CommandTestCase):
             synced_under.append(bool(held) and held[-1])
             return sync
 
-        # The turn comes first, then the sync (Codex design review, 2026-12-02): upkeep works only from a store
+        # The turn comes first, then the sync: upkeep works only from a store
         # synced while the turn is this computer's, and publishes health only then.
         for sync, good in ((SyncReport(problem="the server cannot be reached"), False), (None, False),
                            (SyncReport(skipped=True), False), (SyncReport(), True)):
@@ -961,7 +961,7 @@ class BackgroundTests(CommandTestCase):
                     self.assertEqual(2, synced_under.count(True))
 
     def test_a_turn_whose_changes_were_not_sent_is_kept_until_it_runs_out(self) -> None:
-        # Codex implementation review, 2026-12-02: let go before its changes reached the server, another computer
+        # Let go before its changes reached the server, another computer
         # could plan without them. Review finding F5: decided by the turn's own changes, so a turn that changed
         # nothing has nothing to wait for, and one whose change was refused is let go as not published.
         from contextlib import contextmanager

@@ -50,8 +50,8 @@ KnowItAll2 keeps working when the server is down.
   how useful the memory has been, and `move`, which files memories under the
   project they are about.
 - The KnowItAll2 app, installed by `setup` in the Start menu or the
-  applications menu (or `knowitall2 app`): a local window, written for people
-  who are not developers, with technical detail on request.
+  applications menu (or `knowitall2 app`): a local dashboard that opens
+  in a browser tab.
   - Home: what KnowItAll2 is, in one sentence; what needs the user; the
     loop of its work today in four stages (agents work, it learns, it
     remembers, agents get help) that light up as things happen; a live feed
@@ -78,8 +78,8 @@ KnowItAll2 keeps working when the server is down.
     run and every idea it considered, settings, Learn now, "Learn anyway" for
     a session that waited for the daily limit, and catching up on past
     sessions; and Activity.
-  - It runs only while its window is open, reads the live database, needs
-    nothing installed, and is reachable only from this computer.
+  - The dashboard reads the live database and is reachable only from this
+    computer. It starts at sign-in and keeps running after the tab closes.
 - A background catalog, after learning: each memory gets a plain one-line
   summary and is filed under the system it is about; each system gets a
   plain summary and a list of what is missing. `knowitall2 catalog` runs it
@@ -111,8 +111,9 @@ KnowItAll2 keeps working when the server is down.
 - Secret screening: KnowItAll2 stores where a credential is kept, never the
   credential itself.
 - Learning from Claude Code and Codex session logs:
-  - `knowitall2 learn --dry-run` and `--show <session>` show exactly what would
-    be sent, without calling a model;
+  - `knowitall2 learn --dry-run` lists sessions and planned calls.
+    `knowitall2 learn --show <session>` displays the redacted session
+    excerpts without calling a model;
   - `--enable` records your consent. Learning calls run on the Claude Code or
     the Codex engine already on your computer, on your existing login, sealed
     from your tools and settings; `--backend claude-cli|codex-cli` chooses;
@@ -200,7 +201,7 @@ KnowItAll2 keeps working when the server is down.
 
 ## Requirements
 
-- Windows 10 or 11, or Linux.
+- Windows 10 or 11, or Linux, with Git.
 - Python 3.12 or later with SQLite FTS5, which python.org builds and current
   Linux distributions include.
 

@@ -103,7 +103,7 @@ class RouteTests(unittest.TestCase):
         self.assertEqual([(CODEX, MODEL, "medium")], builds)   # built once: no second look at the model list
 
     def test_with_routing_off_the_primary_keeps_its_own_model(self) -> None:
-        # Codex's review of 372b11b: a primary chosen with --model must not be swapped for claude_model.
+        # A primary chosen with --model must not be swapped for claude_model.
         primary = Engine(CLAUDE, model="opus")
         for agent in ("codex", "claude-code", "something-else"):
             route = self.route(agent, settings(route_by_source=False), primary=primary)

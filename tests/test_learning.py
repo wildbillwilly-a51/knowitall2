@@ -445,7 +445,7 @@ class ValidationTests(LearningTestCase):
         return checked["source"]
 
     def test_a_quote_shows_a_memory_only_when_its_command_shows_the_memory(self) -> None:
-        # ChatGPT review 2026-12-02, F2 (confirmed by Claude Code and Codex): a quote found in what a command printed
+        # A quote found in what a command printed
         # made any memory beside it observed, with no word of it needed.
         failed = ("Bash", "ping -c 1 nas01.lan", "PING nas01.lan (10.1.2.3) 56(84) bytes of data.\n"
                                                  "1 packets transmitted, 0 received, 100% packet loss")
@@ -464,7 +464,7 @@ class ValidationTests(LearningTestCase):
                    "Reply from 10.1.2.1: Destination host unreachable.")
         self.assertEqual("observed", self.observed_from([answered], "nas01.lan answers ping at 10.1.2.3.",
                                                         "64 bytes from 10.1.2.3: icmp_seq=1 ttl=64"))
-        # An ICMP error from a router on the way is not an echo reply (Codex release review, 2026-12-04); BusyBox's
+        # An ICMP error from a router on the way is not an echo reply; BusyBox's
         # numbered reply, as OpenWrt prints it, is.
         exceeded = ("Bash", "ping -c 1 198.51.100.7",
                     "PING 198.51.100.7 (198.51.100.7): 56 data bytes\n36 bytes from 192.0.2.1: Time to live exceeded")
@@ -479,7 +479,7 @@ class ValidationTests(LearningTestCase):
                       "PING old-nas01.lan (10.1.2.3) 56(84) bytes of data.\n64 bytes from 10.1.2.3: icmp_seq=1 ttl=64")
         self.assertEqual("inferred", self.observed_from([other_host], "nas01.lan answers ping at 10.1.2.3.",
                                                         "64 bytes from 10.1.2.3: icmp_seq=1 ttl=64"))
-        # Nor does a reply show the opposite (Codex implementation review, 2026-12-04).
+        # Nor does a reply show the opposite.
         self.assertEqual("inferred", self.observed_from([answered], "nas01.lan at 10.1.2.3 did not answer a ping.",
                                                         "64 bytes from 10.1.2.3: icmp_seq=1 ttl=64"))
         self.assertEqual("inferred", self.observed_from([windows], "nas01.lan answers ping at 10.1.2.3.",
@@ -507,7 +507,7 @@ class ValidationTests(LearningTestCase):
         memory_text = "The router at 10.20.30.2 runs OpenWrt 22.03.5."
         self.assertEqual("inferred", self.observed_from([first, second], memory_text, quote))
         self.assertEqual("observed", self.observed_from([first, second], memory_text, "DISTRIB_RELEASE='22.03.5'"))
-        # A number printed for another setting does not show the memory's (Codex implementation review): the place
+        # A number printed for another setting does not show the memory's: the place
         # is in the command only, and the output shows none of the memory's details.
         config = ("Bash", "ssh root@nas01 cat /etc/agent/config.yml", "listen_port: 8443\nadmin_port: 9443")
         for evidence in ("admin_port: 9443", "Checked the hosts and their settings."):
@@ -518,7 +518,7 @@ class ValidationTests(LearningTestCase):
     def test_a_printed_file_is_never_what_a_command_showed(self) -> None:
         # Review 2026-12-02, F2: reviews kept as JSON beside the user's tools, printed by absolute path, made the
         # claims quoted from them observed (three of the seven labels the learner gave since 2026-10-16). Every way
-        # of telling a system's own file from its path then let one through (Codex's reviews, 2026-12-04): which
+        # of telling a system's own file from its path then let one through: which
         # file a path names depends on the host and the file system that read it, which the transcript does not
         # tell, and what a file holds is what someone wrote there. A command that reports state still counts.
         review = '"the backup appliance is nas01.lan at 10.1.2.3"'
@@ -1385,7 +1385,7 @@ class KnownMemoryTests(LearningTestCase):
         self.assertEqual(0, self.store.count_open_questions())
 
     def test_an_update_adding_what_no_command_printed_does_not_take_an_observations_place(self) -> None:
-        # Codex implementation review, 2026-12-04: the merge checks its text again with no quote; a setting no
+        # The merge checks its text again with no quote; a setting no
         # command printed must neither make it observed nor let it replace the observation it adds to.
         older = self.known("The homelab router at 10.20.30.1 runs OpenWrt 23.05.3.", source="observed")
         self.learn_from(self.candidate(
@@ -1397,7 +1397,7 @@ class KnownMemoryTests(LearningTestCase):
         self.assertEqual(["unverified"], [row.verification for row in added])
 
     def test_an_update_that_drops_the_other_details_of_a_known_memory_stands_beside_it(self) -> None:
-        # Codex review of the pilot, 2026-12-02: a correction of one detail replaced the whole memory and lost the
+        # A correction of one detail replaced the whole memory and lost the
         # rest. The learner cannot say the whole memory again, so both stand and a question asks which is right.
         older = self.known("The homelab router runs OpenWrt 22.03 and its admin page is /cgi-bin/luci.")
         report, _ = self.learn_from(self.candidate(
@@ -1409,7 +1409,7 @@ class KnownMemoryTests(LearningTestCase):
         self.assertEqual(("conflict", older.id), (question["kind"], question["record_ids"][0]))
 
     def test_an_update_already_known_that_drops_details_still_asks(self) -> None:
-        # Codex review of this gate: when the part was already known, the question was skipped.
+        # When the part was already known, the question was skipped.
         older = self.known("The homelab router runs OpenWrt 22.03 and its admin page is /cgi-bin/luci.")
         part = self.known("The homelab router runs OpenWrt 23.05.3.", subjects=["router"], scope="global")
         report, _ = self.learn_from(self.candidate(
@@ -1699,7 +1699,7 @@ class KnownMemoryTests(LearningTestCase):
         self.assertEqual({"chat-S", "chat-T", "chat-U"}, self.store.said_in_sessions(first.id))
 
     def test_the_users_words_said_again_are_dated_when_the_user_said_them(self) -> None:
-        # Codex's second review of F3: learned in December, said in September.
+        # Learned in December, said in September.
         from dataclasses import replace
 
         self.memory = Memory(self.store, agent="learner", clock=Clock("2026-12-02T12:00:00Z"))
@@ -1716,7 +1716,7 @@ class KnownMemoryTests(LearningTestCase):
         self.assertEqual(("user_stated", "2026-09-28T10:00:00Z"), (holder.verification, holder.confirmed_at))
 
     def test_a_chat_without_times_confirms_nothing(self) -> None:
-        # Codex's release-candidate review: a log with no timestamps dated a repeat today.
+        # A log with no timestamps dated a repeat today.
         known = self.known("The homelab NAS is nas01.")
         self.memory = Memory(self.store, agent="learner", clock=Clock("2026-12-02T12:00:00Z"))
         candidate = {"text": "The homelab NAS is nas01.", "kind": "fact", "subjects": ["NAS"], "scope": "global",
@@ -1990,7 +1990,7 @@ class TwoPassTests(LearningTestCase):
         self.assertEqual([], self.provisional())
 
     def test_a_merge_adding_what_no_command_printed_does_not_take_an_observations_place(self) -> None:
-        # Codex implementation review, 2026-12-04: the merge checks its text again with no quote (``_merge``); a
+        # The merge checks its text again with no quote (``_merge``); a
         # setting no command printed must neither make it observed nor let it replace the observation it adds to.
         self.sample_log().write(self.log_path, idle=False)
         known = self.memory.remember("The homelab router at 10.20.30.1 runs OpenWrt.", subjects=["router"],
@@ -2478,7 +2478,7 @@ class TwoPassTests(LearningTestCase):
         self.assertIn(router.id, question["record_ids"])
 
     def test_a_correction_on_weaker_evidence_stands_beside_what_it_corrects(self) -> None:
-        # Codex review of the gate, 2026-10-24: the final pass's correction passed the gate whatever its own
+        # The final pass's correction passed the gate whatever its own
         # evidence; now a correction whose evidence came out weaker than what it corrects (an observation
         # corrected from the agent's words alone) stands beside it, with a question for the user.
         self.sample_log().write(self.log_path, idle=False)

@@ -535,7 +535,7 @@ class Memory:
                          source: str) -> None:
         """Refuse, before anything is written, an agent's correction the gate would refuse for dropping details of
         ``replaced`` besides the one it corrects (``may_supersede_checked``). The agent can say the whole memory
-        again; saving the part beside it would leave the two disagreeing (Codex review of the pilot, 2026-12-02).
+        again; saving the part beside it would leave the two disagreeing.
         Refused for other reasons (the user's own words), it goes on: both are kept and the user is asked."""
 
         if replaced is None or source == "user":
@@ -596,7 +596,7 @@ class Memory:
                         scope == "all" and (row.scope == "global" or row.project_id == project_id))
 
             # An id an older briefing, file or note still holds may be of a memory since replaced: it leads to
-            # what stands in its place (ChatGPT review 2026-12-02, F7). The scope holds for the id asked for and
+            # what stands in its place. The scope holds for the id asked for and
             # for what is shown; a memory retired with nothing in its place (forgotten) stays unseen and unnamed.
             records: list[RecordRow] = []
             replaced: dict[str, str] = {}   # the id asked for, and the id of what is shown in its place
@@ -878,7 +878,7 @@ class Memory:
     # ``actor``: "user" for the user's own choice (the app, an answer, the CLI run for the user), which the gates
     # let through; "agent" for an agent's remember or settle report; "learner" for the final pass and
     # reconciliation; "maintenance" for upkeep. ``operation``: what the newer memory is to the older one, one of
-    # two classes (Codex review of the gate, 2026-10-24): a consolidation, where the newer memory stands for the
+    # two classes: a consolidation, where the newer memory stands for the
     # older one and so must keep every detail of it; or a correction, where the point is to change a detail (a
     # new address, a settled conflict, a newer statement, a rewritten rule), allowed on the evidence alone. An
     # operation of neither class is refused: a new path must say which it is.
@@ -900,11 +900,10 @@ class Memory:
         older one has (``maintenance.keeps_everything``), since a replacement may reword but never lose. A
         correction (``CORRECTION_OPERATIONS``) may change details, but never on weaker evidence: the final
         pass's correction whose evidence came out weaker than what it corrects stands beside it, with a
-        question for the user (Codex review of the gate, 2026-10-24). And it changes only what is wrong: one
+        question for the user. And it changes only what is wrong: one
         that drops the older memory's other claims is refused (``maintenance.correction_drops``; ``disputed``
         is the final pass's quote of what is wrong), unless it rewrites on its own (``REWRITE_OPERATIONS``).
-        A memory may hold several claims, and a correction of one of them silently lost the others (Codex
-        review of the pilot, 2026-12-02).
+        A memory may hold several claims, and a correction of one of them silently lost the others.
         """
 
         if actor == "user":
@@ -1017,7 +1016,7 @@ class Memory:
             raise MemoryInputError(f"[{identifier}] is already active.")
         if not by_user and in_users_words(record):
             # Only the user brings back their own rule, preference, or decision: an agent's restore would undo
-            # the user's retirement of it (Codex review of the gate, 2026-10-24).
+            # the user's retirement of it.
             return (f"[{identifier}] is in the user's own words; only the user restores it (the app, or "
                     f"`restore {identifier} --by-user` when the user just asked for this).")
         # The user's restore vouches for it now; an agent's only undoes a retirement and keeps its date (F3).
@@ -1987,7 +1986,7 @@ def _parse_time(value: str) -> datetime:
 
 def _stored_moment(value: str | None) -> datetime | None:
     """A time as stored on a memory, in UTC: one written without a zone is taken as UTC; None when unreadable.
-    The store writes UTC times; this keeps ranking working on one that is not (Codex review, 2026-12-05)."""
+    The store writes UTC times; this keeps ranking working on one that is not."""
 
     try:
         moment = _parse_time(value) if value else None

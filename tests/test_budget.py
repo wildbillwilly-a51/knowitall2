@@ -1,4 +1,4 @@
-"""Budget charges survive a run that stops midway (Codex design review, 2026-12-02).
+"""Budget charges survive a run that stops midway.
 
 A run charged its calls to ``LearnerState.calls`` and saved them when it ended: a crash or restart midway lost them,
 and the next run spent the day's allowance again. Each budgeted call is now reserved at the call boundary before it

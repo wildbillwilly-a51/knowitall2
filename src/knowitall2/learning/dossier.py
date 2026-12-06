@@ -275,8 +275,8 @@ def _trusted_command(command: str, folder: str | None, *, remote: bool = False) 
         # What a printed file holds is what someone wrote there, and which file a path names depends on the host and
         # the file system that read it, which the transcript does not tell: each way of telling it from the spelling
         # let a file someone wrote pass for a system's own (a review in a home folder, /proc/self/cwd/.., a backslash
-        # Bash drops, C:/ read by Linux, ssh back to this computer: review 2026-12-02 F2 and Codex's reviews,
-        # 2026-12-04). A command that reports state (uname, ip, getent, a reply to ping) still counts.
+        # Bash drops, C:/ read by Linux, or ssh back to this computer).
+        # A command that reports state (uname, ip, getent, a reply to ping) still counts.
         return False
     if name in _VERSION_COMMANDS and arguments == ["--version"]:
         return True

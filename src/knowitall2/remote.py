@@ -142,7 +142,7 @@ class RemoteClient:
     def _checked_history(self, found: dict[str, Any]) -> dict[str, Any]:
         if not self.history_enabled:
             # A witness this computer did not ask for (a server updated since its hello) is never kept: keeping it
-            # at a cursor it does not cover would skip the check made when history begins (F-11, Codex review).
+            # at a cursor it does not cover would skip the check made when history begins.
             for name in ("history", "history_tokens", "history_valid"):
                 found.pop(name, None)
             return found
@@ -169,7 +169,7 @@ class RemoteClient:
             return self._checked_history(self._json("POST", "/api/v1/push", body))
         body.update(history_tokens=1, history=self._history)
         try:
-            # Its own address: a server from before history has none, and applies nothing (F-11, Codex review).
+            # Its own address: a server from before history has none, and applies nothing.
             return self._checked_history(self._json("POST", "/api/v1/history/push", body))
         except (HistoryChanged, HistoryLost):
             raise

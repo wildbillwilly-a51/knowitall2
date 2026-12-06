@@ -87,7 +87,6 @@ class Engines:
         else:
             first, reason = preferred, "routed to the chat's engine"
         # The primary as configured (its own model) when the chat goes to it; the source's learning model otherwise
-        # (Codex's review of 372b11b: routing off must not swap a chosen model for ``claude_model``).
         as_primary = first == primary and (preferred is None or reason.startswith("routing off"))
         order = [name for name in (first, _other(first)) if name in (CLAUDE, CODEX)]
         problems: list[str] = []

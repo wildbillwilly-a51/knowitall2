@@ -184,7 +184,7 @@ class RestoreHistoryTests(fixtures.TwoComputers):
             second = self.sync("b")
         with self.on("b") as store:
             self.assertIsNotNone(store.get(missing))
-        # Nothing is sent again (fresh Codex review): a server that stopped keeping history is synced as before,
+        # Nothing is sent again: a server that stopped keeping history is synced as before,
         # with every base kept, and its epoch and newest change still show a database put back.
         self.assertFalse(first.resent)
         self.assertFalse(second.resent)
@@ -194,7 +194,7 @@ class RestoreHistoryTests(fixtures.TwoComputers):
             self.assertIsNone(sync.history(store))
 
     def test_a_change_waiting_when_the_server_goes_back_a_version_keeps_its_base(self):
-        # Fresh Codex review of F-11: B expires a memory, A fetches the expiry and an agent brings the memory back
+        # B expires a memory, A fetches the expiry and an agent brings the memory back
         # here; the server is put back to a version without history before A sends it. Sent again without its
         # base, the restore lost to the expiry.
         from knowitall2.learning.maintenance import STATUS_EXPIRY_REASON
@@ -298,7 +298,7 @@ class RestoreHistoryTests(fixtures.TwoComputers):
                 self.assertEqual(before, after)
 
     def test_a_server_without_history_applies_nothing_from_a_checked_push(self):
-        # Codex review of F-11: a server put back to a version before history, between the hello and the push,
+        # A server put back to a version before history, between the hello and the push,
         # must not take the changes unchecked.
         from knowitall2.server import web
         self.add("b", "Synthetic row sent while the server lost history.")
@@ -337,7 +337,7 @@ class RestoreHistoryTests(fixtures.TwoComputers):
             self.assertFalse(sync.has_pending(store))
 
     def test_a_witness_not_asked_for_is_never_kept(self):
-        # Codex review of F-11: an older server's hello, then a page from the server updated since.
+        # An older server's hello, then a page from the server updated since.
         with self.on("b") as store:
             store.connection.execute("DELETE FROM meta WHERE key = ?", (sync.HISTORY_KEY,))
             remote = connected.client_for(connected.load(), None)
@@ -348,7 +348,7 @@ class RestoreHistoryTests(fixtures.TwoComputers):
             self.assertIsNone(sync.history(store))
 
     def test_progress_an_older_version_made_without_the_witness_is_sent_again(self):
-        # Codex review of F-11: an older process here moves the cursor on without keeping a witness.
+        # An older process here moves the cursor on without keeping a witness.
         with self.on("b") as store:
             self.assertFalse(sync.history_uncovered(store))
             store.set_meta(sync.CURSOR_KEY, str(sync.cursor(store) + 1))
@@ -357,7 +357,7 @@ class RestoreHistoryTests(fixtures.TwoComputers):
             self.assertFalse(sync.history_uncovered(store))
 
     def test_a_receipt_waits_again_for_its_change_when_the_history_is_put_back_before_it_goes(self):
-        # Codex review of F-11: the server took a maintenance turn's edit, the history was put back before its
+        # The server took a maintenance turn's edit, the history was put back before its
         # receipt went, and the receipt went first in the resend, while the edit could be refused.
         with self.on("b") as store:
             record = self.add_record(store, "Synthetic relay is relay-1.")
@@ -394,7 +394,7 @@ class RestoreHistoryTests(fixtures.TwoComputers):
             store.set_meta(sync.SET_ASIDE_KEY, json.dumps([entry]))
             sync.send_everything_again(store)
             # Kept, without the number and token of the history before (applied later, it must not be taken
-            # for a version seen in this history, Codex's second review).
+            # for a version seen in this history).
             kept = sync.set_aside(store)
             self.assertEqual([{"change": {"table": "records", "key": "k-0000000001", "op": "upsert", "row": {}},
                                "reason": "its project is not here yet"}], kept)
@@ -402,7 +402,7 @@ class RestoreHistoryTests(fixtures.TwoComputers):
             self.assertIn(refused, {item["key"] for item in sync.rejections(store)})
 
     def test_a_retirement_whose_replacement_is_nowhere_is_set_aside_not_retried_for_ever(self):
-        # Codex review of F-11: the server answers "send its replacement first", and there is none here to send.
+        # The server answers "send its replacement first", and there is none here to send.
         with self.on("b") as store:
             record = self.add_record(store, "Synthetic row retired into nothing.")
             connected.sync_now(store)
@@ -415,7 +415,7 @@ class RestoreHistoryTests(fixtures.TwoComputers):
             self.assertFalse(sync.has_pending(store))
 
     def test_an_acknowledged_restore_of_an_expired_memory_survives_the_history_put_back(self):
-        # Codex's second review of F-11: B expires a status, the volume is backed up, an agent on A brings the
+        # B expires a status, the volume is backed up, an agent on A brings the
         # memory back and the server takes it (based on the expiry); the backup is put back. Sent again without
         # its base, the restore lost to the expiry and the memory left active recall.
         from knowitall2.learning.maintenance import STATUS_EXPIRY_REASON
@@ -441,7 +441,7 @@ class RestoreHistoryTests(fixtures.TwoComputers):
         self.assertEqual("active", self.on_server(record))
         with self.on("a") as store:
             self.assertEqual("active", store.get(record).status)
-        # The same backup put back again (Codex's third review): the version sent again keeps the versions it
+        # The same backup put back again: the version sent again keeps the versions it
         # was sent with, so the expiry is still its proven base.
         self.restore(backup)
         for index in range(3):
@@ -454,7 +454,7 @@ class RestoreHistoryTests(fixtures.TwoComputers):
             self.assertEqual("active", store.get(record).status)
 
     def test_switching_between_two_backups_never_retires_an_active_memory(self):
-        # Codex's fourth review of F-11: the server kept its own version over the copy sent again, and the copy's
+        # The server kept its own version over the copy sent again, and the copy's
         # versions were chained onto it; with the other backup put back, the retired version then took the active
         # one as its base and retired the memory.
         with self.on("a") as store:
@@ -495,7 +495,7 @@ class RestoreHistoryTests(fixtures.TwoComputers):
             self.assertEqual("active", store.get(record).status)
 
     def test_a_delete_sent_again_after_a_restore_ends_the_receipt_it_deleted(self):
-        # Codex's fourth review of F-11: the delete sent again aimed at the delete itself, which the restored
+        # The delete sent again aimed at the delete itself, which the restored
         # server did not have, and the deleted receipt came back.
         with self.on("a") as store:
             with store.transaction():
@@ -522,7 +522,7 @@ class RestoreHistoryTests(fixtures.TwoComputers):
             server.close()
 
     def test_a_version_sent_again_and_answered_adjusted_keeps_its_chain(self):
-        # Fresh Codex review of F-11: the server took the copy sent again but answered with it as it holds it (it
+        # The server took the copy sent again but answered with it as it holds it (it
         # keeps the stronger label); taken for the server's own version, the copy lost the versions it was sent
         # with, and a second restore could no longer prove its base.
         with self.on("a") as store:
@@ -541,7 +541,7 @@ class RestoreHistoryTests(fixtures.TwoComputers):
             self.assertEqual("observed", store.get(record).verification)
 
     def test_a_fetched_delete_sent_again_does_not_end_a_version_it_never_ended(self):
-        # Fresh Codex review of F-11: B saw receipt v1; A wrote v2 and deleted it; B fetched only the delete. With
+        # B saw receipt v1; A wrote v2 and deleted it; B fetched only the delete. With
         # the backup holding v1 put back, B's delete sent again must not end v1.
         with self.on("a") as store:
             with store.transaction():
@@ -711,7 +711,7 @@ class RestoreHistoryTests(fixtures.TwoComputers):
             self.assertEqual(queued, store.connection.execute("SELECT COUNT(*) FROM changes").fetchone()[0])
 
     def test_a_settled_receipt_waits_again_for_its_edit_when_both_are_put_back(self):
-        # Codex's third review of F-11: an edit and its receipt both settled, then a restore took both; a newer
+        # An edit and its receipt both settled, then a restore took both; a newer
         # edit made elsewhere wins the replay, and the receipt must not go as if its edit had landed. (Times in the
         # past: a future one counts for no later than when it arrived, which would make the order a race.)
         with self.on("a") as store:
@@ -745,7 +745,7 @@ class RestoreHistoryTests(fixtures.TwoComputers):
             server.close()
 
     def test_a_met_replacement_wait_names_no_later_change_for_the_server(self):
-        # Codex's third review of F-11: "after" was chosen before the wait was found met, and named a later,
+        # "after" was chosen before the wait was found met, and named a later,
         # unrelated edit of the replacement, which the server could lose to a newer one and refuse the retirement.
         with self.on("b") as store:
             old = self.remember(store, "Synthetic hub is hub-1.")
@@ -766,7 +766,7 @@ class RestoreHistoryTests(fixtures.TwoComputers):
             self.assertNotIn("after", retirement)
 
     def test_a_replacement_wait_ends_when_its_version_is_no_longer_replaced(self):
-        # Codex's second review of F-11: a memory replaced and then brought back kept waiting for the memory
+        # A memory replaced and then brought back kept waiting for the memory
         # that had replaced it; with that one replaced by it in turn, both waited at every sync.
         with self.on("b") as store:
             old = self.remember(store, "Synthetic gate is gate-1.")
@@ -789,7 +789,7 @@ class RestoreHistoryTests(fixtures.TwoComputers):
         self.assertEqual(("active", "superseded"), (self.on_server(old), self.on_server(new)))
 
     def test_a_turns_refused_write_keeps_its_outcome_through_a_resend(self):
-        # Codex's second review of F-11: every outcome reset left a refused write, not sent again, unsettled
+        # Every outcome reset left a refused write, not sent again, unsettled
         # for ever, and the turn waiting for its lease to run out.
         with self.on("b") as store:
             record = self.remember(store, "Synthetic refused turn write.")
@@ -808,7 +808,7 @@ class RestoreHistoryTests(fixtures.TwoComputers):
             self.assertEqual((0, 1), (outcome.get("pending", 0), outcome.get("refused", 0)))
 
     def test_dismissing_a_refusal_moves_the_witness_with_the_cursor(self):
-        # Codex's second review of F-11: the cursor went back to the start without the witness, so the next
+        # The cursor went back to the start without the witness, so the next
         # sync took it for progress made without it and sent everything again.
         with self.on("b") as store:
             record = self.add_record(store, "Synthetic row refused then dismissed.")
@@ -842,7 +842,7 @@ class HistoryStorageTests(unittest.TestCase):
             store.close()
 
     def test_a_version_the_server_took_and_answered_adjusted_keeps_the_versions_it_was_sent_with(self):
-        # Fresh Codex review of F-11: the server took the version sent after a restore and answered with it as it
+        # The server took the version sent after a restore and answered with it as it
         # holds it (its own use counts, a stronger label); treated as the server's own version, it lost the
         # versions it was sent with, and a second restore could no longer prove its base.
         store = Store.in_memory()
@@ -872,7 +872,7 @@ class HistoryStorageTests(unittest.TestCase):
             store = Store.open(path)
             sync.set_tracking(store, True)
             store.connection.execute("INSERT INTO changes(tbl,key,op) VALUES('records','old','upsert')")
-            # A computer's store: the same schema version as before, and no tokens (F-11, Codex review).
+            # A computer's store: the same schema version as before, and no tokens.
             self.assertEqual(store.get_meta("schema_version"), "3")
             self.assertNotIn("token", {row[1] for row in store.connection.execute("PRAGMA table_info(changes)")})
             self.assertIsNone(sync.history_witness(store))
@@ -946,8 +946,7 @@ class HistoryStorageTests(unittest.TestCase):
                     **operation, "op": "delete", "lineage": [[7, lost], [1, tokens[1]]]}).get("base"))
                 store.connection.execute("DELETE FROM changes WHERE seq = 1")    # tidied in this history
                 # Sent with that base (this history), it stays the base; sent again after a restore (no base), a
-                # missing number proves nothing: it may have been given out again and tidied away (Codex's third
-                # review).
+                # missing number proves nothing: it may have been given out again and tidied away.
                 self.assertEqual(1, exchange._base_from_lineage(store.connection, {
                     **operation, "base": 1, "lineage": [[1, tokens[1]]]})["base"])
                 without = {key: value for key, value in operation.items() if key != "base"}
@@ -960,7 +959,7 @@ class HistoryStorageTests(unittest.TestCase):
                 store.close()
 
     def test_a_superseded_change_is_kept_thirty_days_from_when_it_was_numbered(self):
-        # Codex review of F-11: an evidence-only merge keeps the earlier version's time in ``at``; a witness naming
+        # An evidence-only merge keeps the earlier version's time in ``at``; a witness naming
         # the new change must not be tidied away a day later because of it.
         with tempfile.TemporaryDirectory() as folder:
             store = server.open_store(Path(folder) / "server.db")

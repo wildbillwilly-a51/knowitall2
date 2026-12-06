@@ -4,7 +4,7 @@ Thank you for testing KnowItAll2. This guide covers what it does, what to
 try, what data leaves your computer, and how to report problems.
 
 KnowItAll2 is a pre-release, free to install and use on your own computers;
-see `NOTICE`.
+see [NOTICE](../NOTICE).
 
 ## What it does
 
@@ -43,8 +43,9 @@ Ask your coding agent:
 > Install KnowItAll2 from `<this repository's address>` by following
 > `docs/install-for-agents.md`.
 
-The agent checks the prerequisites, clones KnowItAll2 into `.knowitall2/app`
-in your home folder, and sets it up for the agents you choose. Afterwards:
+The agent follows the [installation guide](install-for-agents.md), clones
+KnowItAll2 into `.knowitall2/app` in your home folder, and sets it up for the
+agents you choose. Afterwards:
 
 - quit and reopen Claude Code;
 - in Codex, run `/hooks` once and trust the KnowItAll2 SessionStart, Stop,
@@ -53,16 +54,18 @@ in your home folder, and sets it up for the agents you choose. Afterwards:
 
 ## What leaves your computer
 
-- **Your memories** stay in `.knowitall2` in your home folder. Nothing is
-  uploaded, unless you connect KnowItAll2 to a server you run
-  (`docs/server.md`), which then keeps the shared copy.
-- **Learning is off until you turn it on.** When it is on, each learning call
-  sends a redacted excerpt of one finished session to a model, through the
-  Claude Code or Codex engine on your computer and on your own account. The
-  excerpt holds your messages, the agent's replies, and commands with their
-  output. Passwords, tokens, and keys are redacted before sending.
-  - `knowitall2 learn --dry-run` lists what would be sent.
-  - `knowitall2 learn --show <session>` prints it exactly.
+- **Your memories** are stored in `.knowitall2` in your home folder. If you
+  connect to [a server you run](server.md), it keeps a shared copy. Connected
+  computers also send dashboard reports with their hostnames, operating
+  systems, health and problem messages, and recent activity.
+- **Learning is off until you turn it on.** It uses Claude Code or Codex on
+  your computer and your existing account. A learning request can include
+  redacted excerpts from active or finished sessions and relevant memories
+  already stored. Excerpts can contain messages, replies, commands and their
+  output. KnowItAll2 screens for passwords, tokens and keys before sending.
+  - `knowitall2 learn --dry-run` lists sessions and planned calls.
+  - `knowitall2 learn --show <session>` displays the redacted session excerpts.
+    The live request can also include instructions and stored context.
 - **"Ask an agent to find these out"** in the app is its own consent: it
   runs only when you press it, and also while learning is off. It starts one
   agent on the same engine and account in the system's project folder, and
@@ -110,8 +113,9 @@ in your home folder, and sets it up for the agents you choose. Afterwards:
      past sessions;
    - **Activity:** everything it did, newest first, including problems.
 
-   The app runs only while its window is open and is reachable only from
-   your own computer. In a terminal, `knowitall2 stats` and
+   The app opens in a browser tab and is reachable only from your own computer.
+   Its background process starts at sign-in and keeps running after the tab
+   closes. In a terminal, `knowitall2 stats` and
    `knowitall2 activity` show the same information.
 
 There is no `knowitall2` program on your PATH: run each `knowitall2` command
@@ -136,12 +140,14 @@ and reminds you to trust them.
 
 ## Reporting problems
 
-Open an issue in the repository you installed from. Include:
+Open an issue in the repository you installed from. Include the following.
 
 - what you did, what you expected, and what happened;
 - the output of `knowitall2 doctor`, and of `knowitall2 activity --problems`
   (run as shown above);
-- your operating system, and your Claude Code or Codex version.
+- your operating system, your Claude Code or Codex version, and the
+  KnowItAll2 commit shown by `git -C ~/.knowitall2/app rev-parse --short HEAD`
+  (use `git -C "$env:USERPROFILE\.knowitall2\app" rev-parse --short HEAD` in PowerShell).
 
 Do not paste secrets, or session content you do not want to share.
 
@@ -151,10 +157,6 @@ When a new version is announced, tell your coding agent "update KnowItAll2".
 It runs KnowItAll2's update script, which downloads the new version,
 refreshes every agent's setup, and tells you what changed and anything you
 need to do, such as starting new sessions.
-
-The first time, from version 0.2.0, your agent does not know about the
-update script yet. Say instead: "update KnowItAll2 by following the Updating
-section of docs/install-for-agents.md in ~/.knowitall2/app".
 
 You can also run the script yourself: `python3 ~/.knowitall2/update.py` on
 Linux, or `python "$env:USERPROFILE\.knowitall2\update.py"` in PowerShell.
@@ -166,6 +168,7 @@ Run, on Linux:
 ```bash
 PYTHONPATH="$HOME/.knowitall2/app/src" python3 -P -m knowitall2 uninstall claude-code
 PYTHONPATH="$HOME/.knowitall2/app/src" python3 -P -m knowitall2 uninstall codex
+PYTHONPATH="$HOME/.knowitall2/app/src" python3 -P -m knowitall2 app --remove-shortcut
 ```
 
 On Windows (PowerShell):
@@ -173,66 +176,9 @@ On Windows (PowerShell):
 ```powershell
 $env:PYTHONPATH="$env:USERPROFILE\.knowitall2\app\src"; python -P -m knowitall2 uninstall claude-code
 $env:PYTHONPATH="$env:USERPROFILE\.knowitall2\app\src"; python -P -m knowitall2 uninstall codex
+$env:PYTHONPATH="$env:USERPROFILE\.knowitall2\app\src"; python -P -m knowitall2 app --remove-shortcut
 ```
 
-Your memories are kept in `.knowitall2`; delete that folder to remove
-everything.
-
-## Auditing an alias-replayed learning history
-
-Ordinary updates prevent further alias replays. An existing interrupted history
-needs a reviewed repair plan; do not reset its cursors or remove provisional tags.
-
-Prepare artifacts without changing the memory database or learning progress:
-
-    python -m knowitall2 learn --history-plan /private/path/repair.json --session SESSION-ID --replay-run RUN-ID --max-calls 32
-
-The plan contains exact record seals, original source bindings, canonical progress,
-a hash-bound transcript snapshot and the pending final range. It rejects ambiguous
-sources and independent conflicting alias work. Keep the plan, source snapshot,
-model checkpoints and results outside source control: transcripts are private.
-Back up the database and learner state consistently before an approved repair.
-
-Run the reviewed plan with the already selected learning backend and model:
-
-    python -m knowitall2 learn --repair-history /private/path/repair.json
-
-Execution holds learning, audits only the selected older/crossing-source records,
-forbids new extraction during that audit, and then reviews exactly the failed
-forward range. A committed receipt and unchanged source allow safe resumption;
-changed records, changed history or an exhausted call cap leave the repair pending.
-Existing quick progress is preserved. Alias bookkeeping is retired only after
-identity and independent-work checks. Partial logical-record final boundaries
-remain unsupported by this repair command and are rejected explicitly.
-
-If `doctor` reports conflicting checkpoints for one physical transcript,
-preserve a database and state backup, then use the separate planning mode:
-
-    python -m knowitall2 learn --history-plan /private/path/alias.json --session SESSION-ID --alias-conflicts --max-calls 32
-
-This mode seals every competing checkpoint, requires the same physical
-transcript and complete-line boundaries, and binds each provisional memory to
-its original source. It keeps the canonical final checkpoint when all pending
-evidence fits after it. Otherwise it reviews the full sealed prefix to include
-the earlier evidence. Only after that review commits
-does `--repair-history` consolidate the checkpoints. The review receipt retains
-the original entries. An interruption can resume against the same manifest.
-If a model review failed before committing, a newly sealed alias plan may
-replace it and will record which plan it replaced.
-The live transcript and any new text beyond the sealed prefix stay available.
-Pending final ranges require an explicit transcript. Recovery or catch-up
-operations require separate review. Other
-transcripts can continue learning while a conflict is held.
-
-When distinct files share a session ID, verify every provisional record against
-its original journal and physical transcript before planning. Add
-`--transcript /absolute/path/to/rollout.jsonl` to select one physical file.
-Only that file's records and checkpoints are reviewed. The plan also seals the
-sibling checkpoints and routes so a change there invalidates the plan. An
-explicit transcript plan can include a complete-line pending final range.
-Create a fresh plan for each sibling after the preceding review completes.
-
-Source metadata and unresolved-source queues are local bookkeeping, included in
-full database backups. Other computers need their own update; old clients cannot
-honor a newer client's local pending-source queue. A provisional memory remains
-unchecked until its source-aware review actually succeeds.
+The last command removes the app shortcut and its sign-in entry. To erase
+your local memories too, sign out and back in (or restart) so the background
+app has stopped, then delete `.knowitall2`.

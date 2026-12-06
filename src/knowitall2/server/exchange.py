@@ -156,7 +156,7 @@ def _base_from_lineage(connection: sqlite3.Connection, operation: object) -> obj
     resolved = {field: value for field, value in operation.items() if field not in ("base", "lineage")}
     newest = _latest_seq(connection, name, key)
     # A delete counts only on the version it ended: an older one the server holds again is not what it deleted.
-    # Its sender's own delete, noted first, is passed over to that version (Codex's fourth review).
+    # Its sender's own delete, noted first, is passed over to that version.
     pairs = operation["lineage"]
     if operation.get("op") == "delete":
         ended = next((pair for pair in pairs if len(pair) == 2), None)
@@ -166,7 +166,7 @@ def _base_from_lineage(connection: sqlite3.Connection, operation: object) -> obj
         if found is None:
             # Tidied away in this same history: only a change based on it here (its base sent with it) keeps it.
             # A version sent again after a restore has no base, and counts only by its exact token: a number the
-            # restored server gave out again and tidied away proves nothing (Codex's third review).
+            # restored server gave out again and tidied away proves nothing.
             if index == 0 and operation.get("base") == seq and seq <= newest:
                 resolved["base"] = seq
                 break
@@ -313,7 +313,7 @@ def _apply_change(store: Store, connection_id: str, operation: dict[str, Any], n
     if table.deletable:
         # A version made before the row's last delete belongs to the generation that delete ended: a computer
         # that had not seen the delete would bring it back, such as a failure count after the review that
-        # cleared it completed (Codex design review, 2026-12-02). Its sender learns of the delete instead.
+        # cleared it completed. Its sender learns of the delete instead.
         deleted = _last_delete(connection, table.name, key)
         if deleted and (base if base is not None else 0) < deleted:
             connection.execute(
@@ -491,12 +491,12 @@ def _check_replacement(connection: sqlite3.Connection, table: SyncedTable, key: 
     place = (successor_content[2], successor_content[3]) if snapshot else (row.get("scope"), row.get("project_id"))
     if last.get("scope") != "global" and (last.get("scope"), last.get("project_id")) != place:
         # The memory in use at the chain's end is in another place (moved since): where the replacement was,
-        # nothing of it would be in use (Codex release-candidate review).
+        # nothing of it would be in use.
         raise SyncError(f"the memory that replaces it, {successor}, now leads to one in another place")
     if (isinstance(successor_content, list) and named is not None
             and successor_content != [named.get(column) for column in ("text", "kind", "scope", "project_id")]):
         # Another computer changed the replacement (its words, kind or project) since this memory was replaced by
-        # it: the step was decided against what it said then (Codex release-candidate review).
+        # it: the step was decided against what it said then.
         raise SyncError(f"the memory that replaces it, {successor}, was changed on the server since it was "
                         "replaced by it")
 
@@ -535,9 +535,9 @@ def _confirmation_over_expiry(existing: dict[str, Any], incoming: dict[str, Any]
     either order and whatever their change times.
 
     An expiry keeps the confirmation time it saw but gets a new change time, so by time alone it beat a
-    confirmation another computer made meanwhile (Codex design review, 2026-12-02); and an edit of something
+    confirmation another computer made meanwhile; and an edit of something
     else made without seeing the expiry (a tag), being later, brought the expired status back on the same old
-    evidence (Codex review of F3, 2026-12-05). A computer that saw the expiry and restored the memory sends a
+    evidence. A computer that saw the expiry and restored the memory sends a
     version based on it, which is no conflict. Everything else is decided by time, as before.
     """
 
@@ -548,7 +548,7 @@ def _confirmation_over_expiry(existing: dict[str, Any], incoming: dict[str, Any]
         return str(row.get("confirmed_at") or row.get("created_at") or "")
 
     def later_evidence(active: dict[str, Any], gone: dict[str, Any]) -> bool:
-        # A weaker version's later date is of other evidence than the expiry weighed (Codex review of F3).
+        # A weaker version's later date is of other evidence than the expiry weighed.
         return (_STRENGTH.get(active.get("verification"), -1) >= _STRENGTH.get(gone.get("verification"), -1)
                 and confirmed(active) > confirmed(gone))
 
@@ -696,7 +696,7 @@ def take_lease(store: Store, name: object, connection_id: str, *, seconds: objec
     A computer that asks for a grant (``want_grant``) gets a token naming this turn (``grant``); renewing with it
     (``grant``) holds the same turn longer, and fails once the turn ended: let go, or taken by someone else after
     it ran out. Without one, a renewal could quietly start a new turn after another computer's whole turn, on
-    a copy of the memory that never saw that turn's changes (Codex design review, 2026-12-02). Another process
+    a copy of the memory that never saw that turn's changes. Another process
     with the same key cannot take a turn that has a grant. Requests without a token are those of computers from
     before grants, and their turns have none.
     """

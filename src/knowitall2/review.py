@@ -103,8 +103,7 @@ def ask_conflict(memory: Memory, older: RecordRow, newer: RecordRow) -> bool:
     """
 
     said = "You said" if older.verification == "user_stated" else f"KnowItAll2 has ({older.verification})"
-    # Each side in full: either answer retires one of them whole, so the user sees all of what goes (Codex
-    # design review, 2026-12-02).
+    # Each side in full: either answer retires one of them whole, so the user sees all of what goes.
     prompt = (
         f'{said}: "{_whole(older.text)}" [{older.id}]. A later session suggests: '
         f'"{_whole(newer.text)}" [{newer.id}]. Which is right now?'
@@ -219,7 +218,7 @@ def reconcile(memory: Memory) -> dict[str, int]:
 def _live(memory: Memory, question_id: str) -> tuple[dict[str, Any], list[RecordRow]] | None:
     """The open question and its memories as they are now, read inside the caller's transaction; None, with the
     question and its checks closed, when it was answered meanwhile or its memories changed (a model's answer can
-    arrive after a memory was retired: Codex review 2026-11-15)."""
+    arrive after a memory was retired)."""
 
     question = memory.store.question(question_id)
     if question is None or question["status"] != "open":
@@ -431,8 +430,7 @@ def list_questions(memory: Memory, *, limit: int = LIST_LIMIT, how_to_answer: st
     for question in questions[:limit]:
         lines.append(f"[{question['id']}] {question['plain']}")
         if question["kind"] == "conflict":
-            # Either answer retires one of them whole: each is shown in full, not as its summary (Codex
-            # implementation review, 2026-12-02).
+            # Either answer retires one of them whole: each is shown in full, not as its summary.
             for label, record_id in zip(("Older", "Newer"), question["record_ids"]):
                 record = memory.store.get(record_id)
                 if record is not None:
@@ -494,7 +492,7 @@ def settle(memory: Memory, question: dict[str, Any], choice: str, *, by: str, ev
 
     Either answer retires one memory whole, so it goes only when the one kept says all it says but the detail
     they disagree on: the correction rule (``Memory.may_supersede_checked``) for "use the newer", and the same
-    rule with the roles swapped for "keep mine" (Codex design review, 2026-12-02). When a rule refuses,
+    rule with the roles swapped for "keep mine". When a rule refuses,
     ``refusal``, if given, gets why (``Memory.DROPS_DETAILS`` when the kept one would leave details out).
     """
 
@@ -736,7 +734,6 @@ def settle_task(memory: Memory, task_id: str, *, choice: str, found: str, certai
         if refusal == [memory.DROPS_DETAILS]:
             # Not the user's to decide, even for what the user said about a system: the rules allowed the agent
             # this change but for the details it leaves out, so it may correct it with the whole statement
-            # (Codex review of this gate, 2026-12-02).
             older, newer = question["record_ids"]
             kept, loser = (newer, older) if choice == "use_new" else (older, newer)
             if not leave_unresolved(memory, question["id"], finding=f"{who} checked: {found}"):
@@ -785,7 +782,7 @@ def offer_tasks(store: Store, *, project_id: str | None, record_ids: list[str] |
         if relevant:
             relevant_tasks.append(task)
     # The least-shown first, then the oldest: checks end by age now, so the oldest one would otherwise be the only
-    # one any chat ever saw (Codex review 2026-11-15).
+    # one any chat ever saw.
     chosen = sorted(relevant_tasks, key=lambda task: (task["offered"], task["created_at"], task["id"]))[:limit]
     if count:
         count_offers(store, chosen, now=now)
@@ -835,7 +832,7 @@ def expire_tasks(memory: Memory, *, now: datetime | None = None) -> dict[str, in
 def _settled_by_evidence(memory: Memory, question_id: str) -> str | None:
     """Settle a disagreement no agent's report settled where the evidence does, quietly: the better-verified
     memory, or, of two observations, the later one. Not two guesses, nor a pair an agent looked at and could not
-    tell apart: choosing between those would be a coin toss called a check (Codex review 2026-11-15). Never the
+    tell apart: choosing between those would be a coin toss called a check. Never the
     user's own choice. "settled"; "unresolved" when the memory the evidence favours leaves out details of the
     other, so both stay with that finding until someone says the whole statement; None otherwise."""
 

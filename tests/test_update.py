@@ -150,7 +150,7 @@ class InterruptedUpdateTests(unittest.TestCase):
         return code, output.getvalue()
 
     def test_going_back_cut_short_still_says_how_to_finish(self) -> None:
-        # Codex's review of step A: the mark was gone before the new version was tried, and a failed way back
+        # The mark was gone before the new version was tried, and a failed way back
         # was reported as done.
         before = self.git(self.clone, "rev-parse", "HEAD")
         code, output = self.update(broken=True)

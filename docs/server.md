@@ -28,10 +28,16 @@ docker compose -f deploy/compose.yaml up -d --build
 ```
 
 This builds a small image and starts the server on loopback port 4191.
-For access from another computer or proxy, explicitly set
-`KNOWITALL2_BIND_ADDRESS` to the trusted host interface it reaches. Use HTTPS
-or a trusted encrypted transport for remote traffic. To use another port,
-change the host port under `ports:` in `deploy/compose.yaml`.
+To make the server reachable from another computer or a reverse proxy,
+set `KNOWITALL2_BIND_ADDRESS` in the shell to the host interface it reaches.
+For example, if that interface is `192.168.1.20`:
+
+```bash
+KNOWITALL2_BIND_ADDRESS=192.168.1.20 docker compose -f deploy/compose.yaml up -d --build
+```
+
+Use HTTPS or an encrypted private network between computers. To use
+another port, change the host port under `ports:` in `deploy/compose.yaml`.
 
 ## 2. Create the admin account
 
@@ -70,7 +76,8 @@ The server's page lists the connected agents and when each last checked in.
 
 ## Reaching the server
 
-- **On your own network**, the plain `http://` address is fine.
+- **On the server itself**, use the loopback HTTP address. From another
+  computer, use HTTPS or an encrypted private network.
 - **Through a reverse proxy** with HTTPS, point the proxy at port 4191 and
   set `KNOWITALL2_TRUSTED_PROXY` in `deploy/compose.yaml` to the proxy's
   address or network (for example `172.18.0.0/16` for a proxy in another
@@ -120,11 +127,14 @@ to update it) keeps them; deleting the volume erases them.
 
 Stop the server, replace `knowitall2.db` in the volume with the backup (and
 delete `knowitall2.db-wal` and `knowitall2.db-shm` beside it, if present),
-and start the server again. Nothing else is needed: every connected computer
-notices at its next sync that the server's memory went back, and sends all
-of its memories again. The server keeps one copy of what it already has, and
-gets back everything saved since the backup. The sync's message on each
-computer says when this happened.
+and start the server again. With the server and clients on 0.14.3 or newer,
+clients can detect a restored server history, reload the shared state, and
+resend changes they still have. Allow time for each computer to sync and
+check its sync messages for recovery or refused changes.
+
+Restore detection relies on the server's stored change history. Older
+clients keep their previous sync behavior, and a backup without that history
+can limit recovery. Keep regular backups even when clients share the store.
 
 ## Updating
 

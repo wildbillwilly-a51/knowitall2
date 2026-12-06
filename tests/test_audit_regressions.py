@@ -144,7 +144,7 @@ class OutputTrustTests(AuditTestCase):
         # host and file system that read it, and what it holds is what someone wrote (review 2026-12-02, F2).
         for command in ("cat /etc/openwrt_release", "ssh router cat /etc/openwrt_release",
                         "ssh router cat /etc/config/network"):
-            for folder in ("/workspace", "/etc", None):   # never wider than 0.12.19 (Codex release review, 2026-12-04)
+            for folder in ("/workspace", "/etc", None):   # never wider than 0.12.19
                 with self.subTest(command=command, folder=folder):
                     self.assertFalse(_trusted_output(Event("tool", command, tool="Bash"), folder))
 

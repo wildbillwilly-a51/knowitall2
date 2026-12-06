@@ -274,7 +274,7 @@ class ExchangeTests(TemporaryFolder):
                  "row": version, "base": sent["seq"]}], now=at)
 
     def test_a_confirmation_survives_an_edit_of_something_else_made_without_it_in_either_order(self) -> None:
-        # Codex review of F3: one computer observed it again, another added a tag without having seen that; the
+        # One computer observed it again, another added a tag without having seen that; the
         # tag and the confirmation both stand, whichever arrives first.
         for order in ("confirmation first", "edit first"):
             with self.subTest(order):
@@ -287,7 +287,7 @@ class ExchangeTests(TemporaryFolder):
                 self.assertEqual(("2026-10-07T12:00:00Z", json.dumps(["mirror"])), (kept["confirmed_at"], kept["tags"]))
 
     def test_the_latest_edit_of_the_rest_still_wins_after_a_confirmation_is_merged_in_any_order(self) -> None:
-        # Codex's second review of F3: writing the merged evidence into the kept version must not make its
+        # Writing the merged evidence into the kept version must not make its
         # other columns win over a later edit of them.
         from itertools import permutations
 
@@ -306,7 +306,7 @@ class ExchangeTests(TemporaryFolder):
                 self.assertEqual(("2026-10-02T12:00:00Z", json.dumps(["c"])), (kept["confirmed_at"], kept["tags"]))
 
     def test_merged_evidence_keeps_the_arrival_time_that_caps_a_versions_clock(self) -> None:
-        # Codex's third review of F3: B's tags stamped 12:20 arrive at 12:00 and count as 12:05; A's confirmation
+        # B's tags stamped 12:20 arrive at 12:00 and count as 12:05; A's confirmation
         # merged in at 12:10 must not make them count as 12:15 against C's tags of 12:08.
         records, record_id, sent, row = self.versions("The alpha proxy is proxy-1.")
         tagged = {**row, "tags": json.dumps(["b"]), "updated_at": "2026-10-02T12:20:00Z"}
@@ -319,7 +319,7 @@ class ExchangeTests(TemporaryFolder):
         self.assertEqual(("2026-10-02T11:59:00Z", json.dumps(["c"])), (kept["confirmed_at"], kept["tags"]))
 
     def test_a_copy_folded_in_with_only_evidence_does_not_win_over_a_later_edit_in_either_order(self) -> None:
-        # Codex's final review of F3: the fold took the copy's later evidence and stamped the kept memory now, so a
+        # The fold took the copy's later evidence and stamped the kept memory now, so a
         # tag edit made before it arrived lost.
         for order in ("copy first", "edit first"):
             with self.subTest(order):
@@ -338,7 +338,7 @@ class ExchangeTests(TemporaryFolder):
                 self.assertEqual(("2026-10-02T12:00:00Z", json.dumps(["ci"])), (kept["confirmed_at"], kept["tags"]))
 
     def test_the_users_rule_folded_in_keeps_its_authority_and_its_own_date(self) -> None:
-        # Codex's final review of F3: an undated rule folded into an inferred note became an unverified rule.
+        # An undated rule folded into an inferred note became an unverified rule.
         records = sync.table_for("records")
         note = self.remember(self.a, "Always tag releases.", kind="note")
         self.send(self.a, "c-a")
@@ -357,7 +357,7 @@ class ExchangeTests(TemporaryFolder):
                          (kept["kind"], kept["verification"], kept["source_kind"], kept["confirmed_at"]))
 
     def test_a_kept_arrival_time_holds_for_a_later_change_in_the_same_batch(self) -> None:
-        # Codex's release-candidate review: the arrival time was restored only after the batch was decided.
+        # The arrival time was restored only after the batch was decided.
         records, record_id, sent, row = self.versions("The alpha gateway is gw-1.")
         tagged = {**row, "tags": json.dumps(["b"]), "updated_at": "2026-10-02T12:20:00Z"}
         exchange.apply_operations(self.server, "c-b", [{"op_id": "b-tags", "table": "records", "key": record_id,
@@ -374,7 +374,7 @@ class ExchangeTests(TemporaryFolder):
         self.assertEqual(("2026-10-02T11:59:00Z", json.dumps(["c"])), (kept["confirmed_at"], kept["tags"]))
 
     def test_an_undated_import_on_two_computers_is_no_confirmation(self) -> None:
-        # Codex's third review of F3: the same undated archive imported on another computer later, before that
+        # The same undated archive imported on another computer later, before that
         # computer had the first copy, is folded on the server without dating the memory.
         from knowitall2.importer import import_file
 
@@ -390,7 +390,7 @@ class ExchangeTests(TemporaryFolder):
         self.assertEqual((NOW, None), (kept["created_at"], kept["confirmed_at"]))
 
     def test_an_expired_status_does_not_come_back_on_a_weaker_label_with_a_later_date(self) -> None:
-        # Codex's second review of F3: the expiry weighed observed evidence of Sep 20; an unverified version of
+        # The expiry weighed observed evidence of Sep 20; an unverified version of
         # Oct 7 sent without it is not later evidence.
         from knowitall2.learning.maintenance import STATUS_EXPIRY_REASON
 
@@ -511,7 +511,7 @@ class ExchangeTests(TemporaryFolder):
         self.assertEqual("active", sync.read_row(self.server.connection, records, second)["status"])
 
     def test_a_replacement_whose_successor_changed_on_the_server_since_is_refused(self) -> None:
-        # Codex's release-candidate review: another computer moved the replacement before the retirement arrived.
+        # Another computer moved the replacement before the retirement arrived.
         records = sync.table_for("records")
         old = self.remember(self.a, "The cache is cache-1.")
         new = self.remember(self.a, "The cache is cache-2.")
@@ -533,7 +533,7 @@ class ExchangeTests(TemporaryFolder):
         self.assertEqual("active", sync.read_row(self.server.connection, records, old)["status"])
 
     def test_a_replacement_into_a_chain_whose_end_moved_to_another_project_is_refused(self) -> None:
-        # Codex's release-candidate review: B was replaced by C, and C moved to project Q, before A -> B arrived.
+        # B was replaced by C, and C moved to project Q, before A -> B arrived.
         records = sync.table_for("records")
         here = make_repository(self.root / "p-repo", "https://git.example.com/team/p.git")
         there = make_repository(self.root / "q-repo", "https://git.example.com/team/q.git")
@@ -562,7 +562,7 @@ class ExchangeTests(TemporaryFolder):
         self.assertEqual("active", sync.read_row(self.server.connection, records, old)["status"])
 
     def test_a_replacement_queued_before_this_version_is_held_to_its_own_place(self) -> None:
-        # Codex's final release-candidate review: a retirement queued on 0.12.20 has no snapshot of its replacement,
+        # A retirement queued on 0.12.20 has no snapshot of its replacement,
         # which another computer moved to project Q before the upgraded computer sent it.
         records = sync.table_for("records")
         here = make_repository(self.root / "p-repo", "https://git.example.com/team/p.git")
@@ -587,7 +587,7 @@ class ExchangeTests(TemporaryFolder):
         self.assertEqual("active", sync.read_row(self.server.connection, records, old)["status"])
 
     def test_a_step_waiting_for_its_replacements_move_is_judged_after_it(self) -> None:
-        # Codex's check of 06882b3: the replacement is still in Q on the server while the change that moves it to
+        # The replacement is still in Q on the server while the change that moves it to
         # P, which the step names, has not arrived: the step waits, and is taken once the move is in.
         records = sync.table_for("records")
         here = make_repository(self.root / "p-repo", "https://git.example.com/team/p.git")
@@ -613,7 +613,7 @@ class ExchangeTests(TemporaryFolder):
         self.assertEqual("superseded", sync.read_row(self.server.connection, records, old.id)["status"])
 
     def test_a_replacement_into_a_chain_that_ends_out_of_use_is_refused(self) -> None:
-        # Codex's review of F8: another computer forgot the replacement; a computer that had not seen that
+        # Another computer forgot the replacement; a computer that had not seen that
         # retires a memory into it.
         records = sync.table_for("records")
         old = self.remember(self.a, "The queue is queue-1.")
@@ -850,7 +850,7 @@ class ExchangeTests(TemporaryFolder):
         self.assertEqual("2026-10-01T12:00:00Z", self.a.review("member:k-1:v")["reviewed_at"])
 
     def test_a_version_from_before_a_delete_never_brings_the_row_back(self) -> None:
-        # Codex design review, 2026-12-02: a computer that had not seen a delete recreated the row with an old
+        # A computer that had not seen a delete recreated the row with an old
         # version, such as a failure count after the review that cleared it completed.
         reviews = sync.table_for("reviews")
         key = "maintenance-failed:member:k-1:v"
@@ -926,7 +926,7 @@ class ExchangeTests(TemporaryFolder):
         self.assertTrue(exchange.release_lease(self.server, "maintenance", "c-b"))
 
     def test_a_full_copy_knows_each_rows_number_so_a_deleted_row_can_be_made_again(self) -> None:
-        # Codex implementation review, 2026-12-02: a computer starting from a copy recreates a row deleted before.
+        # A computer starting from a copy recreates a row deleted before.
         key = "maintenance-failed:member:k-1:v"
         row = {"scope_key": "maintenance:failed", "reviewed_at": NOW, "outcome": "failed", "failures": 1}
         [made] = exchange.apply_operations(self.server, "c-a", [
@@ -946,7 +946,7 @@ class ExchangeTests(TemporaryFolder):
         self.assertEqual("applied", again["result"])
 
     def test_a_granted_turn_is_renewed_only_while_it_is_the_same_turn(self) -> None:
-        # Codex design review, 2026-12-02: a renewal quietly started a new turn after another computer's.
+        # A renewal quietly started a new turn after another computer's.
         mine = exchange.take_lease(self.server, "maintenance", "c-a", seconds=600, now=NOW, want_grant=True)
         grant = mine["grant"]
         # Another process with the same key cannot take it, with or without asking for a grant.

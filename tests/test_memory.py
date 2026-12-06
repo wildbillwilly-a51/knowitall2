@@ -65,7 +65,7 @@ class MemoryTests(unittest.TestCase):
         self.assertNotIn(row.id + "]", self.recall(row.id))
 
     def test_the_id_of_a_replaced_memory_leads_to_what_stands_in_its_place(self) -> None:
-        # ChatGPT review 2026-12-02, F7: an older briefing, file or note still holds the id of a memory since
+        # An older briefing, file or note still holds the id of a memory since
         # corrected, and recall of it said only that no active memory was there (seen live for a real id).
         nothing = "No active referenced memory is available in scope"
         first = self.remember("The relay listens on port 1445.", source="observed").record
@@ -102,7 +102,7 @@ class MemoryTests(unittest.TestCase):
         self.assertIn(f"[{first.id}] was replaced; no active memory", self.recall(first.id))
 
     def test_the_scope_holds_for_a_replaced_memory_and_for_what_replaced_it(self) -> None:
-        # Codex plan review, 2026-12-03: neither the id asked for nor what stands in its place leaves its scope.
+        # Neither the id asked for nor what stands in its place leaves its scope.
         nothing = self.recall("k-0000000000")
         shared = self.remember("The staging relay is relay01.", source="observed").record
         private = self.memory.remember("The staging relay is relay02, behind the beta VPN.", project_path=self.other,
@@ -124,7 +124,7 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(nothing.replace("'all'", "'global'"), self.recall(hidden.id, scope="global"))
         self.assertIn(public.text, self.recall(hidden.id, scope="everywhere"))
         # From one project to another: the id asked for is found again only with scope 'everywhere', since the
-        # other project's folder would put this id out of scope (Codex implementation review, 2026-12-03).
+        # other project's folder would put this id out of scope.
         ours = self.remember("Alpha deploys from deploy01.", scope="project", source="observed").record
         theirs = self.memory.remember("Deploys run from deploy02 in beta.", project_path=self.other, scope="project",
                                       source="observed").record
@@ -166,7 +166,7 @@ class MemoryTests(unittest.TestCase):
             self.remember("The build server is build03.", replaces=old.record.id)
 
     def test_a_correction_of_one_detail_keeps_the_other_details_of_the_memory(self) -> None:
-        # Codex review of the pilot, 2026-12-02: "port 445" replacing "port 1445 and recovery page /status" made
+        # "port 445" replacing "port 1445 and recovery page /status" made
         # /status disappear from recall. A correction changes what is wrong and keeps the rest.
         old = self.remember("The NAS SMB service listens on port 1445 and its recovery page is /status.",
                             source="observed").record
@@ -221,13 +221,12 @@ class MemoryTests(unittest.TestCase):
             with self.subTest(operation):
                 self.assertEqual((False, Memory.DROPS_DETAILS), self.memory.may_supersede_checked(
                     older, part, actor="agent", operation=operation))
-        # Compared word by word: two ports do not become one, nor does a port move to another service (Codex
-        # review of this gate, 2026-12-02).
+        # Compared word by word: two ports do not become one, nor does a port move to another service.
         from knowitall2.learning.maintenance import correction_drops
 
         self.assertEqual(["ports", "1445", "and", "445"], correction_drops("The service listens on ports 1445 and 445.",
                                                                            "The service listens on port 8443."))
-        # Nothing in a word's place, or one word for several, drops a claim (Codex design review, 2026-12-02).
+        # Nothing in a word's place, or one word for several, drops a claim.
         self.assertEqual(["and", "compresses"], correction_drops("Restic encrypts and compresses backups.",
                                                                  "Restic encrypts backups."))
         self.assertEqual(["and", "compresses"], correction_drops("Restic encrypts and compresses backups.",
@@ -267,7 +266,7 @@ class MemoryTests(unittest.TestCase):
             "The fix is deployed and nas01 runs the old build."))
         self.assertEqual(["yet", "not"], correction_drops("The fix is not deployed. The page is yet to load.",
                                                           "The fix is deployed. The page is to load."))
-        # Each time word goes with the "not" it qualifies, in its phrase (Codex review, 2026-12-03).
+        # Each time word goes with the "not" it qualifies, in its phrase.
         self.assertEqual(["still", "not"], correction_drops("X is not cached while Y still runs.",
                                                             "X is cached while Y runs."))
         self.assertEqual(["longer", "not"], correction_drops("The job is not using the longer timeout.",
@@ -278,7 +277,7 @@ class MemoryTests(unittest.TestCase):
                                          "The cache is not warm. Replication is healthy.",
                                          disputed="Replication is not healthy"))
         self.assertEqual([], correction_drops("The fix is not deployed yet on nas01.", "The fix is deployed on nas01."))
-        # Where it is unclear what the time word qualifies, it counts (Codex review, 2026-12-03).
+        # Where it is unclear what the time word qualifies, it counts.
         for before, after, disputed in (
                 ("Hold the device still. Not all LEDs are on.", "Hold the device. All LEDs are on.", None),
                 ("Hold the device still. Not all LEDs are on.", "Hold the device. All LEDs are on.",
@@ -317,7 +316,7 @@ class MemoryTests(unittest.TestCase):
                                                         "Restic backs up to nas02 nightly.", disputed="nas01"))
         self.assertEqual([], correction_drops("Restic encrypts backups on nas01 nightly.",
                                               "Restic encrypts backups on nas02 nightly.", disputed="nas01"))
-        # A "not" added at the quote's edge turns around what the quote did not name (Codex implementation review).
+        # A "not" added at the quote's edge turns around what the quote did not name.
         self.assertEqual(["not"], correction_drops("Restic backs up to nas01 nightly.",
                                                    "Restic backs up to nas01 not nightly.", disputed="nas01"))
         self.assertEqual(["not"], correction_drops("Restic backs up to nas01 nightly.",
@@ -334,7 +333,7 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual((True, ""), self.memory.may_supersede_checked(older, part, actor="learner", operation="rule"))
 
     def test_a_correction_of_one_detail_does_not_turn_another_around(self) -> None:
-        # ChatGPT review 2026-12-02, F1 (confirmed by Claude Code and Codex, 2026-12-03): the words free to change
+        # The words free to change
         # beside a correction were the search's stopwords, so "and" to "or", "from" to "to" and "if" to "unless"
         # passed with it, with the final pass's quote and without one.
         from knowitall2.learning.maintenance import correction_drops
@@ -376,7 +375,7 @@ class MemoryTests(unittest.TestCase):
                                                             "Stop the service and sync nas02."))
         self.assertEqual(["tell"], correction_drops("Deploys tell the owner about nas01.",
                                                     "Deploys page the owner about nas02.", disputed="nas01"))
-        # "can" to "cannot" is one "not" added, as "cannot" to "can" is one removed (Codex plan review, 2026-12-03).
+        # "can" to "cannot" is one "not" added, as "cannot" to "can" is one removed.
         for before, after in (("The agent can restart nas01.", "The agent cannot restart nas01."),
                               ("The agent cannot restart nas01.", "The agent can restart nas01."),
                               ("The agent can restart nas01.", "The agent can't restart nas01."),
@@ -386,8 +385,7 @@ class MemoryTests(unittest.TestCase):
                 self.assertEqual([], correction_drops(before, after))
         self.assertEqual(["cannot", "nas01"], correction_drops("The agent can restart nas01.",
                                                               "The agent cannot restart nas02."))
-        # Another such word in its place is a second change, whichever way the "not" goes (Codex implementation
-        # review, 2026-12-03).
+        # Another such word in its place is a second change, whichever way the "not" goes.
         self.assertEqual(["can", "won't"], correction_drops("The agent can restart.", "The agent won't restart."))
         self.assertEqual(["won't"], correction_drops("The agent won't restart.", "The agent can restart."))
         self.assertEqual(["shouldn't"], correction_drops("The agent shouldn't restart.", "The agent must restart."))
@@ -397,8 +395,7 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(["needn't"], correction_drops("The agent needn't restart.", "The agent should restart."))
         self.assertEqual(["should", "needn't"], correction_drops("The agent should restart.",
                                                                  "The agent needn't restart."))
-        # One "not" form that comes in stands for one word that goes: a second one is a claim that is lost (Codex
-        # release review, 2026-12-04).
+        # One "not" form that comes in stands for one word that goes: a second one is a claim that is lost.
         self.assertEqual(["must", "mustn't"], correction_drops(
             "Someone has to verify the backup. You must. So must I.", "Someone has to verify the backup. You mustn't."))
         self.assertEqual(["can", "cannot"], correction_drops(
@@ -431,7 +428,6 @@ class MemoryTests(unittest.TestCase):
                     elif second not in own:
                         self.assertTrue(there and back)   # one "not" form for another: two "not"s
         # Only a word that counts as a "not" is a "not" form: a path that ends in "n't" is a word like any other
-        # (Codex release review, 2026-12-04: it went with its change uncounted, beside the host's).
         self.assertEqual(["/srv/don't", "nas01"], correction_drops("Logs are in /srv/Don't on nas01.",
                                                                   "Logs are in /srv/Do on nas02."))
         self.assertEqual(["/srv/do", "nas01"], correction_drops("Logs are in /srv/Do on nas01.",
@@ -451,7 +447,7 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual([], correction_drops("The build server is build01.", "A build server was build02."))
 
     def test_a_correction_keeps_a_capital_letter_that_changes_what_is_meant(self) -> None:
-        # Codex review, 2026-12-03: the comparison lowered every word, so "rsync -R" became "rsync -r" beside a
+        # The comparison lowered every word, so "rsync -R" became "rsync -r" beside a
         # correction of the schedule.
         from knowitall2.learning.maintenance import correction_drops
 
@@ -472,8 +468,8 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(["`-r`"], correction_drops(both, "Use `-r` nightly and `-a` weekly.", disputed="`-R`"))
         self.assertEqual(["`-r`"], correction_drops(both, "Use `-x` nightly and `-a` weekly.", disputed="`-R`"))
         # Both comparisons count, the one as written and the one in any case: a "not" moved from behind a path
-        # to before it, with the path written the other way, is a "not" that changed (Codex release review,
-        # 2026-12-04: lined up as written alone, the "not" stood still and the path's change was the quoted one).
+        # to before it, with the path written the other way, is a "not" that changed. In the exact comparison
+        # alone, the "not" stood still and the path's change was the quoted one.
         self.assertEqual(["not"], correction_drops("Use /srv/Shared, not /srv/archive.",
                                                    "Use not /srv/shared but /srv/archive.", disputed="/srv/Shared"))
         # A path from the folder one is in, too (the dots before it are not part of the word compared).
@@ -494,8 +490,7 @@ class MemoryTests(unittest.TestCase):
                                               "The job should run with `-a` nightly.", disputed="`-R`"))
         self.assertEqual(["weekly"], correction_drops("Mount /mnt/Backup weekly.", "Mount /mnt/backup2 nightly.",
                                                       disputed="/mnt/backup"))
-        # A quote is not moved from the place it was always found to one that only resembles it (Codex release
-        # review, 2026-12-04): quoted in small letters, it stays at the phrase written without backticks.
+        # A quote is not moved from the place it was always found to one that only resembles it: quoted in small letters, it stays at the phrase written without backticks.
         twice = "Use `--FORCE` nas01 for staging and --Force nas01 for production."
         self.assertEqual(["`--force`", "nas01"], correction_drops(
             twice, "Use `--safe` nas02 for staging and --Force nas01 for production.", disputed="--force nas01"))
@@ -859,7 +854,7 @@ class MemoryTests(unittest.TestCase):
         self.assertIn(server.record.id, self.recall("buildbox quagga"))
 
     def test_a_shared_alias_or_a_name_inside_a_longer_one_names_no_other_system(self) -> None:
-        # Codex review: two servers sharing the alias "backup", and "Alpha Console" also naming "Alpha".
+        # Two servers sharing the alias "backup", and "Alpha Console" also naming "Alpha".
         first = self.remember("Reach the first box through relay one.", kind="procedure")
         second = self.remember("Reach the second box through relay two.", kind="procedure")
         self.catalog(first.record.id, system="nasone", facet="access", aliases=("backup",))
@@ -885,7 +880,7 @@ class MemoryTests(unittest.TestCase):
         self.catalog(route.record.id, system="nas1", facet="access")
         self.catalog(sign_in.record.id, system="nas1", facet="signin")
         self.catalog(other.record.id, system="nas1", facet="access")
-        # Times as the store never writes them: unreadable, and without a zone (Codex review).
+        # Times as the store never writes them: unreadable, and without a zone.
         self.store.connection.execute("UPDATE records SET confirmed_at = 'unknown' WHERE id = ?", (route.record.id,))
         self.store.connection.execute("UPDATE records SET confirmed_at = '2026-12-05' WHERE id = ?", (other.record.id,))
         text = self.recall("nas1 quagga")
@@ -1247,13 +1242,13 @@ class GateTests(unittest.TestCase):
                          self.memory.supersede_checked(known.id, lossy.id, actor="maintenance", operation="duplicate"))
         self.assertEqual(("active", "observed"), self.state(known.id))
         # An explicit correction may change details, but never on weaker evidence, and a path must say what it
-        # is (Codex review of the gate, 2026-10-24).
+        # is.
         weaker = self.memory.remember("The NAS is nas02 (checked).", subjects=["nas"]).record
         self.assertEqual("weaker evidence", self.memory.supersede_checked(known.id, weaker.id, actor="learner",
                                                                           operation="correct"))
         self.assertEqual("unknown operation 'tidy'", self.memory.supersede_checked(known.id, lossy.id,
                                                                                    actor="learner", operation="tidy"))
-        # It changes what the review quoted as wrong and keeps the rest (Codex review of the pilot, 2026-12-02).
+        # It changes what the review quoted as wrong and keeps the rest.
         self.assertEqual("it would drop details it does not correct", self.memory.supersede_checked(
             known.id, lossy.id, actor="learner", operation="correct", reason="corrected"))
         self.assertEqual("done", self.memory.supersede_checked(known.id, lossy.id, actor="learner",
@@ -1274,8 +1269,7 @@ class GateTests(unittest.TestCase):
         self.memory.forget(saved.id)
         self.memory.restore(saved.id, by_user=True)
         self.assertEqual(("active", "user_stated"), self.state(saved.id))
-        # And an agent's restore never undoes the user's retirement of their own rule or decision (Codex review
-        # of the gate, 2026-10-24).
+        # An agent's restore preserves the user's retirement of their own rule or decision.
         rule = self.memory.remember("Always squash commits before merging.", kind="rule", source="user").record
         self.memory.forget(rule.id, by_user=True)
         self.assertIn("only the user restores it", self.memory.restore(rule.id))
@@ -1396,7 +1390,7 @@ class ConfirmationDateTests(unittest.TestCase):
                                                           self.store.get(other.id).confirmed_at))
 
     def test_a_rule_imported_over_a_known_memory_is_dated_when_the_user_said_it(self) -> None:
-        # Codex's final review of F3: the promotion was dated December for a rule the archive dates June.
+        # The promotion was dated December for a rule the archive dates June.
         known = self.remember("Always sign release tags.", kind="note").record
         unknown = self.remember("Always squash before merging.", kind="note").record
         self.clock.value = self.DECEMBER

@@ -145,7 +145,7 @@ def load_settings() -> LearnerSettings:
     if "model_chosen" not in learning and isinstance(learning.get("model"), str) and learning["model"]:
         # Saved before the mark existed (0.12.0 and earlier). Every such install already had its former default
         # moved by an update, so a model other than today's Claude default was chosen; a Codex model, which an
-        # update moved only from Codex's fast model, counts as chosen too (Codex's review of step A).
+        # update moved only from Codex's fast model, counts as chosen too.
         chosen["model_chosen"] = learning.get("backend", defaults.backend) != "claude-cli" \
             or learning["model"] != CLAUDE_MODEL
     old_wait = learning.get("idle_minutes")
@@ -432,14 +432,14 @@ class LearnerState:
         started = [{**call, "origin": "user"} for call in other_calls(self.path.parent) if isinstance(call, dict)]
         # Reservations made at the call boundary count too, each call once: one this state recorded (or the user's
         # calls file) is counted from there; one it never recorded, because the run stopped before saving, from
-        # its reservation (``budget``; Codex design review, 2026-12-02).
+        # its reservation (``budget``).
         recorded = {call.get("attempt") for call in [*self.calls, *started] if isinstance(call, dict)}
         try:
             reservations = budget.counted(self.path.parent)
             reserved = [entry for entry in reservations if entry["attempt"] not in recorded]
         except budget.Unreadable as exc:
             # What was spent is unknown: every budget counts as spent, so no budgeted call is made until the
-            # reservations can be read again (Codex implementation review, 2026-12-02).
+            # reservations can be read again.
             from .. import journal
             journal.problem("budget", f"the record of model calls could not be read, so no budgeted call is made "
                                       f"until it can: {exc}")
