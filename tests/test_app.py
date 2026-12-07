@@ -312,6 +312,17 @@ class ScreenTests(AppTestCase):
         journal.problem("learning", "learning stopped: Not logged in")
         _, data, _ = self.request("GET", "/api/problems")
         self.assertEqual(["learning stopped: Not logged in"], [item["message"] for item in data["problems"]])
+        self.assertEqual([("learning", 1)], [(group["kind"], group["count"]) for group in data["groups"]])
+        # Recorded problems are troubleshooting notes, never a Needs-you alarm on Home.
+        _, overview, _ = self.request("GET", "/api/overview")
+        self.assertNotIn("problem", " ".join(item["text"] for item in overview["health"]["items"]).lower())
+        self.assertEqual(["learning"], [group["kind"] for group in overview["problems"]])
+        status, cleared, _ = self.request("POST", "/api/problems/clear", body={})
+        self.assertEqual(200, status)
+        _, after, _ = self.request("GET", "/api/problems")
+        self.assertEqual(([], 1, cleared["cleared_at"]), (after["groups"], after["hidden"], after["cleared_at"]))
+        _, everything, _ = self.request("GET", "/api/problems?all=1")
+        self.assertEqual(1, everything["total"])
         with mock.patch("knowitall2.app.api.Store.open", side_effect=RuntimeError("disk gone")):
             status, body, _ = self.request("GET", "/api/overview")
         self.assertEqual(500, status)
@@ -380,7 +391,7 @@ class HomeTests(AppTestCase):
     def test_needs_you_keeps_reasons_and_addresses_in_the_details(self) -> None:
         learning = {"enabled": True, "engine_found": True, "engine": "Claude Code",
                     "last_run": {"outcome": "stopped", "summary": "Learning stopped: Not logged in as someone@example.com"}}
-        health = api._health(learning, [], [], [], 0)
+        health = api._health(learning, [], 0)
         sharing = {"problem_status": 500, "agents": ["codex"], "problem": "HTTP 500 from https://memory.example.com",
                    "problem_kind": "server", "address": "https://memory.example.com", "stuck": False}
         api._add_sharing_health(health, sharing)

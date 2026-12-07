@@ -212,6 +212,10 @@ p { margin: 0; }
 .ev[data-stage="problem"] .icon { background: var(--bad-soft); color: var(--bad); }
 .ev[data-stage="question"] .icon { background: var(--warn-soft); color: var(--warn); }
 .ev[data-stage="you"] .icon { background: var(--accent-soft); color: var(--accent-text); }
+.ev[data-stage="handled"] .icon { background: var(--ok-soft); color: var(--ok); }
+.problem-group .s > p.small { margin: 2px 0 6px; color: var(--muted); }
+.problem-group ul.plain { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 8px; }
+.problem-group ul.plain .exact { margin: 2px 0 0; }
 .ev .s { min-width: 0; }
 .ev .sentence { overflow-wrap: anywhere; }
 .ev .meta { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 4px; }

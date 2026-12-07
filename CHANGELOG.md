@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.14.7 (2026-12-07)
+
+The computers and the server both change. Update the server to see the
+grouped hiccups on each computer's page; an older server shows each
+computer's newest entry instead.
+
+- **Problems no longer sound an alarm.** Home's Needs you used to count every
+  problem recorded in the last week, though almost all were hiccups
+  KnowItAll2 handles by itself, such as waiting out a usage limit. Needs you
+  now lists only what is wrong right now and what to do about it.
+- **Hiccups, explained.** Activity's Problems tab is now Hiccups. It shows the
+  last 30 days, with repeats folded into one line per kind: what happened in
+  plain words, what KnowItAll2 does about it, whether it is normal,
+  unexpected or needs a person, how often, and whether it happened in the
+  last day. The raw entries are under Technical details, and Clear the list
+  hides what you have seen.
+
 ## 0.14.6 (2026-12-07)
 
 The server changes; computers can stay on 0.14.5.

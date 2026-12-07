@@ -578,12 +578,45 @@ function eventRow(event, { isNew = false } = {}) {
   </li>`;
 }
 
+// How serious one kind of problem is, in the person's words: most are hiccups KnowItAll2 handles itself.
+const SEVERITY = {
+  normal: { stage: 'handled', icon: 'ok', chip: 'ok', words: 'Normal · handled on its own' },
+  unexpected: { stage: 'question', icon: 'problem', chip: 'warn', words: 'Unexpected · it carried on' },
+  needs_you: { stage: 'problem', icon: 'problem', chip: 'bad', words: 'Needs a person' },
+};
+
+function problemStatus(group) {
+  // Whether it is still going on is told by time: a hiccup not seen for a day has stopped for now.
+  return group.recent ? html`<span class="chip warn">Happened in the last day</span>`
+    : html`<span class="chip ok">Not seen since ${timeTag(group.last_at)}</span>`;
+}
+
 function problemRow(problem) {
-  return html`<li class="ev" data-stage="problem">
-    <span class="icon">${icon('problem')}</span>
-    <div class="s"><div class="sentence">Something went wrong in ${problem.source}.</div>
-      ${details(html`<p class="exact">${problem.message}</p>`)}</div>
-    ${timeTag(problem.at)}
+  if (!problem.title) {
+    // A report from a computer older than the grouped problems: one raw entry.
+    return html`<li class="ev" data-stage="question">
+      <span class="icon">${icon('problem')}</span>
+      <div class="s"><div class="sentence">Recorded by ${problem.source}.</div>
+        ${details(html`<p class="exact">${problem.message}</p>`)}</div>
+      ${timeTag(problem.at)}
+    </li>`;
+  }
+  const severity = SEVERITY[problem.severity] || SEVERITY.unexpected;
+  const times = problem.count === 1 ? 'Once' : `${number(problem.count)} times`;
+  const examples = problem.examples || [];
+  const shown = problem.count > examples.length ? ` (the latest ${examples.length})` : '';
+  return html`<li class="ev problem-group" data-stage="${severity.stage}">
+    <span class="icon">${icon(severity.icon)}</span>
+    <div class="s">
+      <div class="sentence">${problem.title}</div>
+      <p class="small">${problem.meaning}</p>
+      <div class="meta"><span class="chip ${severity.chip}">${severity.words}</span>${problemStatus(problem)}
+        <span class="muted small">${times}${problem.count > 1 ? html`, first ${timeTag(problem.first_at)}` : ''}</span>
+        ${examples.length ? details(html`<p class="small muted">What was recorded${shown}, for whoever troubleshoots it:</p>
+          <ul class="plain">${examples.map((item) => html`<li><span class="muted small">${timeTag(item.at)} · ${item.source}</span><p class="exact">${item.message}</p></li>`)}</ul>`, { show: 'Technical details' }) : ''}
+      </div>
+    </div>
+    ${timeTag(problem.last_at)}
   </li>`;
 }
 
@@ -668,7 +701,7 @@ function needsYou(data) {
     return html`<section class="all-clear" aria-label="Needs you">
       <span class="ok-icon">${icon('ok')}</span>
       <div><strong>Nothing needs you right now.</strong>
-        <span class="muted">Checked: your agents’ connection settings, learning, ${data.sharing ? 'sharing, ' : ''}and problems in the last 7 days.</span></div>
+        <span class="muted">Checked: your agents’ connection settings, learning, ${data.sharing ? 'sharing, ' : ''}and questions for you.</span></div>
     </section>`;
   }
   return html`<section class="attention" aria-labelledby="attn-title">
@@ -1928,7 +1961,7 @@ function bindLearningSettings(data) {
 /* ---------- Activity ---------- */
 
 const GROUPS = [
-  ['all', 'Everything'], ['use', 'Look-ups'], ['learning', 'Learning'], ['changes', 'Memory changes'], ['problems', 'Problems'],
+  ['all', 'Everything'], ['use', 'Look-ups'], ['learning', 'Learning'], ['changes', 'Memory changes'], ['problems', 'Hiccups'],
 ];
 
 VIEWS.activity = async (args, params, token) => {
@@ -1936,15 +1969,48 @@ VIEWS.activity = async (args, params, token) => {
   const run = params.get('run');
   const memory = params.get('memory');
   if (group === 'problems' && !run && !memory) {
-    const data = await load(token, '/api/problems');
+    const all = params.get('all') === '1';
+    const path = '/api/problems' + (all ? '?all=1' : '');
+    const data = await load(token, path);
+    const counts = { normal: 0, unexpected: 0, needs_you: 0 };
+    // An old one that needed a person is history: if it were still true, Home would say so.
+    data.groups.forEach((item) => { const key = item.severity === 'needs_you' && !item.recent ? 'unexpected' : item.severity; counts[key] = (counts[key] || 0) + 1; });
+    const summary = !data.groups.length ? ''
+      : counts.needs_you ? 'One of these may need a person. If it is still true, Home shows it under Needs you with what to do.'
+      : counts.unexpected ? 'Nothing here needs you. Some were unexpected; KnowItAll2 carried on, and the technical details help an agent look into them if they keep happening.'
+      : 'Nothing here needs you: KnowItAll2 handled all of these on its own.';
+    const toggle = all ? html`<a href="#/activity?group=problems">Hide the cleared ones</a>`
+      : data.hidden ? html`<a href="#/activity?group=problems&all=1">Show the ${plural(data.hidden, 'cleared one')}</a>` : '';
+    const cleared = data.cleared_at ? html`<p class="muted small">List cleared ${timeTag(data.cleared_at)}. ${toggle}</p>` : '';
+    const clearable = data.groups.length && !all && !COMPUTER;
     setMain(html`<div class="page">
       ${activityHead(group)}
-      <section class="card">${data.problems.length ? html`<ul class="feed">${data.problems.map(problemRow)}</ul>`
-        : html`<div class="empty"><h3>No problems</h3>If something goes wrong, such as learning failing or an agent not reaching KnowItAll2, it shows up here.</div>`}</section>
+      <section class="card">
+        <div class="card-head"><h2>Hiccups</h2>${clearable ? html`<button type="button" class="btn small" id="clear-problems">Clear the list</button>` : ''}</div>
+        <p class="muted">When something does not go as planned, KnowItAll2 notes it here for troubleshooting; this shows the last 30 days. Most sort themselves out. Anything wrong right now that needs you shows on Home under Needs you, not here.</p>
+        ${summary ? html`<p><strong>${summary}</strong></p>` : ''}
+        ${cleared}
+        ${data.groups.length ? html`<ul class="feed">${data.groups.map(problemRow)}</ul>`
+          : html`<div class="empty"><h3>Nothing to show</h3>${data.cleared_at && !all ? 'Nothing has gone wrong since the list was cleared.' : 'Nothing has gone wrong lately.'}</div>`}
+      </section>
     </div>`, token);
+    const button = document.getElementById('clear-problems');
+    if (button) {
+      button.addEventListener('click', async () => {
+        button.disabled = true;
+        try {
+          const result = await api('/api/problems/clear', { method: 'POST', body: {} });
+          toast(result.message);
+          route({ scroll: false, quiet: true });
+        } catch (error) {
+          toast(error.message, true);
+          button.disabled = false;
+        }
+      });
+    }
     state.refresh = async () => {
-      const fresh = await load(token, '/api/problems');
-      if (fresh.problems.length !== data.problems.length) route({ scroll: false, quiet: true });
+      const fresh = await load(token, path);
+      if (fresh.total !== data.total) route({ scroll: false, quiet: true });
     };
     return;
   }
@@ -2113,7 +2179,7 @@ function computerBody(item) {
         </section>
         ${agents}
         ${report.problems.length ? html`<section class="card" aria-labelledby="problems-title">
-          <div class="card-head"><h2 id="problems-title">Problems this week</h2></div>
+          <div class="card-head"><h2 id="problems-title">Hiccups this week</h2><span class="sub">For troubleshooting; anything that needs a person shows above</span></div>
           <ul class="feed">${report.problems.map(problemRow)}</ul>
         </section>` : ''}
       </div>

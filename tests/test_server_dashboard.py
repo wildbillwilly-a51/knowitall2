@@ -13,7 +13,7 @@ from unittest import mock
 import _support  # noqa: F401  (keeps the journal out of the real data home)
 from test_server_admin import PASSWORD, Browser
 
-from knowitall2 import device
+from knowitall2 import device, journal
 from knowitall2.memory import Memory
 from knowitall2.remote import RemoteClient, RemoteError
 from knowitall2.server import devices, open_store
@@ -300,8 +300,16 @@ class ComputerReportTests(unittest.TestCase):
     def test_the_report_is_the_apps_home_numbers_kept_small(self) -> None:
         from knowitall2.app import api
 
+        journal._last_problem.clear()
+        journal.problem("learning", "learning stopped: You've hit your weekly limit")
         with mock.patch.object(api, "engine_path", return_value=None):
             report = device.snapshot()
+        # Grouped hiccups, with the newest example as at/source/message for a server older than the grouping.
+        [group] = report["problems"]
+        self.assertEqual(("usage-limit", "normal", 1, "learning"),
+                         (group["kind"], group["severity"], group["count"], group["source"]))
+        self.assertEqual(group["last_at"], group["at"])
+        self.assertNotIn("examples", group)
         for name in ("computer", "version", "at", "health", "learning", "stages", "recent", "agents", "daily"):
             self.assertIn(name, report)
         self.assertLessEqual(len(json.dumps(report).encode("utf-8")), device.MAX_BYTES)

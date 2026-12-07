@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from .. import __version__, catalog, journal, review
+from .. import __version__, catalog, journal, problems as problem_log, review
 from ..agents import AGENT_NAMES, adapter_for, server_launch
 from ..learning import finder, moments
 from ..learning.extractor import find_claude_cli, find_codex_cli
@@ -33,6 +33,8 @@ APP_AGENT = "app"
 KEPT_OUTCOMES = ("saved", "updated", "saved with a question")
 CHART_DAYS = 14
 RECENT_EVENTS = 8
+# How far back the Hiccups page reaches by default (the log itself keeps more, capped by size).
+PROBLEM_DAYS = 30
 # What each Activity filter shows. "all" leaves out single candidates, which a
 # learning run summarizes; the Learning filter has them.
 ACTIVITY_GROUPS: dict[str, tuple[str, ...]] = {
@@ -179,8 +181,8 @@ def overview(query, body, match) -> dict[str, Any]:
         systems = len([count for key, count in store.system_memory_counts().items() if key and count])
         stages = _stages(store, today=today, now=now, period=periods["today"])
     state = LearnerState()
-    problems_week = journal.read_problems(since=_iso(now - timedelta(days=7)))
-    problems_day = [item for item in problems_week if item["at"] >= _iso(now - timedelta(days=1))]
+    # The problem log is for troubleshooting, not an alarm: Home's health judges what is wrong now.
+    problems_week = problem_log.read(since=_iso(now - timedelta(days=7)), now=now)
     updated = _updated_since_start()
     agents = agent_status()
     if updated:
@@ -196,7 +198,7 @@ def overview(query, body, match) -> dict[str, Any]:
         "engines": _engines_view(settings, today=today, now=now),
     }
     sharing = _sharing()
-    health = _health(learning, agents, problems_day, problems_week, questions, updated=updated)
+    health = _health(learning, agents, questions, updated=updated)
     _add_sharing_health(health, sharing)
     return {
         "version": __version__, "now": _iso(now), "updated_to": updated,
@@ -211,7 +213,8 @@ def overview(query, body, match) -> dict[str, Any]:
         },
         "questions": questions,
         "questions_in_progress": looking,
-        "problems": problems_week[:5],
+        # This week's problems, grouped (what a computer's report shows on the server); none of it is an alarm.
+        "problems": problems_week["groups"][:5],
         "agents": agents,
         "recent": recent,
         "latest": latest,
@@ -337,7 +340,20 @@ def activity(query, body, match) -> dict[str, Any]:
 
 
 def problems(query, body, match) -> dict[str, Any]:
-    return {"problems": journal.read_problems(limit=200)}
+    """Recorded problems, grouped and explained; cleared ones only when asked for (``all=1``)."""
+
+    include_cleared = _one(query, "all") == "1"
+    since = _iso(datetime.now(timezone.utc) - timedelta(days=PROBLEM_DAYS))
+    grouped = problem_log.read(since=since, include_cleared=include_cleared)
+    cleared = None if include_cleared else grouped["cleared_at"]
+    raw = [item for item in journal.read_problems(since=since) if cleared is None or item["at"] > cleared]
+    return {**grouped, "problems": raw}
+
+
+def problems_clear(query, body, match) -> dict[str, Any]:
+    """Hide the problems recorded so far: the person has seen them. The raw log is kept for troubleshooting."""
+
+    return {"cleared_at": problem_log.clear(), "message": "Cleared. Only problems from now on will show."}
 
 
 def doctor(query, body, match) -> dict[str, Any]:
@@ -1135,8 +1151,7 @@ def _daily(store: Store, *, now: datetime, shift: int) -> list[dict[str, Any]]:
     return list(days.values())
 
 
-def _health(learning: dict, agents: list, problems_day: list, problems_week: list, questions: int,
-            updated: str | None = None) -> dict[str, Any]:
+def _health(learning: dict, agents: list, questions: int, updated: str | None = None) -> dict[str, Any]:
     """Whether KnowItAll2 is working, in plain words, with what to do about anything that is not."""
 
     items: list[dict[str, Any]] = []
@@ -1171,13 +1186,9 @@ def _health(learning: dict, agents: list, problems_day: list, problems_week: lis
                 {"label": "How to fix", "hint": fix} if fix else None,
                 detail="Settings that are off: " + names + ". " + " ".join(
                     f"{check['name']}: {check['detail']}" for check in failed))
-    if problems_day:
-        noun = "problem was" if len(problems_day) == 1 else "problems were"
-        add("problem", f"{len(problems_day)} {noun} recorded in the last 24 hours.",
-            {"label": "Show problems", "route": "#/activity?group=problems"})
-    elif problems_week:
-        add("attention", f"{len(problems_week)} problem(s) were recorded in the last 7 days.",
-            {"label": "Show problems", "route": "#/activity?group=problems"})
+    # Recorded problems are not counted here (decided 2026-12-07): almost all of them are hiccups KnowItAll2
+    # handles by itself, and a count of them read as an alarm. What is actually wrong now is checked above
+    # and below; the grouped log stays on the Activity page for troubleshooting.
     if not learning["enabled"]:
         add("attention", "Learning is off, so KnowItAll2 only knows what agents save on purpose.",
             {"label": "Learning settings", "route": "#/learning"})
@@ -1302,6 +1313,7 @@ ROUTES: list[tuple[str, str, Any]] = [
     ("GET", r"/api/trace", trace),
     ("GET", r"/api/activity", activity),
     ("GET", r"/api/problems", problems),
+    ("POST", r"/api/problems/clear", problems_clear),
     ("POST", r"/api/doctor", doctor),
     ("GET", r"/api/memories", memories),
     ("GET", r"/api/projects", projects),

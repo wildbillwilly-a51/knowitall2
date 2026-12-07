@@ -51,7 +51,7 @@ def snapshot() -> dict[str, Any]:
         "memories": overview["memories"],
         "questions": overview["questions"],
         "questions_in_progress": overview["questions_in_progress"],
-        "problems": [{name: item.get(name) for name in ("at", "source", "message")} for item in overview["problems"]],
+        "problems": [_problem_group(item) for item in overview["problems"]],
         "agents": overview["agents"],
         "recent": overview["recent"][:RECENT_EVENTS],
         "stages": overview["stages"],
@@ -63,6 +63,15 @@ def snapshot() -> dict[str, Any]:
     while report["recent"] and len(json.dumps(report, ensure_ascii=False).encode("utf-8")) > MAX_BYTES:
         report["recent"] = report["recent"][:len(report["recent"]) // 2]
     return report
+
+
+def _problem_group(group: dict[str, Any]) -> dict[str, Any]:
+    """One grouped problem for the server's page, with its newest example as at/source/message for older servers."""
+
+    newest = (group.get("examples") or [{}])[0]
+    return {**{name: group.get(name) for name in (
+        "kind", "title", "meaning", "severity", "count", "first_at", "last_at", "recent")},
+        "at": group.get("last_at"), "source": newest.get("source"), "message": newest.get("message")}
 
 
 def due(*, now: datetime | None = None, force: bool = False) -> bool:
