@@ -285,31 +285,39 @@ def trace(query, body, match) -> dict[str, Any]:
         if not examples:
             return {"example": None, "count": 0, "used_examples": False}
         event = examples[skip % len(examples)]
-        record_id = event["record_ids"][0]
-        record = store.get(record_id)
-        current, seen = record, set()
-        # Bounded, as Memory._standing: a pair synced out of order may name each other.
-        while (current is not None and current.status == "superseded" and current.superseded_by
-               and current.id not in seen and len(seen) < Memory.REPLACEMENT_STEPS):
-            seen.add(current.id)
-            current = store.get(current.superseded_by)
-        notes = store.notes_for([record_id])
-        uses = store.uses_of(record_id, since=event["at"], limit=3) if record else []
-    note = notes.get(record_id) or {}
+        example = trace_example(
+            store, event["record_ids"][0], text=event["summary"],
+            chat={"agent": event["agent"], "project_name": event["project_name"],
+                  "at": event["details"].get("said_at") or event["at"]},
+            learned={"at": event["at"], "outcome": event["outcome"], "kind": event["details"].get("kind")})
+    return {"count": len(examples), "used_examples": bool(ordered), "example": example}
+
+
+def trace_example(store: Any, record_id: str, *, chat: dict[str, Any], learned: dict[str, Any],
+                  text: str = "") -> dict[str, Any]:
+    """One memory's path for Follow one memory: the chat, its learning, where it stands, and its first uses after.
+
+    ``text`` stands in for a memory that is gone. The server's dashboard builds its computers' examples with it too.
+    """
+
+    record = store.get(record_id)
+    current, seen = record, set()
+    # Bounded, as Memory._standing: a pair synced out of order may name each other.
+    while (current is not None and current.status == "superseded" and current.superseded_by
+           and current.id not in seen and len(seen) < Memory.REPLACEMENT_STEPS):
+        seen.add(current.id)
+        current = store.get(current.superseded_by)
+    note = store.notes_for([record_id]).get(record_id) or {}
+    uses = store.uses_of(record_id, since=learned["at"], limit=3) if record else []
     return {
-        "count": len(examples),
-        "used_examples": bool(ordered),
-        "example": {
-            "chat": {"agent": event["agent"], "project_name": event["project_name"],
-                     "at": event["details"].get("said_at") or event["at"]},
-            "learned": {"at": event["at"], "outcome": event["outcome"], "kind": event["details"].get("kind")},
-            "memory": {"id": record_id, "headline": note.get("headline"), "system_name": note.get("system_name"),
-                       "text": record.text if record else event["summary"],
-                       "verification": record.verification if record else None,
-                       "status": record.status if record else "gone",
-                       "current_id": current.id if current is not None and current.id != record_id else None},
-            "uses": uses,
-        },
+        "chat": chat,
+        "learned": learned,
+        "memory": {"id": record_id, "headline": note.get("headline"), "system_name": note.get("system_name"),
+                   "text": record.text if record else text,
+                   "verification": record.verification if record else None,
+                   "status": record.status if record else "gone",
+                   "current_id": current.id if current is not None and current.id != record_id else None},
+        "uses": uses,
     }
 
 

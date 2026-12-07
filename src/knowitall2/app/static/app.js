@@ -647,11 +647,7 @@ function homePage(data) {
           : html`<ul class="feed" id="feed" aria-live="polite"></ul><p class="muted" id="feed-empty">Activity appears here as your agents use KnowItAll2.</p>`}
       </section>
       <div class="stack">
-        <section class="card" aria-labelledby="trace-title">
-          <div class="card-head"><h2 id="trace-title">Follow one memory</h2><button type="button" class="link-button" id="another" hidden>Show another</button></div>
-          <p class="muted small">A real example of the loop, from a chat to the moment an agent was given what was learned.</p>
-          <div id="trace"><div class="skeleton" aria-hidden="true"><i></i><i class="short"></i><i></i></div></div>
-        </section>
+        ${traceCard()}
         <section class="card" aria-labelledby="connections-title">
           <div class="card-head"><h2 id="connections-title">Connections</h2><button type="button" class="btn small" data-action="doctor">Check everything</button></div>
           <div id="connections">${connections(data)}</div>
@@ -754,8 +750,20 @@ function connections(data, { checkable = true } = {}) {
 function bindHome(token) {
   const doctor = main().querySelector('[data-action="doctor"]');
   if (doctor) doctor.addEventListener('click', runDoctor);
-  const another = document.getElementById('another');
-  another.addEventListener('click', () => { state.traceSkip += 1; loadTrace(token); });
+  bindTrace(token);
+}
+
+// Follow one memory: on Home, and on a computer's page on the server's dashboard (built there from the shared memory).
+function traceCard() {
+  return html`<section class="card" aria-labelledby="trace-title">
+    <div class="card-head"><h2 id="trace-title">Follow one memory</h2><button type="button" class="link-button" id="another" hidden>Show another</button></div>
+    <p class="muted small">A real example of the loop, from a chat to the moment an agent was given what was learned.</p>
+    <div id="trace"><div class="skeleton" aria-hidden="true"><i></i><i class="short"></i><i></i></div></div>
+  </section>`;
+}
+
+function bindTrace(token, path) {
+  document.getElementById('another').addEventListener('click', () => { state.traceSkip += 1; loadTrace(token, path); });
 }
 
 // Refresh Home's numbers in place, so opened details and the feed stay as they are.
@@ -840,11 +848,11 @@ function travel(from, to) {
   ], { duration: 800, easing: 'ease-in-out' }).onfinish = () => dot.remove();
 }
 
-async function loadTrace(token) {
+async function loadTrace(token, path = '/api/trace') {
   const target = document.getElementById('trace');
   const another = document.getElementById('another');
   try {
-    const data = await api('/api/trace?skip=' + state.traceSkip);
+    const data = await api(path + '?skip=' + state.traceSkip);
     if (token !== state.gen) return;
     target.innerHTML = part(traceView(data));
     another.hidden = !data.count || data.count < 2;
@@ -856,7 +864,7 @@ async function loadTrace(token) {
 function traceView(data) {
   const example = data.example;
   if (!example) {
-    return html`<p class="muted">No memory has been learned from a chat in the last month yet. When one is, this shows its path from the chat to an agent that was given it.</p>`;
+    return html`<p class="muted">${data.empty || 'No memory has been learned from a chat in the last month yet. When one is, this shows its path from the chat to an agent that was given it.'}</p>`;
   }
   const { chat, learned, memory, uses } = example;
   const agent = agentWord(chat.agent);
@@ -864,7 +872,7 @@ function traceView(data) {
   return html`<ol class="trace">
     <li data-stage="agents"><span class="icon">${icon('agents')}</span><div>
       <div class="when">${timeTag(chat.at)}</div>
-      <div class="what">${agent === 'KnowItAll2' ? 'A chat' : html`${agent} was working in a chat`}${chat.project_name ? html` in <b>${chat.project_name}</b>` : ''}</div></div></li>
+      <div class="what">${agent === 'KnowItAll2' ? 'A chat' : html`${agent} was working in a chat`}${chat.project_name ? html` in <b>${chat.project_name}</b>` : ''}${chat.computer ? html` on <b>${chat.computer}</b>` : ''}</div></div></li>
     <li data-stage="learns"><span class="icon">${icon('learns')}</span><div>
       <div class="when">${timeTag(learned.at)}</div>
       <div class="what">KnowItAll2 read the chat and ${kept}${memory.system_name ? html` about <b>${memory.system_name}</b>` : ''}</div>
@@ -2119,11 +2127,16 @@ function computerBody(item) {
 async function computerPage(id, token) {
   const data = await load(token, '/api/computers/' + encodeURIComponent(id));
   const item = data.computer;
+  const trace = '/api/computers/' + encodeURIComponent(id) + '/trace';
   setMain(html`<div class="page">
     ${pageHead(item.name, html`${seenWords(item)}`, { back: ['#/computers', 'Computers'] })}
     ${item.live ? html`<p><a class="btn primary" href="/dashboard/computers/${item.id}/">Open its app, live</a></p>` : html`<p class="muted small">Its app is not answering now, so this is what it last reported. When it runs, this computer opens as its own app.</p>`}
     <div id="computer" class="stack">${computerBody(item)}</div>
+    ${traceCard()}
   </div>`, token);
+  state.traceSkip = 0;
+  bindTrace(token, trace);
+  loadTrace(token, trace);
   state.refresh = async () => {
     const fresh = await load(token, '/api/computers/' + encodeURIComponent(id));
     if (fresh.computer.reported_at !== item.reported_at || fresh.computer.last_seen_at !== item.last_seen_at) {

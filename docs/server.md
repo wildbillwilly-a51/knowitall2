@@ -125,7 +125,7 @@ computer with a version before 0.14.0 is listed without a report. The
 dashboard also shows the shared memory. It only reads: make changes in a
 computer's app. A computer marked **live** opens as its own app, exactly as
 it looks on that computer, read live from it; one whose app is not running
-shows what it last reported.
+shows what it last reported, with Follow one memory built from the shared memory.
 
 ## Backups
 

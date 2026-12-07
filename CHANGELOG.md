@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.14.6 (2026-12-07)
+
+The server changes; computers can stay on 0.14.5.
+
+- **Follow one memory on every computer's page on the server.** A computer
+  whose app is not running (asleep, off, or an older version) now shows the
+  same Follow one memory card as its own app: a memory it learned from a
+  chat, and the lookups on any computer that later returned it. The server
+  builds it from the shared memory. A live computer shows its own app's card
+  as before.
+
 ## 0.14.5 (2026-12-06)
 
 Only the computers change; the server can stay on 0.14.4.

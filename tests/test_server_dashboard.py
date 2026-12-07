@@ -152,6 +152,45 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(self.browser.request("GET", "/dashboard/api/memories?kind=nonsense")[0], 400)
 
 
+    def test_a_computers_page_follows_one_memory_it_learned(self) -> None:
+        self.sign_in()
+        self.agent("laptop")
+        path = f"/dashboard/api/computers/{devices.device_id('laptop')}/trace"
+        status, data, _ = self.browser.request("GET", path)
+        self.assertEqual((status, data["example"]), (200, None))
+        self.assertIn("Nothing laptop learned", data["empty"])
+        store = open_store(self.home / "knowitall2.db")
+        try:
+            with store.transaction():
+                for record_id, computer, agent, at in (
+                        ("k-used", "laptop", "learner", "2026-12-01T10:00:00Z"),
+                        ("k-newest", "laptop", "learner", "2026-12-02T10:00:00Z"),
+                        ("k-saved", "laptop", "codex", "2026-12-03T10:00:00Z"),
+                        ("k-desktop", "desktop", "learner", "2026-12-03T10:00:00Z")):
+                    store.insert_record(
+                        record_id=record_id, kind="fact", text=f"Fact {record_id}.", subjects=[], tags=[],
+                        scope="global", project_id=None, verification="observed", source_kind="agent",
+                        source_agent=agent, content_hash=record_id, now=at, source_session="chat-1",
+                        source_computer=computer, confirmed_at="2026-12-01T09:00:00Z")
+            store.log_usage(at="2026-11-30T10:00:00Z", operation="recall", agent="codex", project_id=None,
+                            query="before", record_ids=["k-newest"])
+            store.log_usage(at="2026-12-04T10:00:00Z", operation="briefing", agent="claude-code", project_id=None,
+                            query=None, record_ids=["k-used", "k-desktop"])
+        finally:
+            store.close()
+        data = self.browser.request("GET", path)[1]
+        # Only what this computer learned; the one an agent was later given comes first.
+        self.assertEqual((data["count"], data["used_examples"]), (1, True))
+        example = data["example"]
+        self.assertEqual(example["memory"]["id"], "k-used")
+        self.assertEqual(example["chat"], {"agent": None, "project_name": None, "at": "2026-12-01T09:00:00Z",
+                                           "computer": "laptop"})
+        self.assertEqual(example["learned"]["at"], "2026-12-01T10:00:00Z")
+        self.assertEqual([(use["operation"], use["agent"]) for use in example["uses"]], [("briefing", "claude-code")])
+        self.assertEqual(self.browser.request("GET", "/dashboard/api/computers/dev-000000000000/trace")[0], 404)
+        self.assertEqual(Browser(self.server.port).request("GET", path)[0], 401)
+
+
 class LiveComputerTests(DashboardTests):
     """A computer's own app on the dashboard, its reads relayed to the computer and answered there."""
 

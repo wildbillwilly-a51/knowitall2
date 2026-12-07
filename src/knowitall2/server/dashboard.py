@@ -9,7 +9,10 @@ computers (``devices``).
 
 Each computer also has its own page, ``/dashboard/computers/<id>/``: that
 computer's app exactly as it looks there, with every read answered live by
-the computer itself through the relay (``relay``). It only reads too.
+the computer itself through the relay (``relay``). It only reads too. A
+computer whose app is not answering shows its last report instead, and
+Follow one memory built here from the shared memory: what it learned, and the
+lookups any computer later made that returned it (``_computer_trace``).
 """
 
 from __future__ import annotations
@@ -124,6 +127,44 @@ def _computer(handler: Any, store: Store, query: dict[str, list[str]], match: re
     return {"now": handler.server.clock(), "computer": found}
 
 
+# How many of a computer's newest learned memories Follow one memory chooses among.
+TRACE_CANDIDATES = 200
+
+
+def _computer_trace(handler: Any, store: Store, query: dict[str, list[str]], match: re.Match) -> dict[str, Any]:
+    """Follow one memory for one computer, from the shared memory: one it learned from a chat, and its later uses.
+
+    The app's own example comes from that computer's journal, which the server does not have; the server has each
+    memory with the computer that learned it and every computer's lookups. The newest learned memory an agent was
+    later given, or the newest learned when none was; ``skip`` picks an earlier one (Show another)."""
+
+    found = devices.computer(store, match.group("id"), now=handler.server.clock())
+    if found is None:
+        raise api.NotFound("That computer is not connected to this server.")
+    skip = max(api._integer(query, "skip") or 0, 0)
+    rows = store.connection.execute(
+        "SELECT r.id, r.kind, r.text, r.created_at, r.confirmed_at, p.name AS project_name FROM records r "
+        "LEFT JOIN projects p ON p.id = r.project_id "
+        "WHERE r.source_agent = 'learner' AND r.source_computer = ? COLLATE NOCASE "
+        "ORDER BY r.created_at DESC, r.seq DESC LIMIT ?",
+        (found["name"], TRACE_CANDIDATES),
+    ).fetchall()
+    if not rows:
+        return {"example": None, "count": 0, "used_examples": False,
+                "empty": f"Nothing {found['name']} learned from a chat is in the shared memory yet. When it is, this "
+                         "shows its path from the chat to an agent that was given it."}
+    used = store.used_since(rows[-1]["created_at"])
+    ordered = [row for row in rows if used.get(row["id"], "") >= row["created_at"]]
+    examples = ordered or rows
+    row = examples[skip % len(examples)]
+    said = row["confirmed_at"] if row["confirmed_at"] and row["confirmed_at"] < row["created_at"] else row["created_at"]
+    example = api.trace_example(
+        store, row["id"], text=row["text"],
+        chat={"agent": None, "project_name": row["project_name"], "at": said, "computer": found["name"]},
+        learned={"at": row["created_at"], "outcome": "kept", "kind": row["kind"]})
+    return {"count": len(examples), "used_examples": bool(ordered), "example": example}
+
+
 def _system(handler: Any, store: Store, query: dict[str, list[str]], match: re.Match) -> dict[str, Any]:
     """A system's profile, without the parts that look in a computer's own folders."""
 
@@ -158,6 +199,7 @@ ROUTES: list[tuple[str, Callable[..., Any]]] = [
     (r"/dashboard/api/overview", _overview),
     (r"/dashboard/api/computers", _computers),
     (r"/dashboard/api/computers/(?P<id>dev-[0-9a-f]{12})", _computer),
+    (r"/dashboard/api/computers/(?P<id>dev-[0-9a-f]{12})/trace", _computer_trace),
     (r"/dashboard/api/memories", _app_route(api.memories)),
     (r"/dashboard/api/memories/(?P<id>[A-Za-z0-9_.:-]{1,64})", _app_route(api.memory_detail)),
     (r"/dashboard/api/projects", _app_route(api.projects)),
