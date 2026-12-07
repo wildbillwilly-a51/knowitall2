@@ -78,7 +78,7 @@ class ClaudeCodeAdapter(AgentAdapter):
     def restart_hint(self) -> str:
         return f"Quit and reopen Claude Code, then run `{cli_command('doctor')}` to confirm it kept the registration."
 
-    def preflight(self) -> None:
+    def preflight(self, launch: ServerLaunch | None = None) -> None:
         if not self.config_path.is_file():
             raise AgentError(
                 f"{self.config_path} was not found. Open Claude Code once so it creates its settings, "

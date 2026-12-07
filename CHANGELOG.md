@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.14.8 (2026-12-07)
+
+Only the computers change; the server can stay on 0.14.7.
+
+- **Codex setup no longer breaks when Codex edits its settings.** KnowItAll2
+  used to mark its entry in Codex's `config.toml` with BEGIN and END comment
+  lines. When Codex deleted and re-added that entry, it dropped the BEGIN
+  line, and setup and update then stopped with "damaged KnowItAll2 block"
+  until the file was edited by hand (GitHub issue 2). KnowItAll2 now finds its
+  entry by name and recognizes it by what it runs, so Codex can move or drop
+  comments freely. Old BEGIN and END lines are removed at the next update
+  while Codex is closed; every other line of the file stays as it was.
+- **Safer Codex setup.** An entry named knowitall2 that runs another program
+  is never changed or removed, connecting to a server spends its one-use join
+  code only when setup can finish, and a damaged value in KnowItAll2's entry
+  is rewritten instead of stopping the health check.
+
 ## 0.14.7 (2026-12-07)
 
 The computers and the server both change. Update the server to see the

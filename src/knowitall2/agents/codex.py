@@ -1,12 +1,14 @@
 """Codex adapter: an MCP entry in ``config.toml``, the knowitall2 Skill, session hooks, and a block in AGENTS.md.
 
-- In ``config.toml``, KnowItAll2 edits only its own marked block, and tables
-  of its server entry found outside it (setup moves them into the block,
-  uninstall removes them). Keys and tables of the entry that setup does not
-  write, such as ``enabled`` or a tool's approval, are kept. Every other
-  byte of the file is preserved, and the edited file is validated before it
-  replaces the original. No copy of the file is made, because agent
-  configuration can hold other servers' credentials.
+- In ``config.toml``, KnowItAll2 edits only the tables of its own server
+  entry, found by their headers and recognized by what they start (a Python
+  running ``-m knowitall2 serve``), never by comment markers: Codex rewrites
+  the file and moves or drops comments. Setup rewrites the entry where its
+  first table was; uninstall removes every table of it. Keys and tables of
+  the entry that setup does not write, such as ``enabled`` or a tool's
+  approval, are kept. Every other byte of the file is preserved, and the
+  edited file is validated before it replaces the original. No copy of the
+  file is made, because agent configuration can hold other servers' credentials.
 - A short block in the user's global ``AGENTS.md`` (or ``AGENTS.override.md``
   when there is one, since Codex then reads only that) makes KnowItAll2 part
   of how every chat orients itself.
@@ -32,6 +34,7 @@ import shlex
 import string
 import sys
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any
 
@@ -58,8 +61,13 @@ from .base import (
     write_text_atomic,
 )
 
-BEGIN = "# BEGIN knowitall2 (managed by `knowitall2 setup codex`; remove with `knowitall2 uninstall codex`)"
-END = "# END knowitall2"
+# A label above KnowItAll2's server entry, for a person reading the file; nothing depends on it.
+LABEL = "# knowitall2: written by `knowitall2 setup codex`; remove with `knowitall2 uninstall codex`"
+# Before 0.14.8 the entry sat between these lines. Codex treats a comment above a table as part of that table, so
+# deleting and re-adding the entry dropped BEGIN and left END (GitHub issue 2), and Codex inserts new tables above
+# the file's last comment, inside the block. The entry is now found by its tables; setup removes these lines.
+LEGACY_BEGIN = "# BEGIN knowitall2 (managed by `knowitall2 setup codex`; remove with `knowitall2 uninstall codex`)"
+LEGACY_END = "# END knowitall2"
 HOOK_LAUNCHER = "codex_session_start.py"
 HOOK_MATCHER = "startup|resume|clear|compact"
 HOOK_TIMEOUT_SECONDS = 30
@@ -115,7 +123,7 @@ class CodexAdapter(AgentAdapter):
         return ("Start Codex, open /hooks and trust the KnowItAll2 SessionStart, Stop, UserPromptSubmit, and PostToolUse "
                 "hooks once, " + doctor)
 
-    def preflight(self) -> None:
+    def preflight(self, launch: ServerLaunch | None = None) -> None:
         if not self.installed():
             raise AgentError(f"Codex does not appear to be installed: {self.home} does not exist.")
         ensure_skill_installable(self.skills_dir)
@@ -124,12 +132,26 @@ class CodexAdapter(AgentAdapter):
             _event_groups(hooks, event, self.hooks_path)
         text = self._read_config()
         parsed = _parse(text, self.config_path)
-        if _block_span(text, self.config_path) is None:
-            _foreign_server_check(parsed, self.config_path)
+        _foreign_server_check(parsed, self.config_path)
+        if launch is not None:
+            # The same plan setup carries out, so a one-use join code is spent only when setup can finish.
+            _registration(text, parsed, launch, self.config_path)
         instructions.ensure_editable(self.instructions_path)
 
+    def tidy_needed(self) -> bool:
+        """Whether config.toml still holds the old BEGIN/END lines around a working entry: update removes them."""
+
+        try:
+            text = self._read_config()
+            parsed = _parse(text, self.config_path)
+            entry = (parsed.get("mcp_servers") or {}).get(SERVER_NAME)
+            return not (entry is not None and _foreign_entry(entry)) and \
+                _find_ours(text, parsed, self.config_path).markers is not None
+        except AgentError:
+            return False
+
     def setup(self, launch: ServerLaunch) -> list[str]:
-        self.preflight()
+        self.preflight(launch)
         changes = [change for change in (self._register_server(launch), self._install_hook(launch)) if change]
         skill_change = install_skill(self.skills_dir)
         if skill_change:
@@ -165,43 +187,13 @@ class CodexAdapter(AgentAdapter):
     def _register_server(self, launch: ServerLaunch) -> str | None:
         for _ in range(_WRITE_ATTEMPTS):
             text = self._read_config()
-            original = _parse(text, self.config_path)
-            if _block_span(text, self.config_path) is None:
-                _foreign_server_check(original, self.config_path)
-            newline = "\r\n" if "\r\n" in text else "\n"
-            # Keys and tables of the entry that setup does not write (such as `enabled`, or a tool's approval) are
-            # the user's or Codex's: they are written into the block again, and any outside it (Codex adds a table
-            # at the end of the file) move into it.
-            kept = _kept_settings(original)
-            block = render_block(launch, newline, kept)
-            base = _without_stray_tables(text)
-            span = _block_span(base, self.config_path)
-            if span is None:
-                if not base or base.endswith(newline * 2):
-                    separator = ""
-                elif base.endswith(newline):
-                    separator = newline
-                else:
-                    separator = newline * 2
-                updated = base + separator + block + newline
-            else:
-                # Codex appends new tables (such as a hook's trust record) at the end of
-                # the file, which can be inside this block; keep them, after the block.
-                foreign = _foreign_lines(base[span[0]:span[1]], newline)
-                after = newline * 2 + newline.join(foreign) if foreign else ""
-                updated = base[: span[0]] + block + after + base[span[1]:]
-            if updated == text:
+            plan = _registration(text, _parse(text, self.config_path), launch, self.config_path)
+            if plan is None:
                 return None
-            parsed = _parse(updated, self.config_path, after_edit=True)
-            if (not launch_matches((parsed.get("mcp_servers") or {}).get(SERVER_NAME), launch)
-                    or _kept_settings(parsed) != kept):
-                raise AgentError("The rendered Codex entry did not read back as expected; nothing was changed.")
-            if _without_ours(parsed) != _without_ours(original):
-                raise AgentError("Editing the Codex settings would change more than KnowItAll2's entry; nothing was changed.")
             # Codex may have saved its settings meanwhile; then start again from what it wrote.
             if self._read_config() == text:
-                write_text_atomic(self.config_path, updated)
-                return f"registered the knowitall2 MCP server in {self.config_path}"
+                write_text_atomic(self.config_path, plan[0])
+                return plan[1]
         raise AgentError(f"{self.config_path} kept changing while setup ran; close Codex and run setup again.")
 
     def _unregister_server(self) -> str | None:
@@ -211,25 +203,13 @@ class CodexAdapter(AgentAdapter):
             text = self._read_config()
             original = _parse(text, self.config_path)
             entry = (original.get("mcp_servers") or {}).get(SERVER_NAME)
-            had_block = _block_span(text, self.config_path) is not None
-            if not had_block and (entry is None or _foreign_entry(entry)):
+            if entry is not None and _foreign_entry(entry):
+                return None   # another program's entry, and the file, are left exactly as they are
+            found = _find_ours(text, original, self.config_path)
+            if entry is None and found.markers is None:
                 return None
-            newline = "\r\n" if "\r\n" in text else "\n"
-            # Tables of the entry outside the block go too: left with no command, they would stop Codex from
-            # loading its settings at all.
-            updated = _without_stray_tables(text)
-            span = _block_span(updated, self.config_path)
-            if span is not None:
-                start, end = span
-                foreign = _foreign_lines(updated[start:end], newline)
-                if foreign:
-                    updated = updated[:start] + newline.join(foreign) + updated[end:]
-                else:
-                    if updated[end:].startswith(newline):
-                        end += len(newline)
-                    if updated[:start].endswith(newline * 2):
-                        start -= len(newline)
-                    updated = updated[:start] + updated[end:]
+            # Every table of the entry goes: one left with no command would stop Codex from loading its settings.
+            updated = found.markers if entry is None else found.removed()
             parsed = _parse(updated, self.config_path, after_edit=True)
             if SERVER_NAME in (parsed.get("mcp_servers") or {}):
                 raise AgentError(f"Part of mcp_servers.{SERVER_NAME} in {self.config_path} is not in a table of its own, "
@@ -241,10 +221,12 @@ class CodexAdapter(AgentAdapter):
             if updated.strip():
                 write_text_atomic(self.config_path, updated)
             else:
-                # Only KnowItAll2's block was in the file; Codex treats a
+                # Only KnowItAll2's entry was in the file; Codex treats a
                 # missing config the same as an empty one.
                 self.config_path.unlink()
-            if had_block:
+            if entry is None:
+                return f"removed the old KnowItAll2 marker lines from {self.config_path}"
+            if "command" in entry:
                 return f"removed the knowitall2 MCP server from {self.config_path}"
             return f"removed the mcp_servers.{SERVER_NAME} settings left in {self.config_path}"
         raise AgentError(f"{self.config_path} kept changing; close Codex and run uninstall again.")
@@ -255,11 +237,16 @@ class CodexAdapter(AgentAdapter):
         try:
             text = self._read_config()
             parsed = _parse(text, self.config_path)
-            span = _block_span(text, self.config_path)
+            entry = (parsed.get("mcp_servers") or {}).get(SERVER_NAME)
+            if not (entry is not None and _foreign_entry(entry)):
+                _registration(text, parsed, launch, self.config_path)   # promise a setup only if it could finish
         except AgentError as exc:
             return [Check("Codex config", False, str(exc), f"Fix {self.config_path}, then run: {self.setup_command()}")]
-        entry = (parsed.get("mcp_servers") or {}).get(SERVER_NAME)
-        if span is None or entry is None:
+        if entry is not None and _foreign_entry(entry):
+            registration = Check("Codex registration", False,
+                                 f"mcp_servers.{SERVER_NAME} in {self.config_path} starts another program",
+                                 f"Remove or rename that entry, then run: {self.setup_command()}")
+        elif entry is None:
             registration = Check("Codex registration", False, "KnowItAll2 is not registered", f"Run: {self.setup_command()}")
         elif not launch_matches(entry, launch):
             registration = Check(
@@ -549,7 +536,7 @@ def render_block(launch: ServerLaunch, newline: str = "\n", kept: dict[str, Any]
 
     kept = kept or {}
     lines = [
-        BEGIN,
+        LABEL,
         f"[mcp_servers.{SERVER_NAME}]",
         f"command = {_toml_string(launch.command)}",
         "args = [" + ", ".join(_toml_string(argument) for argument in launch.args) + "]",
@@ -561,7 +548,6 @@ def render_block(launch: ServerLaunch, newline: str = "\n", kept: dict[str, Any]
     for key, value in kept.items():
         if isinstance(value, dict):
             lines.extend(_toml_table(("mcp_servers", SERVER_NAME, key), value))
-    lines.append(END)
     return newline.join(lines)
 
 
@@ -613,87 +599,167 @@ def _toml_value(value: Any) -> str:
 _TABLE_HEADER = re.compile(r"^\s*\[\[?\s*(.+?)\s*\]\]?\s*(#.*)?$")
 
 
-def _foreign_lines(block_text: str, newline: str) -> list[str]:
-    """Lines inside KnowItAll2's markers that belong to other tables, without surrounding blank lines."""
-
-    inner = block_text.split(newline)[1:-1]
-    foreign: list[str] = []
-    ours = True
-    for line in inner:
-        header = _TABLE_HEADER.match(line)
-        if header:
-            name = header.group(1)
-            ours = name == f"mcp_servers.{SERVER_NAME}" or name.startswith(f"mcp_servers.{SERVER_NAME}.")
-        if not ours:
-            foreign.append(line)
-    while foreign and not foreign[0].strip():
-        foreign.pop(0)
-    while foreign and not foreign[-1].strip():
-        foreign.pop()
-    return foreign
-
-
 def _foreign_server_check(parsed: dict, path: Path) -> None:
-    """Refuse a server named knowitall2 outside KnowItAll2's managed block that is not KnowItAll2's. Tables of
-    KnowItAll2's own entry left there (such as a tool's approval, with no command) are taken into the block."""
+    """Refuse a server named knowitall2 that is not KnowItAll2's. Tables of KnowItAll2's own entry left behind
+    (such as a tool's approval, with no command) are taken into the entry."""
 
     entry = (parsed.get("mcp_servers") or {}).get(SERVER_NAME)
     if entry is not None and _foreign_entry(entry):
         raise AgentError(
-            f"{path} already defines mcp_servers.{SERVER_NAME} outside KnowItAll2's managed "
-            "block. Remove that entry, then run setup again."
+            f"{path} already defines mcp_servers.{SERVER_NAME} for another program; nothing was changed. "
+            "Remove or rename that entry, then run setup again."
         )
 
 
 def _foreign_entry(entry: object) -> bool:
-    """Whether an entry named knowitall2 starts some other server."""
+    """Whether an entry named knowitall2 starts some other server. One with nothing to start (no command, url,
+    args or env, such as a tool's approval left behind) is KnowItAll2's leftover; one that starts anything is
+    KnowItAll2's only when setup could have written it."""
 
     if not isinstance(entry, dict):
         return True
-    if "command" not in entry and "url" not in entry:
+    if not {"command", "url", "args", "env"} & entry.keys():
         return False
-    args = entry.get("args")
-    return not (isinstance(args, list) and "knowitall2" in args and "serve" in args)
+    return not _own_entry(entry)
 
 
-def _without_stray_tables(text: str) -> str:
-    """``text`` without the tables of KnowItAll2's entry outside its block.
+@dataclass(frozen=True)
+class _Found:
+    """KnowItAll2's server entry in config.toml's text, found by its table headers."""
 
-    Each goes from its header to its last line before the next table or the
-    block, with the blank lines after it (at the end of the file, before it);
-    comments just before the next table stay with that table.
-    """
+    kept: list[str]      # the file's lines without KnowItAll2's tables, their label, and old marker lines
+    at: int | None       # the index in ``kept`` where its first table was (None: it has no table)
+    markers: str | None  # the text with only the old marker lines removed (None: there were none)
+    problem: str | None  # why its tables cannot be removed safely (None: they can)
+    at_end: bool         # whether its last table ended the file
 
-    lines = text.splitlines(keepends=True)
-    keep = [True] * len(lines)
+    def removed(self) -> str:
+        """The file without KnowItAll2's entry, and without the blank lines that separated it from the end of the
+        file; refused when that would not be exactly the entry."""
 
-    def drop(start: int, last: int) -> None:
+        if self.problem:
+            raise AgentError(self.problem)
+        kept = list(self.kept)
+        while self.at_end and kept and not kept[-1].strip():
+            kept.pop()
+        return "".join(kept)
+
+
+def _find_ours(text: str, parsed: dict, path: Path) -> _Found:
+    """Where KnowItAll2's entry is, and whether it can be removed safely: without its tables the file must have none
+    of the entry and every other setting unchanged. Each table goes from its header (with the label just above it)
+    to its last line before the next table, with the blank lines after it; comments just before the next table
+    stay with that table. Every other line, blank ones included, is kept as it is."""
+
+    lines = _physical_lines(text)
+    # Old BEGIN/END lines go, but only those TOML agrees are comments (one inside a multiline string is not).
+    marker_lines = {index for index, line in enumerate(lines) if line.strip() in (LEGACY_BEGIN, LEGACY_END)
+                    and _loads("".join(lines[:index] + lines[index + 1:])) == parsed}
+    markers = "".join(line for index, line in enumerate(lines) if index not in marker_lines) if marker_lines else None
+    lines = [line for index, line in enumerate(lines) if index not in marker_lines]
+    drop = [False] * len(lines)
+    starts: list[int] = []
+
+    def close(start: int, last: int) -> None:
         end = last + 1
         while end < len(lines) and not lines[end].strip():
             end += 1
-        if end == len(lines):
-            while start > 0 and not lines[start - 1].strip():
-                start -= 1
-        keep[start:end] = [False] * (end - start)
+        if start > 0 and lines[start - 1].strip() == LABEL:
+            start -= 1
+        drop[start:end] = [True] * (end - start)
+        starts.append(start)
 
-    inside, start, last = False, None, 0
+    start: int | None = None
+    last = 0
     for index, line in enumerate(lines):
-        stripped = line.strip()
-        path = _table_path(line)
-        if path is None and stripped not in (BEGIN, END):
+        table = _table_path(line)
+        if table is None:
+            stripped = line.strip()
             if start is not None and stripped and not stripped.startswith("#"):
                 last = index
             continue
         if start is not None:
-            drop(start, last)
+            close(start, last)
             start = None
-        if stripped in (BEGIN, END):
-            inside = stripped == BEGIN
-        elif not inside and path[:2] == ("mcp_servers", SERVER_NAME):
+        if table[:2] == ("mcp_servers", SERVER_NAME):
             start = last = index
     if start is not None:
-        drop(start, last)
-    return "".join(line for line, kept in zip(lines, keep) if kept)
+        close(start, last)
+    kept = [line for line, dropped in zip(lines, drop) if not dropped]
+    rest = _loads("".join(kept))
+    problem = None
+    if rest is not None and SERVER_NAME in (rest.get("mcp_servers") or {}):
+        problem = (f"Part of mcp_servers.{SERVER_NAME} in {path} is not in a table of its own, so KnowItAll2 "
+                   "cannot edit it safely; nothing was changed. Remove those knowitall2 lines by hand, then "
+                   "run setup again.")
+    elif rest is None or _without_ours(rest) != _without_ours(parsed):
+        problem = (f"Removing KnowItAll2's tables from {path} would also change other settings (a value there "
+                   "looks like one of its tables), so nothing was changed. Remove the mcp_servers.knowitall2 "
+                   "tables by hand, then run setup again.")
+    at = sum(1 for dropped in drop[:min(starts)] if not dropped) if starts else None
+    return _Found(kept, at, markers, problem, bool(drop) and drop[-1])
+
+
+def _physical_lines(text: str) -> list[str]:
+    """The lines of ``text`` as TOML ends them, at LF (CRLF ends with it): unlike ``str.splitlines``, never at a
+    character such as U+2028 that TOML keeps inside a comment or string."""
+
+    lines = [line + "\n" for line in text.split("\n")]
+    lines[-1] = lines[-1][:-1]
+    return lines if lines[-1] else lines[:-1]
+
+
+def _registration(text: str, parsed: dict, launch: ServerLaunch, path: Path) -> tuple[str, str] | None:
+    """What setup writes to config.toml for ``launch`` and how to describe it, or None when nothing needs writing.
+
+    Raises when setup cannot finish; preflight runs it to know that before anything changes.
+    """
+
+    _foreign_server_check(parsed, path)
+    found = _find_ours(text, parsed, path)
+    # Keys and tables of the entry that setup does not write (such as `enabled`, or a tool's approval) are the
+    # user's or Codex's: they are written into the entry again, and any found elsewhere move into it.
+    kept = _kept_settings(parsed)
+    if launch_matches((parsed.get("mcp_servers") or {}).get(SERVER_NAME), launch):
+        if found.markers is None:
+            return None   # registered as it should be, wherever its tables are and with or without its label
+        # Only the old lines go: whether the rest could be rewritten does not matter.
+        updated, change = found.markers, f"removed the old KnowItAll2 marker lines from {path}"
+    else:
+        if not _own_entry({"command": launch.command, "args": list(launch.args)}):
+            raise AgentError(f"KnowItAll2 would register {launch.command}, which it would not recognize as its own "
+                             "afterwards; nothing was changed.")
+        found.removed()
+        newline = "\r\n" if "\r\n" in text else "\n"
+        updated = _with_block(found, render_block(launch, newline, kept), newline)
+        change = f"registered the knowitall2 MCP server in {path}"
+    edited = _parse(updated, path, after_edit=True)
+    if (not launch_matches((edited.get("mcp_servers") or {}).get(SERVER_NAME), launch)
+            or _kept_settings(edited) != kept):
+        raise AgentError("The rendered Codex entry did not read back as expected; nothing was changed.")
+    if _without_ours(edited) != _without_ours(parsed):
+        raise AgentError("Editing the Codex settings would change more than KnowItAll2's entry; nothing was changed.")
+    return updated, change
+
+
+def _with_block(found: _Found, block: str, newline: str) -> str:
+    """The file with KnowItAll2's tables where its first table was (at the end if it had none)."""
+
+    at = len(found.kept) if found.at is None else found.at
+    before, after = "".join(found.kept[:at]), "".join(found.kept[at:])
+    if before and not before.endswith(newline):
+        before += newline
+    # A blank line (even one holding spaces) already separates it from what comes before.
+    lead = "" if not before or not found.kept[at - 1].strip() else newline
+    trail = newline if after.strip() and not after.startswith(newline) else ""
+    return before + lead + block + newline + trail + after
+
+
+def _loads(text: str) -> dict | None:
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return None
 
 
 def _table_path(line: str) -> tuple[str, ...] | None:
@@ -730,14 +796,24 @@ def _toml_string(value: str) -> str:
     return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
-def _block_span(text: str, path: Path) -> tuple[int, int] | None:
-    begins, ends = text.count(BEGIN), text.count(END)
-    if begins == 0 and ends == 0:
-        return None
-    if begins != 1 or ends != 1 or text.index(END) < text.index(BEGIN):
-        raise AgentError(f"{path} has a damaged KnowItAll2 block; restore it from a backup or remove the block by hand.")
-    start = text.index(BEGIN)
-    return start, text.index(END, start) + len(END)
+# What setup has written as KnowItAll2's server: a Python (which changes with each installation) running
+# ``-m knowitall2 serve`` after Python's own flags (-B, and -P in later versions).
+_OWN_FLAGS = ("-B", "-P")
+# python.exe, pythonw.exe, python3.12, python3.13t, python_d.exe, pypy3; setup refuses to write any other.
+_PYTHON = re.compile(r"(python|pypy)w?[0-9.]*[td]?(_d)?(\.exe)?", re.IGNORECASE)
+
+
+def _own_entry(entry: object) -> bool:
+    """Whether a server entry is one KnowItAll2's setup wrote: some Python running ``-m knowitall2 serve``."""
+
+    if not isinstance(entry, dict) or "url" in entry:
+        return False
+    command, args = entry.get("command"), entry.get("args")
+    if not isinstance(command, str) or not _PYTHON.fullmatch(PureWindowsPath(command).name):
+        return False
+    if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+        return False
+    return args[-3:] == ["-m", "knowitall2", "serve"] and all(arg in _OWN_FLAGS for arg in args[:-3])
 
 
 def _parse(text: str, path: Path, *, after_edit: bool = False) -> dict:

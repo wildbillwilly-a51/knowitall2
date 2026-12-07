@@ -113,7 +113,7 @@ class AgentAdapter:
     def installed(self) -> bool:
         raise NotImplementedError
 
-    def preflight(self) -> None:
+    def preflight(self, launch: ServerLaunch | None = None) -> None:
         """Raise :class:`AgentError` if setup could not finish, before setup (or a server connection) changes anything."""
 
     def setup(self, launch: ServerLaunch) -> list[str]:
@@ -124,6 +124,11 @@ class AgentAdapter:
 
     def checks(self, launch: ServerLaunch) -> list[Check]:
         raise NotImplementedError
+
+    def tidy_needed(self) -> bool:
+        """Whether setup would tidy the agent's settings although every check passes (update then runs it)."""
+
+        return False
 
     def refresh_hook_launcher(self, launch: ServerLaunch) -> str | None:
         """Bring an existing, outdated hook launcher up to date; returns a change description or ``None``.
@@ -351,10 +356,16 @@ def skill_check(adapter: "AgentAdapter", skills_dir: Path) -> Check:
 def launch_matches(entry: object, launch: ServerLaunch) -> bool:
     if not isinstance(entry, dict):
         return False
+    args, env = entry.get("args", []), entry.get("env", {})
+    # Malformed values (``env = false``, a value that is not text) differ from any launch, before any default is
+    # assumed: setup then writes the entry again.
+    if (not isinstance(args, (list, tuple)) or not all(isinstance(arg, str) for arg in args)
+            or not isinstance(env, dict) or not all(isinstance(value, str) for value in env.values())):
+        return False
     return (
         entry.get("command") == launch.command
-        and list(entry.get("args") or []) == list(launch.args)
-        and _effective_launch_env(dict(entry.get("env") or {})) == _effective_launch_env(launch.env)
+        and list(args) == list(launch.args)
+        and _effective_launch_env(dict(env)) == _effective_launch_env(launch.env)
     )
 
 
@@ -368,7 +379,10 @@ def _effective_launch_env(environment: dict[str, str]) -> dict[str, str]:
     value = normalized.get(HOME_ENVIRONMENT_VARIABLE)
     if value:
         default = (Path.home() / ".knowitall2").resolve()
-        location = Path(value).expanduser()
+        try:
+            location = Path(value).expanduser()   # ~name of an account that does not exist raises
+        except (RuntimeError, OSError):
+            return normalized
         if location.is_absolute() and os.path.normcase(str(location.resolve())) == os.path.normcase(str(default)):
             normalized.pop(HOME_ENVIRONMENT_VARIABLE)
     return normalized

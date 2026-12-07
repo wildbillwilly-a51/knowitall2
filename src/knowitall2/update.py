@@ -271,7 +271,10 @@ def finish(*, previous: str, unchanged: bool, codex_running=None) -> int:
             refreshed = None
             journal.problem("update", f"the {adapter.display_name} hook launcher could not be refreshed: {exc}")
         outdated = [check for check in adapter.checks(launch) if not check.ok]
-        if not outdated:
+        # Settings that work but hold something older versions left (Codex's old BEGIN/END lines) are tidied
+        # when it is safe to write them; an open Codex can save over its config.toml, so then they wait.
+        tidy = not outdated and adapter.tidy_needed() and not (name == "codex" and running())
+        if not outdated and not tidy:
             lines.append(f"- {adapter.display_name}: {f'updated ({refreshed})' if refreshed else 'already up to date'}.")
             continue
         # The Skill and the instructions block are KnowItAll2's own text, which agents only read.

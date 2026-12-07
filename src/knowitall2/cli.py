@@ -526,7 +526,7 @@ def _run_agent_command(arguments: argparse.Namespace) -> int:
             return 1
         # A join code works once: spend it only when setup can finish afterwards.
         try:
-            adapter.preflight()
+            adapter.preflight(server_launch())
         except (AgentError, OSError) as exc:
             print(f"knowitall2: {exc}", file=sys.stderr)
             return 1

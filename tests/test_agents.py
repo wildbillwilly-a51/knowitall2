@@ -14,7 +14,7 @@ from knowitall2.agents import AgentError, ServerLaunch, server_launch
 from knowitall2.agents.base import JsonFile, render_hook_launcher, launch_matches, launcher_matches
 from knowitall2.agents.claude_code import ClaudeCodeAdapter, hook_launcher_path
 from knowitall2.agents import claude_code, codex, instructions
-from knowitall2.agents.codex import BEGIN, CodexAdapter, windows_command
+from knowitall2.agents.codex import CodexAdapter, windows_command
 from knowitall2.memory import Memory
 from knowitall2.paths import database_path
 from knowitall2.store import Store
@@ -40,27 +40,32 @@ class CodexAdapterTests(unittest.TestCase):
         self.environment.stop()
         self.temporary.cleanup()
 
-    def test_setup_adds_a_valid_block_keeps_the_rest_and_is_idempotent(self) -> None:
+    def tables(self, launch: ServerLaunch = LAUNCH) -> str:
+        """The entry as setup writes it, without its label line and final newline."""
+
+        return codex.render_block(launch).split("\n", 1)[1]
+
+    def test_setup_adds_its_entry_keeps_the_rest_and_is_idempotent(self) -> None:
         self.assertEqual(4, len(self.adapter.setup(LAUNCH)))
         self.assertIn("## KnowItAll2 memory", (self.codex_home / "AGENTS.md").read_text(encoding="utf-8"))
-        text = self.config.read_text(encoding="utf-8")
-        self.assertTrue(text.startswith(self.ORIGINAL))
-        servers = tomllib.loads(text)["mcp_servers"]
+        self.assertEqual((self.ORIGINAL + "\n" + codex.render_block(LAUNCH) + "\n").encode("utf-8"),
+                         self.config.read_bytes())
+        servers = tomllib.loads(self.config.read_text(encoding="utf-8"))["mcp_servers"]
         self.assertEqual(["--flag"], servers["other"]["args"])
         self.assertEqual(LAUNCH.command, servers["knowitall2"]["command"])
         self.assertEqual({"PYTHONPATH": "C:\\src dir"}, servers["knowitall2"]["env"])
         self.assertTrue((self.codex_home / "skills" / "knowitall2" / "SKILL.md").is_file())
         self.assertEqual([], self.adapter.setup(LAUNCH))
         self.assertTrue(all(check.ok for check in self.adapter.checks(LAUNCH)))
+        self.assertFalse(self.adapter.tidy_needed())
 
     def test_a_changed_launch_is_detected_and_replaced_in_place(self) -> None:
-        self.adapter.setup(LAUNCH)
+        self.config.write_bytes((self.ORIGINAL + "\n" + codex.render_block(LAUNCH) + "\n\n" + self.TUI).encode())
         moved = ServerLaunch(command=LAUNCH.command, args=LAUNCH.args, env={})
         self.assertFalse(self.adapter.checks(moved)[0].ok)
         self.adapter.setup(moved)
-        text = self.config.read_text(encoding="utf-8")
-        self.assertEqual(1, text.count(BEGIN))
-        self.assertNotIn("PYTHONPATH", text)
+        self.assertEqual((self.ORIGINAL + "\n" + codex.render_block(moved) + "\n\n" + self.TUI).encode(),
+                         self.config.read_bytes())
 
     def test_uninstall_restores_the_original_bytes(self) -> None:
         self.adapter.setup(LAUNCH)
@@ -90,14 +95,14 @@ class CodexAdapterTests(unittest.TestCase):
         self.adapter.uninstall()
         self.assertEqual(foreign, self.config.read_text(encoding="utf-8"))
 
-    def test_settings_added_to_its_server_entry_are_kept_when_the_block_is_written_again(self) -> None:
+    def test_settings_added_to_its_server_entry_are_kept_when_it_is_written_again(self) -> None:
         # Review 2026-10-11, H-M2: the user's or Codex's own keys and tables for KnowItAll2's server were dropped.
         self.adapter.setup(LAUNCH)
         text = self.config.read_text(encoding="utf-8")
-        text = text.replace('args = ["-B"', 'enabled = false\ntool_timeout_sec = 90.5\nargs = ["-B"', 1).replace(
-            "# END knowitall2", '[mcp_servers.knowitall2.tools.recall]\napproval_mode = "approve"\n'
-                               '[mcp_servers.knowitall2.tools."my tool"]\nnotes = ["a \\"b\\"", 1979-05-27T07:32:00Z]\n'
-                               "# END knowitall2")
+        # Codex adds keys in the table and new tables at the end of the file.
+        text = text.replace('args = ["-B"', 'enabled = false\ntool_timeout_sec = 90.5\nargs = ["-B"', 1) + (
+            '\n[mcp_servers.knowitall2.tools.recall]\napproval_mode = "approve"\n'
+            '[mcp_servers.knowitall2.tools."my tool"]\nnotes = ["a \\"b\\"", 1979-05-27T07:32:00Z]\n')
         self.config.write_bytes(text.encode("utf-8"))
         added = tomllib.loads(text)["mcp_servers"]["knowitall2"]
         self.assertEqual({"PYTHONPATH", "enabled", "tool_timeout_sec", "tools"},
@@ -108,21 +113,20 @@ class CodexAdapterTests(unittest.TestCase):
         # KnowItAll2's own keys follow the new launch (no env any more); every other key and table is as it was.
         self.assertEqual({key: value for key, value in added.items() if key != "env"},
                          tomllib.loads(text)["mcp_servers"]["knowitall2"])
-        self.assertTrue(text.startswith(self.ORIGINAL))
-        self.assertLess(text.index("approval_mode"), text.index("# END knowitall2"))
+        self.assertEqual(self.ORIGINAL + "\n" + codex.LABEL, text[:len(self.ORIGINAL) + 1 + len(codex.LABEL)])
         self.assertEqual([], self.adapter.setup(moved))
         self.assertTrue(all(check.ok for check in self.adapter.checks(moved)))
         self.adapter.uninstall()
         self.assertEqual(self.ORIGINAL.encode("utf-8"), self.config.read_bytes())
 
-    def test_uninstall_also_removes_its_tables_outside_the_block(self) -> None:
+    def test_uninstall_removes_every_table_of_its_entry(self) -> None:
         # Left behind with no command, such a table made Codex refuse its whole configuration ("invalid transport").
         self.adapter.setup(LAUNCH)
         with self.config.open("ab") as stream:
             stream.write(b'\n[mcp_servers.knowitall2.tools.remember]\napproval_mode = "approve"\n')
         self.adapter.uninstall()
         self.assertEqual(self.ORIGINAL.encode("utf-8"), self.config.read_bytes())
-        # Without the block, as an earlier uninstall left it: the leftover table goes, and nothing else.
+        # Without the entry, as an earlier uninstall left it: the leftover table goes, and nothing else.
         profile = '# my profile\n[profiles.fast]\nmodel = "gpt-5-mini"\n'
         stray = '[mcp_servers.knowitall2.tools.remember]\napproval_mode = "approve"\n\n'
         self.config.write_bytes((self.ORIGINAL + "\n" + stray + profile).encode("utf-8"))
@@ -130,7 +134,7 @@ class CodexAdapterTests(unittest.TestCase):
         self.assertTrue(any("mcp_servers.knowitall2" in change for change in changes), changes)
         self.assertEqual((self.ORIGINAL + "\n" + profile).encode("utf-8"), self.config.read_bytes())
 
-    def test_setup_takes_its_tables_outside_the_block_into_it(self) -> None:
+    def test_setup_takes_tables_left_from_its_entry_into_it(self) -> None:
         profile = '# my profile\n[profiles.fast]\nmodel = "gpt-5-mini"\n'
         stray = '[mcp_servers.knowitall2.tools.remember]\napproval_mode = "approve"\n\n'
         self.config.write_bytes((self.ORIGINAL + "\n" + stray + profile).encode("utf-8"))
@@ -141,11 +145,227 @@ class CodexAdapterTests(unittest.TestCase):
         self.assertEqual(LAUNCH.command, parsed["mcp_servers"]["knowitall2"]["command"])
         self.assertEqual("gpt-5-mini", parsed["profiles"]["fast"]["model"])
         self.assertEqual(1, text.count("approval_mode"))
-        self.assertGreater(text.index("approval_mode"), text.index(BEGIN))
-        self.assertTrue(text.startswith(self.ORIGINAL + "\n" + profile))
+        # Written where the leftover table was.
+        self.assertTrue(text.startswith(self.ORIGINAL + "\n" + codex.LABEL), text)
+        self.assertTrue(text.endswith("\n\n" + profile), text)
         self.assertEqual([], self.adapter.setup(LAUNCH))
         self.adapter.uninstall()
         self.assertEqual((self.ORIGINAL + "\n" + profile).encode("utf-8"), self.config.read_bytes())
+
+    TUI = '[tui]\nnotifications = true\n\n[tui.model_availability_nux]\nseen = 1\n'
+
+    def test_the_old_begin_and_end_lines_are_removed_and_nothing_else(self) -> None:
+        # Before 0.14.8 the entry sat between BEGIN and END lines; Codex inserts its new tables above END.
+        self.adapter.setup(LAUNCH)
+        old =codex.LEGACY_BEGIN + "\n" + self.tables() + "\n"
+        cases = {
+            "paired": (self.ORIGINAL + "\n" + old + codex.LEGACY_END + "\n", self.ORIGINAL + "\n" + old),
+            # GitHub issue 2: Codex deleted and re-added the entry, which dropped BEGIN, then added [tui] above END.
+            "issue 2": (self.ORIGINAL + "\n" + self.tables() + "\n\n" + self.TUI + codex.LEGACY_END + "\n",
+                        self.ORIGINAL + "\n" + self.tables() + "\n\n" + self.TUI),
+            "Codex tables inside": (self.ORIGINAL + "\n" + old + "\n" + self.TUI + codex.LEGACY_END + "\n",
+                                    self.ORIGINAL + "\n" + old + "\n" + self.TUI),
+            "only BEGIN": (self.ORIGINAL + "\n" + old + "\n" + self.TUI, self.ORIGINAL + "\n" + old + "\n" + self.TUI),
+        }
+        for name, (before, after) in cases.items():
+            after = after.replace(codex.LEGACY_BEGIN + "\n", "")
+            for newline in ("\n", "\r\n"):
+                with self.subTest(name, newline=newline):
+                    self.config.write_bytes(before.replace("\n", newline).encode("utf-8"))
+                    # A working entry is healthy with or without the old lines; setup (or update) removes them.
+                    self.assertTrue(all(check.ok for check in self.adapter.checks(LAUNCH)))
+                    self.assertTrue(self.adapter.tidy_needed())
+                    self.adapter.preflight()
+                    changes = self.adapter.setup(LAUNCH)
+                    self.assertTrue(any("removed the old KnowItAll2 marker lines" in change for change in changes))
+                    self.assertEqual(after.replace("\n", newline).encode("utf-8"), self.config.read_bytes())
+                    self.assertFalse(self.adapter.tidy_needed())
+                    self.assertEqual([], self.adapter.setup(LAUNCH))
+                    self.assertTrue(all(check.ok for check in self.adapter.checks(LAUNCH)))
+
+    def test_uninstall_removes_the_old_lines_and_keeps_codex_tables_inside_them(self) -> None:
+        self.adapter.setup(LAUNCH)
+        self.config.write_bytes((self.ORIGINAL + "\n" + codex.LEGACY_BEGIN + "\n" + self.tables() + "\n\n" + self.TUI
+                                 + codex.LEGACY_END + "\n").encode("utf-8"))
+        self.assertTrue(any("removed the knowitall2 MCP server" in change for change in self.adapter.uninstall()))
+        self.assertEqual((self.ORIGINAL + "\n" + self.TUI).encode("utf-8"), self.config.read_bytes())
+        # A lone old line, with no entry, goes on its own.
+        self.config.write_bytes((self.ORIGINAL + codex.LEGACY_END + "\n").encode("utf-8"))
+        self.assertTrue(any("old KnowItAll2 marker lines" in change for change in self.adapter.uninstall()))
+        self.assertEqual(self.ORIGINAL.encode("utf-8"), self.config.read_bytes())
+
+    def test_codex_tables_between_its_tables_stay_where_they_are(self) -> None:
+        self.adapter.setup(LAUNCH)
+        trust = '[hooks.state."x:session_start:0:0"]\ntrusted_hash = "sha256:abc"\n'
+        entry, env = self.tables().split("[mcp_servers.knowitall2.env]\n")
+        text = (self.ORIGINAL + "\n" + codex.LABEL + "\n" + entry + "\n" + self.TUI + "\n"
+                + "[mcp_servers.knowitall2.env]\n" + env + "\n\n" + trust)
+        self.config.write_bytes(text.encode("utf-8"))
+        self.assertTrue(all(check.ok for check in self.adapter.checks(LAUNCH)))
+        self.assertEqual([], self.adapter.setup(LAUNCH))
+        moved = ServerLaunch(command=LAUNCH.command, args=LAUNCH.args, env={"PYTHONPATH": "D:\\other"})
+        self.adapter.setup(moved)
+        self.assertEqual((self.ORIGINAL + "\n" + codex.render_block(moved) + "\n\n" + self.TUI + "\n" + trust).encode(),
+                         self.config.read_bytes())
+        self.adapter.uninstall()
+        self.assertEqual((self.ORIGINAL + "\n" + self.TUI + "\n" + trust).encode(), self.config.read_bytes())
+
+    def test_an_entry_codex_deleted_and_added_again_is_left_as_it_is(self) -> None:
+        # Codex drops the label with the table it deleted, and adds the entry back at the end: nothing to do.
+        self.adapter.setup(LAUNCH)
+        text = self.ORIGINAL + "\n" + self.TUI + "\n" + self.tables() + "\n"
+        self.config.write_bytes(text.encode("utf-8"))
+        self.assertTrue(all(check.ok for check in self.adapter.checks(LAUNCH)))
+        self.assertFalse(self.adapter.tidy_needed())
+        self.assertEqual([], self.adapter.setup(LAUNCH))
+        self.assertEqual(text.encode("utf-8"), self.config.read_bytes())
+
+    def test_another_programs_entry_and_its_file_are_left_alone(self) -> None:
+        python = json.dumps(sys.executable)
+        entries = ['[mcp_servers.knowitall2]\ncommand = "other.exe"\nargs = ["serve", "knowitall2"]\n',
+                   '[mcp_servers.knowitall2]\ncommand = "other.exe"\nargs = ["-B", "-P", "-m", "knowitall2", "serve"]\n',
+                   f'[mcp_servers.knowitall2]\ncommand = {python}\nargs = [[], "-m", "knowitall2", "serve"]\n',
+                   '[mcp_servers.knowitall2]\nurl = "http://localhost:9000"\n',
+                   '[mcp_servers.knowitall2]\nargs = ["other-server"]\n',
+                   '[mcp_servers.knowitall2.env]\nTOKEN_FILE = "other"\n']
+        for entry in entries:
+            for end in ("", codex.LEGACY_END + "\n"):
+                with self.subTest(entry=entry, end=end):
+                    text = self.ORIGINAL + "\n" + entry + "\n" + self.TUI + end
+                    self.config.write_bytes(text.encode("utf-8"))
+                    for action in (self.adapter.preflight, lambda: self.adapter.setup(LAUNCH)):
+                        with self.assertRaises(AgentError) as raised:
+                            action()
+                        self.assertIn("another program", str(raised.exception))
+                    self.assertEqual([], self.adapter.uninstall())
+                    self.assertEqual(text.encode("utf-8"), self.config.read_bytes())
+                    registration = self.adapter.checks(LAUNCH)[0]
+                    self.assertFalse(registration.ok)
+                    self.assertIn("another program", registration.detail)
+                    self.assertFalse(self.adapter.tidy_needed())
+
+    def test_an_approval_left_behind_is_taken_into_the_entry(self) -> None:
+        stray = '[mcp_servers.knowitall2.tools.recall]\napproval_mode = "approve"\n'
+        self.config.write_bytes((self.ORIGINAL + "\n" + stray + "\n" + self.TUI + codex.LEGACY_END + "\n").encode())
+        self.adapter.setup(LAUNCH)
+        text = self.config.read_text(encoding="utf-8")
+        parsed = tomllib.loads(text)
+        self.assertEqual({"recall": {"approval_mode": "approve"}}, parsed["mcp_servers"]["knowitall2"]["tools"])
+        self.assertEqual(LAUNCH.command, parsed["mcp_servers"]["knowitall2"]["command"])
+        self.assertNotIn(codex.LEGACY_END, text)
+
+    def test_an_entry_not_in_tables_of_its_own_is_never_promised_a_setup(self) -> None:
+        inline = (f'model = "gpt-5"\n\n[mcp_servers]\nknowitall2 = {{ command = {json.dumps(sys.executable)}, '
+                  'args = ["-B", "-m", "knowitall2", "serve"] }\n')
+        self.config.write_bytes(inline.encode("utf-8"))
+        config_check = self.adapter.checks(LAUNCH)[0]
+        self.assertEqual(("Codex config", False), (config_check.name, config_check.ok))
+        self.assertIn("not in a table of its own", config_check.detail)
+        for action in (lambda: self.adapter.preflight(LAUNCH), lambda: self.adapter.setup(LAUNCH)):
+            with self.assertRaises(AgentError):
+                action()
+        self.assertEqual(inline.encode("utf-8"), self.config.read_bytes())
+
+    def test_a_table_header_inside_a_value_is_never_promised_a_setup(self) -> None:
+        text = (self.ORIGINAL + '\n[notes]\ntext = """\n[mcp_servers.knowitall2]\n[example]\n"""\n\n'
+                + codex.render_block(ServerLaunch(command=LAUNCH.command, args=LAUNCH.args, env={})) + "\n")
+        self.config.write_bytes(text.encode("utf-8"))
+        self.assertIn("would also change other settings", self.adapter.checks(LAUNCH)[0].detail)
+        with self.assertRaises(AgentError):
+            self.adapter.setup(LAUNCH)
+        self.assertEqual(text.encode("utf-8"), self.config.read_bytes())
+
+    def test_marker_text_that_is_not_a_comment_line_is_kept(self) -> None:
+        # A line inside a multiline string is part of a value, and a comment quoting the line is someone's note.
+        text = (self.ORIGINAL + 'notes = """\n' + codex.LEGACY_END + '\n"""\n# copied: ' + codex.LEGACY_BEGIN + "\n")
+        self.config.write_bytes(text.encode("utf-8"))
+        self.adapter.setup(LAUNCH)
+        self.assertEqual((text + "\n" + codex.render_block(LAUNCH) + "\n").encode("utf-8"), self.config.read_bytes())
+        self.assertFalse(self.adapter.tidy_needed())
+        self.adapter.uninstall()
+        self.assertEqual(text.encode("utf-8"), self.config.read_bytes())
+
+    def test_lines_are_split_where_toml_splits_them(self) -> None:
+        # U+2028 ends a line for str.splitlines but not for TOML: the comment is one line, and none of it goes.
+        self.adapter.setup(LAUNCH)
+        text = self.config.read_text(encoding="utf-8") + "# user note\u2028" + codex.LEGACY_END + "\n"
+        self.config.write_bytes(text.encode("utf-8"))
+        self.assertFalse(self.adapter.tidy_needed())
+        self.assertEqual([], self.adapter.setup(LAUNCH))
+        self.assertEqual(text.encode("utf-8"), self.config.read_bytes())
+
+    def test_a_malformed_environment_is_written_again(self) -> None:
+        self.adapter.setup(LAUNCH)
+        bare = ServerLaunch(command=LAUNCH.command, args=LAUNCH.args, env={})
+        for launch, env in ((LAUNCH, "true"), (bare, "false"), (bare, "{ KNOWITALL2_HOME = true }"),
+                            (LAUNCH, '{ PYTHONPATH = ["C:\\\\src dir"] }')):
+            with self.subTest(env=env, launch=launch.env):
+                text = (self.ORIGINAL + "\n" + codex.LABEL + "\n[mcp_servers.knowitall2]\ncommand = "
+                        + json.dumps(LAUNCH.command) + "\nargs = " + json.dumps(list(LAUNCH.args)) + f"\nenv = {env}\n")
+                self.config.write_bytes(text.encode("utf-8"))
+                self.assertFalse(self.adapter.checks(launch)[0].ok)
+                self.adapter.preflight(launch)
+                self.adapter.setup(launch)
+                entry = tomllib.loads(self.config.read_text(encoding="utf-8"))["mcp_servers"]["knowitall2"]
+                self.assertEqual(launch.env, entry.get("env", {}))
+                self.assertTrue(self.adapter.checks(launch)[0].ok)
+
+    def test_blank_lines_before_an_entry_at_the_end_are_kept(self) -> None:
+        self.adapter.setup(LAUNCH)
+        moved = ServerLaunch(command=LAUNCH.command, args=LAUNCH.args, env={})
+        for above in (codex.LEGACY_BEGIN + "\n" + self.tables(), codex.render_block(LAUNCH)):
+            for blanks in ("\n\n", "\n  \t\n"):
+                with self.subTest(above=above[:20], blanks=blanks):
+                    self.config.write_bytes((self.ORIGINAL + blanks + above + "\n").encode("utf-8"))
+                    self.adapter.setup(moved)
+                    self.assertEqual((self.ORIGINAL + blanks + codex.render_block(moved) + "\n").encode("utf-8"),
+                                     self.config.read_bytes())
+                    self.adapter.uninstall()
+                    self.assertEqual(self.ORIGINAL.encode("utf-8"), self.config.read_bytes())
+                    self.adapter.setup(LAUNCH)
+
+    def test_a_data_home_of_an_unknown_account_is_a_different_launch_not_a_crash(self) -> None:
+        entry = {"command": LAUNCH.command, "args": list(LAUNCH.args), "env": {"KNOWITALL2_HOME": "~nobody/data"}}
+        expanduser = Path.expanduser
+
+        def unknown_account(path: Path) -> Path:
+            if str(path).startswith("~nobody"):   # as on Linux, for an account that does not exist
+                raise RuntimeError("Could not determine home directory.")
+            return expanduser(path)
+
+        with mock.patch.object(Path, "expanduser", unknown_account):
+            self.assertFalse(launch_matches(entry, LAUNCH))
+
+    def test_old_lines_go_even_when_the_entry_could_not_be_written_again(self) -> None:
+        # Removing only the old line needs no proof that the entry's tables could be removed.
+        self.adapter.setup(LAUNCH)
+        text = (self.config.read_text(encoding="utf-8")
+                + '\n[notes]\ntext = """\n[mcp_servers.knowitall2]\n[example]\n"""\n')
+        self.config.write_bytes((text + codex.LEGACY_END + "\n").encode("utf-8"))
+        self.assertTrue(all(check.ok for check in self.adapter.checks(LAUNCH)))
+        self.assertTrue(self.adapter.tidy_needed())
+        self.adapter.preflight(LAUNCH)
+        self.assertTrue(any("removed the old" in change for change in self.adapter.setup(LAUNCH)))
+        self.assertEqual(text.encode("utf-8"), self.config.read_bytes())
+
+    def test_any_python_setup_writes_is_its_own(self) -> None:
+        for python in (sys.executable, "/usr/bin/python3.13t", r"C:\Python313\python3.13t.exe", "/venv/bin/python",
+                       r"C:\Python312\python_d.exe", r"C:\Python312\pythonw.exe", "/usr/bin/pypy3.10"):
+            with self.subTest(python=python):
+                self.assertTrue(codex._own_entry({"command": python, "args": list(LAUNCH.args)}))
+        for other in (r"C:\tools\python-helper.exe", "/usr/bin/pythonista", "other.exe"):
+            with self.subTest(other=other):
+                self.assertFalse(codex._own_entry({"command": other, "args": list(LAUNCH.args)}))
+        launch = server_launch()
+        self.assertTrue(codex._own_entry({"command": launch.command, "args": list(launch.args)}))
+        # Setup never writes an entry it would not recognize afterwards, and preflight (before a join code is
+        # spent) says so first.
+        runner = ServerLaunch(command=r"C:\tools\runner.exe", args=LAUNCH.args, env={})
+        with self.assertRaises(AgentError):
+            self.adapter.preflight(runner)
+        with self.assertRaises(AgentError):
+            self.adapter.setup(runner)
+        self.assertEqual(self.ORIGINAL.encode("utf-8"), self.config.read_bytes())
 
     def test_refuses_invalid_toml_without_changing_it(self) -> None:
         self.config.write_text("model = \n", encoding="utf-8")
@@ -246,7 +466,7 @@ class CodexAdapterTests(unittest.TestCase):
         for event in ("SessionStart", "Stop"):
             data["hooks"][event] = [{"hooks": [before]}, *data["hooks"][event], {"hooks": [after]}]
         hooks.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        moved = ServerLaunch(command=str(Path(LAUNCH.command).with_name("other-python.exe")), args=LAUNCH.args,
+        moved = ServerLaunch(command=str(Path(LAUNCH.command).with_name("python3.13.exe")), args=LAUNCH.args,
                              env=LAUNCH.env)
         self.adapter.setup(moved)
         data = json.loads(hooks.read_text(encoding="utf-8"))
@@ -258,20 +478,19 @@ class CodexAdapterTests(unittest.TestCase):
             self.assertEqual([after], groups[2]["hooks"])
         self.assertEqual(codex.HOOK_MATCHER, data["hooks"]["SessionStart"][1]["matcher"])
 
-    def test_settings_codex_adds_inside_the_block_are_kept(self) -> None:
+    def test_settings_codex_adds_after_its_entry_are_kept(self) -> None:
         self.adapter.setup(LAUNCH)
         key = str(self.codex_home / "hooks.json") + ":session_start:0:0"
         trust = f"[hooks.state.'{key}']\ntrusted_hash = \"sha256:abc\"\n"
         text = self.config.read_text(encoding="utf-8")
-        self.config.write_text(text.replace("# END knowitall2", "\n" + trust + "# END knowitall2"), encoding="utf-8")
+        self.config.write_text(text + "\n" + trust, encoding="utf-8")
         hook_check = [check for check in self.adapter.checks(LAUNCH) if check.name == "Codex session hook"][0]
         # Until the end-of-turn and message hooks are trusted too, doctor says so.
         self.assertIn("runs the end-of-turn, message, and after-command hooks once you trust them", hook_check.detail)
         for name in ("stop", "user_prompt_submit", "post_tool_use"):
             other_key = str(self.codex_home / "hooks.json") + f":{name}:0:0"
             trust += f"[hooks.state.'{other_key}']\ntrusted_hash = \"sha256:def\"\n"
-        # Codex appends new tables before the file's last comment, which is our end marker.
-        self.config.write_text(text.replace("# END knowitall2", "\n" + trust + "# END knowitall2"), encoding="utf-8")
+        self.config.write_text(text + "\n" + trust, encoding="utf-8")
         hook_check = [check for check in self.adapter.checks(LAUNCH) if check.name == "Codex session hook"][0]
         self.assertIn("trusted in Codex", hook_check.detail)
         moved = ServerLaunch(command=LAUNCH.command, args=LAUNCH.args, env={})
@@ -279,8 +498,6 @@ class CodexAdapterTests(unittest.TestCase):
         after = tomllib.loads(self.config.read_text(encoding="utf-8"))
         self.assertEqual("sha256:abc", after["hooks"]["state"][key]["trusted_hash"])
         self.assertNotIn("env", after["mcp_servers"]["knowitall2"])
-        block_end = self.config.read_text(encoding="utf-8").index("# END knowitall2")
-        self.assertGreater(self.config.read_text(encoding="utf-8").index("[hooks.state"), block_end)
         self.adapter.uninstall()
         remaining = tomllib.loads(self.config.read_text(encoding="utf-8"))
         self.assertEqual("sha256:abc", remaining["hooks"]["state"][key]["trusted_hash"])

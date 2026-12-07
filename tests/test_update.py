@@ -294,7 +294,7 @@ class FinishTests(unittest.TestCase):
     def test_codex_settings_wait_until_codex_is_closed(self) -> None:
         config = self.root / "codex" / "config.toml"
         before = config.read_text(encoding="utf-8")
-        config.write_text(before.replace("knowitall2", "knowitall2-old", 1), encoding="utf-8")
+        config.write_text(before.replace('args = ["-B", ', 'args = [', 1), encoding="utf-8")
         changed = config.read_text(encoding="utf-8")
         self.outdate_skill(self.root / "codex")
         text = self.finish(codex_running=True)
@@ -302,6 +302,23 @@ class FinishTests(unittest.TestCase):
         self.assertIn("its KnowItAll2 instructions were updated", text)
         self.assertIn("Close Codex, then run the update again", text)
         self.assertIn(str(update.launcher_path()), text)
+
+    def test_old_marker_lines_are_removed_once_codex_is_closed(self) -> None:
+        # GitHub issue 2: Codex deleted and re-added the entry, dropping BEGIN and leaving END after its own tables.
+        from knowitall2.agents.codex import LABEL, LEGACY_END
+
+        config = self.root / "codex" / "config.toml"
+        tui = '[tui]\nnotifications = true\n\n[tui.model_availability_nux]\nseen = 1\n'
+        lines = config.read_text(encoding="utf-8").splitlines(keepends=True)
+        working = "".join(line for line in lines if line.strip() != LABEL) + "\n" + tui
+        config.write_bytes((working + LEGACY_END + "\n").encode("utf-8"))
+        text = self.finish(codex_running=True)
+        self.assertEqual((working + LEGACY_END + "\n").encode("utf-8"), config.read_bytes())
+        self.assertNotIn("Close Codex", text)   # it works: the old line can wait
+        text = self.finish(codex_running=False)
+        self.assertIn("removed the old KnowItAll2 marker lines", text)
+        self.assertEqual(working.encode("utf-8"), config.read_bytes())
+        self.assertTrue(all(check.ok for check in adapter_for("codex").checks(server_launch())))
 
     def test_hook_launchers_are_refreshed_while_codex_is_open_with_nothing_to_trust_again(self) -> None:
         from knowitall2.agents import claude_code, codex
