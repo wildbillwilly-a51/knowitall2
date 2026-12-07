@@ -401,6 +401,30 @@ class HealthNoticeTests(MomentTestCase):
         self.assertIn("1 saved memory is ready", notice)
         self.assertNotIn(report.blocked, notice)
 
+    def test_falling_behind_is_kept_as_a_status_and_not_written_as_a_problem(self) -> None:
+        from contextlib import closing
+        from knowitall2 import journal
+        from knowitall2.learning import command
+        from knowitall2.learning.maintenance import Group, MaintenanceReport
+
+        self.assertIsNone(health.maintenance_status())
+        with closing(Store.open(database_path())) as store:
+            row = Memory(store).remember("AsterRecorder keeps its service log in the archive.", scope="global").record
+            plan = [(Group("global", "AsterRecorder", [row], oldest_unreviewed_record=row.updated_at,
+                           review_class="first"), "review")]
+            trend = {"growing_at_cap": True, "trend_known": True}
+            with mock.patch.object(command, "maintenance_pressure", return_value=trend):
+                for _ in range(2):
+                    command._note_maintenance_pressure(store, MaintenanceReport(plan=plan, calls=1), ordinary_left=0)
+        self.assertEqual([], journal.read_problems())
+        status = health.maintenance_status()
+        self.assertEqual((1, 0, True, None), (status["ready"], status["calls_left"], status["growing_at_cap"],
+                                              status["blocked_since"]))
+        self.assertIsNotNone(status["behind_since"])
+        self.assertIn("falling behind", self.prompt())   # the chat notice still tells the agent
+        # Days old, it says nothing about now.
+        self.assertIsNone(health.maintenance_status(datetime.now(timezone.utc) + health.STALE_MAINTENANCE))
+
     def test_a_run_with_no_calls_left_does_not_clear_a_blocked_warning(self) -> None:
         from contextlib import closing
         from knowitall2.learning.command import _note_maintenance_pressure

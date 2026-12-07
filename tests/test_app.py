@@ -388,6 +388,15 @@ class HomeTests(AppTestCase):
         self.assertEqual(sorted(f"Saved number {number}." for number in range(api.FEED_LIMIT + 1)), sorted(summaries))
         self.assertEqual(api.FEED_LIMIT + 1, len(set(summaries)))
 
+    def test_tidy_up_falling_behind_never_shows_on_home(self) -> None:
+        # It is a status of tidy-up's allowance, on the Learning page only: it catches up by itself.
+        learning = {"enabled": True, "engine_found": True, "engine": "Claude Code", "last_run": None}
+        behind = {"ready": 17, "calls_left": 0, "behind_since": "2026-12-05T00:33:12+00:00", "growing_at_cap": True}
+        for status in (behind, {**behind, "blocked_since": "2026-12-06T00:00:00+00:00"}):
+            with self.subTest(status=status):
+                items = api._health({**learning, "maintenance": {"calls_per_day": 8, "status": status}}, [], 0)["items"]
+                self.assertFalse(any("tidy-up" in item["text"].lower() for item in items))
+
     def test_needs_you_keeps_reasons_and_addresses_in_the_details(self) -> None:
         learning = {"enabled": True, "engine_found": True, "engine": "Claude Code",
                     "last_run": {"outcome": "stopped", "summary": "Learning stopped: Not logged in as someone@example.com"}}
@@ -712,6 +721,31 @@ class LearningScreenTests(AppTestCase):
         self.assertEqual([("Learning turned on: engine claude-cli, model sonnet", "app"),
                           ("Learning limits changed: max calls per day 30", "app"),
                           ("Learning turned off", "app")], recorded)
+
+    def test_the_learning_page_shows_tidy_ups_allowance_and_state_and_can_raise_it(self) -> None:
+        from knowitall2.learning import health
+        from knowitall2.learning.state import LearnerSettings, save_settings
+
+        self.assertIsNone(self.request("GET", "/api/learning")[1]["maintenance"])   # learning is off
+        save_settings(LearnerSettings(enabled=True))
+        health.observe_maintenance(now=datetime.now(timezone.utc), ready=17, budget_left=0, pressure=True,
+                                   blocked=False, worked=True, growing_at_cap=True)
+        upkeep = self.request("GET", "/api/learning")[1]["maintenance"]
+        self.assertEqual((8, 17, True), (upkeep["calls_per_day"], upkeep["status"]["ready"],
+                                         upkeep["status"]["growing_at_cap"]))
+        self.assertNotIn("maintenance", self.request("GET", "/api/overview")[1]["learning"])
+        for bad in (-1, 101, True, "12"):
+            with self.subTest(value=bad):
+                body = {"maintenance_calls_per_day": bad}
+                self.assertEqual(400, self.request("POST", "/api/learning/settings", body=body)[0])
+        status, data, _ = self.request("POST", "/api/learning/settings", body={"maintenance_calls_per_day": 20})
+        self.assertEqual((200, 20), (status, data["settings"]["maintenance_calls_per_day"]))
+        store = Store.open(database_path())
+        try:
+            self.assertEqual("Learning limits changed: maintenance calls per day 20",
+                             store.events(kinds=["settings"])[0]["summary"])
+        finally:
+            store.close()
 
     def test_run_now_starts_one_background_run(self) -> None:
         from knowitall2.learning.state import LearnerSettings, save_settings

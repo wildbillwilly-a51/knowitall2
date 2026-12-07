@@ -1534,7 +1534,7 @@ VIEWS.learning = async (args, params, token) => {
   let last = '';
   const render = async () => {
     const data = await load(token, '/api/learning');
-    const signature = JSON.stringify([data.runs, data.running, data.waiting, data.calls_today, data.week, data.now, data.news]);
+    const signature = JSON.stringify([data.runs, data.running, data.waiting, data.calls_today, data.week, data.now, data.news, data.maintenance]);
     if (signature === last) { refreshTimes(); return; }
     const first = !last;
     last = signature;
@@ -1688,8 +1688,32 @@ function learningLimit(data) {
       ${progress.final_pending ? html`<dt>Final reviews to retry</dt><dd>${number(progress.final_pending)}</dd>` : ''}
       ${progress.source_pending ? html`<dt>Memories awaiting a source check</dt><dd>${number(progress.source_pending)}</dd>` : ''}
       ${progress.history_holds ? html`<dt>History repairs in progress</dt><dd>${number(progress.history_holds)}</dd>` : ''}
+      ${tidyUpLine(data.maintenance)}
       <dt>What is sent</dt><dd>A cleaned-up excerpt of each chat (passwords and keys removed), to your own ${signIns(data).replace(/ sign-ins?$/, '')} account only</dd>
-    </dl>`;
+    </dl>
+    ${tidyUpNotice(data.maintenance)}`;
+}
+
+// Tidy-up (merging duplicates, retiring outdated memories) has its own daily calls. Falling behind is a status of
+// that allowance, shown here with its remedy, not a problem: it is measured on the computer that runs tidy-up.
+function tidyUpLine(upkeep) {
+  if (!upkeep) return '';
+  const status = upkeep.status;
+  const state = !status ? 'measured on the computer that runs it'
+    : status.blocked_since ? 'its recent review runs could not finish'
+    : status.behind_since ? html`falling behind since ${timeTag(status.behind_since)}`
+    : 'keeping up';
+  const waiting = status && status.ready ? `; ${plural(status.ready, 'saved memory', 'saved memories')} ready for review` : '';
+  return html`<dt>Tidy-up</dt><dd>${plural(upkeep.calls_per_day, 'call')} a day of its own; ${state}${waiting}</dd>`;
+}
+
+function tidyUpNotice(upkeep) {
+  const status = upkeep && upkeep.status;
+  if (!status || status.blocked_since || !status.behind_since) return '';
+  const cause = status.growing_at_cap
+    ? `Its ${plural(upkeep.calls_per_day, 'call')} a day were used up while the queue kept growing.`
+    : 'Some ready work has waited more than three days.';
+  return html`<p class="notice info mt-12">Tidy-up is falling behind. ${cause} This is about the daily allowance, not a failure: raise “Most tidy-up calls a day” under Advanced settings to let it catch up.</p>`;
 }
 
 const NEWS_OUTCOMES = { limit: 'waiting for budget', stopped: 'stopped' };
@@ -1920,6 +1944,9 @@ function learningSettings(data) {
         <span></span><span class="faint small" id="learning-day-help">Learning from your own work (a commit, a chat’s end, or when you ask) is never held back by this limit.</span>
         <label for="learning-idle">Wait after a chat goes quiet, before the final pass (minutes)</label>
         <input class="input" id="learning-idle" type="number" min="15" max="480" value="${s.settle_minutes}">
+        <label for="learning-tidy">Most tidy-up calls a day</label>
+        <input class="input" id="learning-tidy" type="number" min="0" max="100" value="${s.maintenance_calls_per_day}" aria-describedby="learning-tidy-help">
+        <span></span><span class="faint small" id="learning-tidy-help">Tidy-up merges duplicate memories and retires outdated ones, with calls of its own apart from the limit above. 0 turns it off on this computer.</span>
       </div>`, { show: 'Advanced settings' })}
     <p class="notice info mt-12" id="learning-consent" ${s.enabled ? raw('hidden') : ''}>Turning learning on is your OK for KnowItAll2 to send cleaned-up excerpts of your finished chats to your own Claude Code or Codex account. Nothing is sent anywhere else.</p>
     <div class="btn-row mt-12"><button type="button" class="btn primary" id="learning-save">Save</button></div>`;
@@ -1947,6 +1974,7 @@ function bindLearningSettings(data) {
         body: {
           enabled: enabled.checked, backend: backend.value, model: model.value.trim(),
           max_calls_per_run: whole('learning-run'), max_calls_per_day: whole('learning-day'), settle_minutes: whole('learning-idle'),
+          maintenance_calls_per_day: whole('learning-tidy'),
         },
       });
       toast(result.message);

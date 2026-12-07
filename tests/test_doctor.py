@@ -287,6 +287,14 @@ class StalledMaintenanceTests(unittest.TestCase):
             self.assertIn("knowitall2 maintain", stalled.fix)
 
 
+class MaintenanceFixTests(unittest.TestCase):
+    def test_an_allowance_used_up_is_fixed_by_raising_it_not_by_reading_failures(self) -> None:
+        from knowitall2.learning.maintenance import ALLOWANCE_USED_UP
+
+        self.assertIn("Most tidy-up calls a day", doctor._pressure_fix(["ready work waited", ALLOWANCE_USED_UP]))
+        self.assertIn("activity", doctor._pressure_fix(["ready work has waited more than three days"]))
+
+
 class LearningBacklogTests(unittest.TestCase):
     """doctor says when the user's chats wait days to be learned (2026-11-12: Codex chats from November 5 still
     waited, crowded out by headless runs, while doctor called KnowItAll2 healthy)."""

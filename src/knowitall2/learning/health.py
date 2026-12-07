@@ -97,6 +97,35 @@ def observe_maintenance(*, now: datetime, ready: int, budget_left: int | None, p
     })
 
 
+def maintenance_status(now: datetime | None = None) -> dict | None:
+    """Tidy-up's state as last measured on this computer, for the app; None when there is no recent measurement.
+
+    Only the computer holding the maintenance lease measures it (``observe_maintenance``). Falling behind is a
+    status of the daily allowance, not a failure, so it lives here and not in the problem log: ``behind_since``
+    is when the queue pressure began, and ``growing_at_cap`` says the queue grew while tidy-up's own daily
+    calls were used up (raising that allowance is the remedy).
+    """
+    now = now or datetime.now(timezone.utc)
+    saved = _read("maintenance.json")
+    observed = _time(saved.get("at"))
+    if observed is None or observed > now + timedelta(minutes=5) or now - observed >= STALE_MAINTENANCE:
+        return None
+    if "blocked_since" in saved or "pressure_since" in saved:
+        blocked, behind = _time(saved.get("blocked_since")), _time(saved.get("pressure_since"))
+    else:  # written by an earlier version: one incident with its kind
+        started = _time(saved.get("started"))
+        blocked = started if saved.get("issue") == "blocked" else None
+        behind = started if saved.get("issue") == "pressure" else None
+    ready, left = saved.get("ready"), saved.get("budget_left")
+    return {
+        "at": observed.isoformat(), "ready": ready if type(ready) is int else None,
+        "calls_left": left if type(left) is int and left >= 0 else None,
+        "blocked_since": blocked.isoformat() if blocked else None,
+        "behind_since": behind.isoformat() if behind else None,
+        "growing_at_cap": bool(behind) and saved.get("growing_at_cap") is True,
+    }
+
+
 def observe_publication(*, now: datetime, refused: int, overridden: int) -> None:
     """How the lease holder's last maintenance turn ended on the server (review finding F5): changes it refused
     or kept newer versions over open an incident; a turn whose changes were all accepted closes it."""

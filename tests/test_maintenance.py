@@ -1249,6 +1249,36 @@ class ReviewerTests(MaintenanceTestCase):
         self.assertEqual(1, report.failed)
         self.assertEqual(set(), report.completed_versions)
 
+    def test_an_answer_that_checks_nothing_is_charged_once_and_not_retried_in_a_loop(self) -> None:
+        # The shape a synthetic replay's engine gave on purpose (2026-11-29), which filled the real problem log
+        # with "invalid review target IDs": each such answer costs one call of the day's budget, the group is not
+        # asked again in the same run, retries narrow, and its targets stop after MAX_FAILURES failed runs.
+        from knowitall2.learning.state import MAX_FAILURES
+
+        records = [self.save(text) for text in ("The NAS is nas01.", "The router is rtr01.")]
+
+        class EmptyEngine:
+            calls = 0
+
+            def run(self, text, *, schema, system_prompt):
+                EmptyEngine.calls += 1
+                return {"reviewed_ids": [], "findings": []}
+
+        problems = []
+        with mock.patch("knowitall2.learning.maintenance.journal.problem",
+                        side_effect=lambda source, message, **_: problems.append(message)):
+            first = self.run_maintenance(ClaudeCliReviewer(EmptyEngine()), budget=8)
+            self.assertEqual((1, 1, 1), (EmptyEngine.calls, first.calls, first.failed))
+            for _ in range(MAX_FAILURES + 2):
+                self.run_maintenance(ClaudeCliReviewer(EmptyEngine()), budget=8)
+        self.assertTrue(all("invalid review target IDs" in message for message in problems))
+        self.assertEqual(EmptyEngine.calls, len(problems))
+        # One record per call after the second failure, and none once each has failed MAX_FAILURES times.
+        self.assertLessEqual(EmptyEngine.calls, 1 + len(records) * (MAX_FAILURES - 1))
+        self.assertEqual({"gave up"}, {status for _, status in plan(self.memory)
+                                       if status not in ("unchanged", "waiting")})
+        self.assertEqual(["active", "active"], [self.status(record.id) for record in records])
+
     def test_a_finding_dropped_with_an_unchecked_target_gives_its_partner_no_receipt(self) -> None:
         from knowitall2.learning.maintenance import OMITTED_SCOPE, _failed_key, member_key
 

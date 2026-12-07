@@ -241,7 +241,7 @@ def _maintenance_check() -> Check:
             issues.append(f"{unresolved} conflict(s) still need a checked correction")
         if gave_up:
             issues.append(f"{gave_up} {subject} stopped after repeated failures")
-        fix = "Review recent upkeep and its failures in KnowItAll2 activity."
+        fix = _pressure_fix(issues)
         actionable = queue.get("actionable_priority_versions") if sampling else None
         if actionable is None:
             actionable = fresh + requested + periodic - gave_up - held - missing
@@ -256,7 +256,7 @@ def _maintenance_check() -> Check:
         detail = f"last tidied up memories {when}" + (f"; {waiting} groups wait for it" if waiting else "")
         if pressure_issues:
             return Check(name, True, detail + live + "; " + "; ".join(pressure_issues),
-                         "Review recent upkeep and its failures in KnowItAll2 activity.")
+                         _pressure_fix(pressure_issues))
         return Check(name, True, detail + live)
     return Check(
         name, True,
@@ -265,6 +265,17 @@ def _maintenance_check() -> Check:
         f"Run: {cli_command('maintain')} to tidy up now; each run reviews a few groups, so run it again until "
         "none wait.",
     )
+
+
+def _pressure_fix(issues: list[str]) -> str:
+    """What to do about maintenance issues: an allowance used up while the queue grew is fixed by raising it."""
+
+    from .learning.maintenance import ALLOWANCE_USED_UP
+
+    if ALLOWANCE_USED_UP in issues:
+        return ("Tidy-up's own daily calls ran out while its queue grew: raise \"Most tidy-up calls a day\" on "
+                "KnowItAll2's Learning page (it is a status of the allowance, not a failure).")
+    return "Review recent upkeep and its failures in KnowItAll2 activity."
 
 
 def _maintenance_readiness(path: Path, settings, now: datetime, last_queue: dict | None) -> tuple[str, list[str]]:

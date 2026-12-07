@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.14.9 (2026-12-07)
+
+Only the computers change; the server can stay on 0.14.7.
+
+- **Tidy-up falling behind is a status, not a problem.** It was written to
+  the problem log every day, though it only means tidy-up's own daily calls
+  ran out while its queue grew, and it catches up by itself. The Learning
+  page now says so, with the remedy, and its Advanced settings can raise
+  "Most tidy-up calls a day". It is not shown on Home. `doctor` gives the
+  same advice.
+
 ## 0.14.8 (2026-12-07)
 
 Only the computers change; the server can stay on 0.14.7.

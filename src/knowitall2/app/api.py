@@ -22,7 +22,7 @@ from typing import Any, Callable, Iterator
 
 from .. import __version__, catalog, journal, problems as problem_log, review
 from ..agents import AGENT_NAMES, adapter_for, server_launch
-from ..learning import finder, moments
+from ..learning import finder, health as learning_health, moments
 from ..learning.extractor import find_claude_cli, find_codex_cli
 from ..learning.state import LearnerState, RunLock, load_settings
 from ..memory import KINDS, Memory, MemoryInputError, fts_query
@@ -35,6 +35,8 @@ CHART_DAYS = 14
 RECENT_EVENTS = 8
 # How far back the Hiccups page reaches by default (the log itself keeps more, capped by size).
 PROBLEM_DAYS = 30
+# The most tidy-up calls a day the Learning page sets (0 turns tidy-up off on this computer).
+MAINTENANCE_CALLS_MOST = 100
 # What each Activity filter shows. "all" leaves out single candidates, which a
 # learning run summarizes; the Learning filter has them.
 ACTIVITY_GROUPS: dict[str, tuple[str, ...]] = {
@@ -520,6 +522,7 @@ def learning(query, body, match) -> dict[str, Any]:
         "now": _now_view(),
         "news": [_news_view(item) for item in moments.news()[:NEWS_SHOWN]],
         "waiting": _waiting(settings),
+        "maintenance": _maintenance_view(settings, now),
         "week": {**totals, "candidates": summary["outcomes"], "reasons": summary["reasons"]},
         "runs": runs,
     }
@@ -573,7 +576,8 @@ def learning_settings(query, body, match) -> dict[str, Any]:
 
     settings = load_settings()
     before = asdict(settings)
-    for name, low, high in (("max_calls_per_run", 1, 50), ("max_calls_per_day", 1, 500), ("settle_minutes", 15, 480)):
+    for name, low, high in (("max_calls_per_run", 1, 50), ("max_calls_per_day", 1, 500), ("settle_minutes", 15, 480),
+                            ("maintenance_calls_per_day", 0, MAINTENANCE_CALLS_MOST)):
         if name in body:
             value = body[name]
             if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
@@ -606,7 +610,8 @@ def learning_settings(query, body, match) -> dict[str, Any]:
         if model:
             settings.model, settings.model_chosen = model, True
         save_settings(settings)
-    changed = [name.replace("_", " ") for name in ("max_calls_per_run", "max_calls_per_day", "settle_minutes")
+    changed = [name.replace("_", " ") for name in ("max_calls_per_run", "max_calls_per_day", "settle_minutes",
+                                                   "maintenance_calls_per_day")
                if before[name] != getattr(settings, name)]
     if changed:
         journal.record_standalone(
@@ -617,6 +622,17 @@ def learning_settings(query, body, match) -> dict[str, Any]:
     _engines.clear()
     _waiting_count.stale()
     return {"settings": asdict(settings), "message": "Learning is on." if settings.enabled else "Learning is off."}
+
+
+def _maintenance_view(settings, now: datetime) -> dict[str, Any] | None:
+    """Tidy-up's allowance and its last measured state here; None while learning or tidy-up is off.
+
+    The state is measured only on the computer that runs tidy-up (``status`` is None elsewhere, or when the last
+    measurement is days old). Falling behind is shown here, not in the problem log: it is about the allowance."""
+
+    if not settings.enabled or not settings.maintenance_calls_per_day:
+        return None
+    return {"calls_per_day": settings.maintenance_calls_per_day, "status": learning_health.maintenance_status(now)}
 
 
 def learning_run(query, body, match) -> dict[str, Any]:
@@ -1189,6 +1205,8 @@ def _health(learning: dict, agents: list, questions: int, updated: str | None = 
     # Recorded problems are not counted here (decided 2026-12-07): almost all of them are hiccups KnowItAll2
     # handles by itself, and a count of them read as an alarm. What is actually wrong now is checked above
     # and below; the grouped log stays on the Activity page for troubleshooting.
+    # Tidy-up falling behind (or its review runs not finishing) is a status of its daily allowance and is
+    # shown on the Learning page only (decided 2026-12-07): it catches up by itself, so it is not a Needs-you.
     if not learning["enabled"]:
         add("attention", "Learning is off, so KnowItAll2 only knows what agents save on purpose.",
             {"label": "Learning settings", "route": "#/learning"})

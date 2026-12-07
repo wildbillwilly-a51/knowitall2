@@ -815,11 +815,13 @@ def maintenance_details(report: MaintenanceReport) -> dict:
 
 
 def _note_maintenance_pressure(store: Store, report: MaintenanceReport, *, ordinary_left: int | None) -> None:
-    """Publish the health of a maintenance run made while holding the lease (only such a run may)."""
+    """Publish the health of a maintenance run made while holding the lease (only such a run may).
+
+    Falling behind is a status of the daily allowance, not a failure: it is kept in the health observation,
+    which the chat notices, Home, the Learning page and ``doctor`` read, and is not written to the problem log.
+    """
 
     now = datetime.now(timezone.utc)
-    day = now.date().isoformat()
-    key = "maintenance.pressure_notice_day"
     try:
         queue = report.queue_details()
         latest = ((queue["ready_versions"], ordinary_left, queue["actionable_priority_versions"])
@@ -834,9 +836,6 @@ def _note_maintenance_pressure(store: Store, report: MaintenanceReport, *, ordin
         health.observe_maintenance(now=now, ready=queue["ready_versions"], budget_left=ordinary_left,
                                    pressure=pressure, blocked=blocked, worked=bool(report.completed_versions),
                                    growing_at_cap=trend["growing_at_cap"])
-        if issues and store.get_meta(key) != day:
-            journal.problem("maintenance", "Maintenance is falling behind. " + ". ".join(issues).capitalize() + ".")
-            store.set_meta(key, day)
     except (StoreError, sqlite3.Error, OSError):
         journal.problem("maintenance", "Could not read the queue trend for the maintenance warning.")
 

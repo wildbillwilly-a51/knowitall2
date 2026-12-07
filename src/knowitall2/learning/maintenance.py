@@ -372,6 +372,10 @@ class MaintenanceReport:
 _UNDOABLE = ("merged duplicate", "combined", "replaced outdated", "retired snapshot")
 
 
+# The pressure issue whose remedy is a larger daily allowance for tidy-up (``doctor`` and the app say so).
+ALLOWANCE_USED_UP = "the queue grew while three daily observations had ready work and no ordinary calls left"
+
+
 def pressure_issues(queue: dict, trend: dict, now: datetime) -> list[str]:
     issues = []
     oldest = queue.get("oldest_observed_ready")
@@ -379,7 +383,7 @@ def pressure_issues(queue: dict, trend: dict, now: datetime) -> list[str]:
     if isinstance(oldest, str) and oldest < cutoff:
         issues.append("ready work has waited more than three days")
     if trend["growing_at_cap"]:
-        issues.append("the queue grew while three daily observations had ready work and no ordinary calls left")
+        issues.append(ALLOWANCE_USED_UP)
     return issues
 
 
