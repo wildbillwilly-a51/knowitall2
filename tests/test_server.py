@@ -1139,6 +1139,42 @@ class WebTests(TemporaryFolder):
             a.close()
             b.close()
 
+    def test_history_upload_keeps_a_newer_project_and_applies_the_rest(self) -> None:
+        author = self.client()
+        uploader = self.client("Laptop - Claude Code", "claude-code")
+        project = {"id": "p-guide", "name": "Guide", "remote": None, "created_at": NOW, "last_seen_at": NOW}
+        change = {"op_id": "project-first", "table": "projects", "key": project["id"], "op": "upsert", "row": project}
+        self.assertEqual("applied", author.push([change])["results"][0]["result"])
+
+        uploader.history_enabled = True
+        seen = uploader.changes(0)["history"]
+        uploader.use_history(seen)
+        current = {**project, "name": "Current guide", "last_seen_at": "2026-10-01T14:00:00Z"}
+        [saved] = author.push([{**change, "op_id": "project-current", "row": current}])["results"]
+        self.assertEqual("applied", saved["result"])
+
+        stale = {**project, "name": "Older guide", "last_seen_at": "2026-10-01T13:00:00Z"}
+        older_edit = {**change, "op_id": "project-older", "row": stale, "base": seen["seq"],
+                      "lineage": [[seen["seq"], seen["token"]]]}
+        local = self.computer("laptop")
+        record_id = self.remember(local, "The guide includes an installation checklist.")
+        [new_record] = sync.pending_operations(local)
+        answer = uploader.push([older_edit, new_record])
+
+        kept, applied = answer["results"]
+        self.assertEqual(("kept_newer", current, saved["seq"]), (kept["result"], kept["row"], kept["seq"]))
+        self.assertEqual("applied", applied["result"])
+        self.assertTrue(answer["history_valid"])
+        self.assertEqual((saved["seq"] + 1, applied["seq"]), (answer["latest"], answer["history"]["seq"]))
+        store = self.server.open()
+        try:
+            self.assertEqual(current, sync.read_row(store.connection, sync.table_for("projects"), project["id"]))
+            self.assertIsNotNone(store.get(record_id))
+            conflicts = store.connection.execute("SELECT tbl, key, outcome FROM server_conflicts").fetchall()
+            self.assertEqual([("projects", project["id"], "existing")], [tuple(row) for row in conflicts])
+        finally:
+            store.close()
+
     def test_a_new_computer_downloads_a_full_copy(self) -> None:
         client = self.client()
         a = computer(self.root, "a")

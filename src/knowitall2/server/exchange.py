@@ -370,6 +370,7 @@ def _apply_change(store: Store, connection_id: str, operation: dict[str, Any], n
                 return {"result": "duplicate", "kept": first["id"], "row": current[0], "seq": current[1]}
         write_row(connection, table, row)
         return {"result": "applied"}
+    evidence: dict[str, Any] | None = None
     if table.name == "records":
         # An offline peer can promote an id already folded into another id.
         # Follow only server-created duplicate links; ordinary replacements
@@ -392,7 +393,6 @@ def _apply_change(store: Store, connection_id: str, operation: dict[str, Any], n
         # Use counts are the server's own, from the usage computers send.
         row.pop("recall_count", None)
         row.pop("last_used_at", None)
-        evidence: dict[str, Any] | None = None
         if existing["status"] == row.get("status", existing["status"]) == "active" and _same_memory(
             existing, {**existing, **row}
         ):

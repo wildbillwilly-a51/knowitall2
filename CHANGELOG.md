@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.14.10 (2026-12-09)
+
+Update the server to get this fix. Existing 0.14.x clients can use it.
+
+- **An older project edit no longer blocks the whole upload.** When two
+  computers send different versions of the same project or other shared
+  metadata, the server keeps its newer version and continues processing
+  the rest of the upload (GitHub issue 4).
+
 ## 0.14.9 (2026-12-07)
 
 Only the computers change; the server can stay on 0.14.7.
