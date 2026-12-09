@@ -22,6 +22,7 @@ from typing import Any, Callable, Iterator
 
 from .. import __version__, catalog, journal, problems as problem_log, review
 from ..agents import AGENT_NAMES, adapter_for, server_launch
+from ..agents.setup_state import SetupState, setup_note, setup_state
 from ..learning import finder, health as learning_health, moments
 from ..learning.extractor import find_claude_cli, find_codex_cli
 from ..learning.state import LearnerState, RunLock, load_settings
@@ -1099,17 +1100,23 @@ def agent_status() -> list[dict[str, Any]]:
 def _compute_agents() -> list[dict[str, Any]]:
     launch = server_launch()
     result = []
+    from ..connected import is_connected
+
+    shared = is_connected()
     for name in AGENT_NAMES:
         adapter = adapter_for(name)
-        if not adapter.installed():
-            result.append({"name": adapter.display_name, "key": name, "installed": False, "ok": False, "checks": []})
-            continue
-        try:
-            checks = [asdict(check) for check in adapter.checks(launch)]
-        except Exception as exc:
-            checks = [{"name": f"{adapter.display_name} settings", "ok": False, "detail": str(exc), "fix": None}]
-        result.append({"name": adapter.display_name, "key": name, "installed": True,
-                       "ok": all(check["ok"] for check in checks), "checks": checks})
+        state = setup_state(adapter)
+        checks: list[dict[str, Any]] = []
+        if state == SetupState.CONFIGURED:
+            try:
+                checks = [asdict(check) for check in adapter.checks(launch)]
+            except Exception as exc:
+                checks = [{"name": f"{adapter.display_name} settings", "ok": False, "detail": str(exc), "fix": None}]
+        elif note := setup_note(adapter, state, shared=shared):
+            checks.append(asdict(note))
+        result.append({"name": adapter.display_name, "key": name, "installed": state != SetupState.MISSING,
+                       "setup": state, "ok": state != SetupState.MISSING and all(check["ok"] for check in checks),
+                       "checks": checks})
     return result
 
 
@@ -1193,6 +1200,10 @@ def _health(learning: dict, agents: list, questions: int, updated: str | None = 
             {"label": "See what happened", "route": "#/activity?group=learning"},
             detail=last["summary"].removeprefix("Learning stopped: "))
     for agent in agents:
+        if agent.get("setup") == SetupState.PENDING:
+            add("attention", f"KnowItAll2 setup is pending for {agent['name']}.",
+                {"label": "Setup instructions", "hint": agent["checks"][0]["fix"]})
+            continue
         failed = [check for check in agent["checks"] if not check["ok"]] if agent["installed"] else []
         if failed:
             # One line per agent, however many of its settings are off; the fix of the first says what to run.

@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Iterable
 
 from .agents import AGENT_NAMES, Check, adapter_for, probe_server, server_launch
-from .agents.base import cli_command, was_set_up
+from .agents.base import cli_command
+from .agents.setup_state import setup_note, setup_state
 from .paths import data_home, database_path, in_package_storage
 from .secrets import find_secrets
 from .store import SCHEMA_VERSION, Store, StoreError, inspect_database, inspect_maintenance, maintenance_pressure
@@ -31,11 +32,16 @@ def run_checks(*, agents: Iterable[str] | None = None, user_home: Path | None = 
               _engine_check(), _learning_progress_check(), _learning_backlog_check(), _maintenance_check(), _known_files_check(), *_refused_folder_checks(),
               *_cloud_folder_checks(),
               probe_server(launch)]
+    from .connected import is_connected
+
+    shared = user_home is None and is_connected()
     for name in agents or AGENT_NAMES:
         adapter = adapter_for(name, user_home=user_home)
-        if agents is None and adapter.installed() and not was_set_up(adapter):
-            checks.append(Check(adapter.display_name, True, "not set up; skipped"))
-            continue
+        if agents is None:
+            state = setup_state(adapter, user_home=user_home)
+            if note := setup_note(adapter, state, shared=shared):
+                checks.append(note)
+                continue
         checks.extend(adapter.checks(launch))
     if user_home is None:
         checks.append(_app_check())

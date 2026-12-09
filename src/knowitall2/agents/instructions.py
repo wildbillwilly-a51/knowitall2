@@ -62,6 +62,15 @@ def state(path: Path) -> str:
     return "current" if text[span[0]:span[1]] == render(newline) else "outdated"
 
 
+def has_block(path: Path) -> bool:
+    """Recognize our markers, even if the instructions block is incomplete."""
+    try:
+        text = _read(path)
+    except AgentError:
+        return False
+    return BEGIN in text or END in text
+
+
 def ensure_editable(path: Path) -> None:
     """Fail before any change if the file cannot be read or KnowItAll2's markers in it are damaged."""
 

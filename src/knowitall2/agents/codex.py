@@ -111,6 +111,25 @@ class CodexAdapter(AgentAdapter):
     def installed(self) -> bool:
         return self.home.is_dir()
 
+    def has_registration_or_hooks(self) -> bool:
+        try:
+            text = self._read_config()
+            parsed = _parse(text, self.config_path)
+            servers = parsed.get("mcp_servers")
+            if isinstance(servers, dict) and _own_entry(servers.get(SERVER_NAME)):
+                return True
+            # Recognize legacy owned markers even when their registration is damaged.
+            if (LEGACY_BEGIN in text or LEGACY_END in text) and _find_ours(
+                    text, parsed, self.config_path).markers is not None:
+                return True
+        except (AgentError, OSError):
+            pass
+        try:
+            settings = self._hooks.load()[1]
+            return any(_find_hooks(_event_groups(settings, event, self.hooks_path)) for event in HOOK_EVENTS)
+        except (AgentError, OSError):
+            return False
+
     @property
     def instructions_path(self) -> Path:
         override = self.home / "AGENTS.override.md"

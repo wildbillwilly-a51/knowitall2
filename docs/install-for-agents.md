@@ -99,16 +99,23 @@ Find which supported agents are installed:
 Use the same config directory variables as the agents when running setup,
 doctor, updates, or uninstall.
 
-Ask the user which of them to set up.
+Set up every detected agent by default. If the user prefers to leave one
+out, confirm which one to skip. For a local install, use `setup all --skip
+claude-code`, for example. `setup --skip claude-code` records that choice in
+an existing local or shared profile. Run `setup claude-code` to add it
+later, with a fresh `--join-code <code>` if the profile is already shared.
 
 Then ask where their memories should be kept:
 
-- **On this computer** (the usual choice): run the commands below as they
-  are.
+- **On this computer** (the usual choice): run `setup all` below. To set up
+  one agent explicitly, replace `all` with `codex` or `claude-code`.
+  If an agent's settings block `setup all`, follow the error message or
+  set up the other agent by name while you resolve it.
 - **On a KnowItAll2 server the user already runs**, shared with their agents
   on other computers. Ask for the server's address (such as
   `https://kia.example.lan` or `http://192.168.1.20:4191`) and, for each
-  agent you will set up, a join code. Tell the user how to make one: open
+  detected agent being set up, a separate join code. Use the named setup
+  command for each in turn. Tell the user how to make each code: open
   the server's page, sign in, and use **Add an agent**, once per agent.
   Claude Code and Codex on the same computer each need their own code, and
   a code works once, for 15 minutes. Add `--server <address> --join-code
@@ -133,15 +140,13 @@ after `knowitall2` changed.
 Windows (PowerShell):
 
 ```powershell
-$env:PYTHONPATH="$env:USERPROFILE\.knowitall2\app\src"; python -P -m knowitall2 setup codex
-$env:PYTHONPATH="$env:USERPROFILE\.knowitall2\app\src"; python -P -m knowitall2 setup claude-code
+$env:PYTHONPATH="$env:USERPROFILE\.knowitall2\app\src"; python -P -m knowitall2 setup all
 ```
 
 Linux (bash):
 
 ```bash
-PYTHONPATH="$HOME/.knowitall2/app/src" python3 -P -m knowitall2 setup codex
-PYTHONPATH="$HOME/.knowitall2/app/src" python3 -P -m knowitall2 setup claude-code
+PYTHONPATH="$HOME/.knowitall2/app/src" python3 -P -m knowitall2 setup all
 ```
 
 `setup` also installs the KnowItAll2 app, a local web page that shows what
@@ -188,10 +193,11 @@ PYTHONPATH="$HOME/.knowitall2/app/src" python3 -P -m knowitall2 doctor
 ```
 
 `OK` marks a successful check. `NOTE` gives information or an action to
-review. An agent that is installed but was not set up here is listed as
-`not set up; skipped`. To check only one agent, add
-`--agent codex` or `--agent claude-code`; that agent is then checked in
-full, set up or not.
+review. An installed agent with no KnowItAll2 registration appears as
+`setup is pending`, with commands to add it or record an intentional skip.
+A skipped agent is labeled `setup skipped by choice`. If an agent's setup is
+incomplete, Doctor shows which checks failed. To check only one agent in
+full, add `--agent codex` or `--agent claude-code`.
 
 For any `FAIL` line, show the user the failure and its `fix:` line if present.
 If the Claude Code registration was
@@ -246,10 +252,10 @@ On Windows (PowerShell): `python "$env:USERPROFILE\.knowitall2\update.py"`.
 Whichever `python` starts it, the script runs the update with the Python
 KnowItAll2 was set up with (and says so), so the agents keep using that one.
 
-It downloads the new version, refreshes the setup of every agent that was
-set up (changing only what is out of date), refreshes the app's shortcut,
-runs the health checks, and prints what changed and what the user needs to
-do. Show the user that output, above all anything under "What to do now".
+It downloads the new version, lists installed agents awaiting setup, and
+refreshes the settings that are out of date for agents already set up. It
+also refreshes the app's shortcut, runs the health checks, and prints what
+changed and what the user needs to do. Show the user that output, above all anything under "What to do now".
 While Codex is open, the script changes nothing in Codex's own settings; it
 says when Codex must be closed and the update run again.
 

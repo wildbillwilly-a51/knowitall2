@@ -251,6 +251,35 @@ class FinishTests(unittest.TestCase):
         self.assertNotIn("What to do now", text)
         self.assertTrue(update.launcher_path().is_file())
 
+    def test_update_reports_pending_and_skipped_agents_without_setting_them_up(self) -> None:
+        from knowitall2.agents.setup_state import set_skipped
+
+        adapter = adapter_for("claude-code")
+        adapter.uninstall()
+        before = adapter.config_path.read_bytes()
+        # Unrelated settings the updater cannot read are not proof that setup ran.
+        adapter.instructions_path.write_bytes(b"\xff")
+        with mock.patch("knowitall2.connected.is_connected", return_value=True):
+            pending = self.finish(codex_running=False, unchanged=True)
+        self.assertIn("Claude Code: installed but KnowItAll2 setup is pending", pending)
+        self.assertIn("setup claude-code --join-code", pending)
+        self.assertIn("Health check: checks passed with setup pending.", pending)
+        set_skipped("claude-code", True)
+        skipped = self.finish(codex_running=False, unchanged=True)
+        self.assertIn("Claude Code: setup skipped by choice", skipped)
+        self.assertNotIn("setup claude-code", skipped)
+        self.assertIn("Health check: everything is working.", skipped)
+        self.assertEqual(before, adapter.config_path.read_bytes())
+
+    def test_update_repairs_a_registration_missing_its_skill(self) -> None:
+        from knowitall2.agents.base import remove_skill
+
+        adapter = adapter_for("claude-code")
+        remove_skill(adapter.skills_dir)
+        text = self.finish(codex_running=False, unchanged=True)
+        self.assertIn("Claude Code: updated", text)
+        self.assertTrue(all(check.ok for check in adapter.checks(server_launch())))
+
     def test_instructions_are_refreshed_while_codex_is_open_without_touching_its_settings(self) -> None:
         skill = self.outdate_skill(self.root / "codex")
         config = self.root / "codex" / "config.toml"

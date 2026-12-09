@@ -767,6 +767,8 @@ function connections(data, { checkable = true } = {}) {
       <span>${agent.name}</span>
       ${!agent.installed ? html`<span class="chip">not installed</span>`
         : agent.ok === null ? html`<span class="chip">checked after you reopen this window</span>`
+        : agent.setup === 'skipped' ? html`<span class="chip">skipped by choice</span>`
+        : agent.setup === 'pending' ? html`<span class="chip warn">setup pending</span>`
         : agent.ok ? html`<span class="chip ok">settings connected</span>` : html`<span class="chip bad">needs attention</span>`}
     </li>`)}
     <li><span>Learning</span>${learning.enabled ? html`<span class="chip ok">on</span>` : html`<span class="chip warn">off</span>`}</li>
@@ -963,7 +965,8 @@ async function runDoctor(event) {
   try {
     const result = await api('/api/doctor', { method: 'POST', body: {} });
     target.innerHTML = part(html`
-      <p class="mt-10"><strong>${result.ok ? 'Everything checks out.' : 'Some checks failed.'}</strong></p>
+      <p class="mt-10"><strong>${!result.ok ? 'Some checks failed.'
+        : result.checks.some((check) => check.fix) ? 'Checks passed with notes.' : 'Everything checks out.'}</strong></p>
       <ul class="checks">${result.checks.map((check) => html`
         <li><span class="${!check.ok ? 'bad' : check.fix ? 'warn' : 'ok'}" aria-hidden="true">${!check.ok ? '✗' : check.fix ? '!' : '✓'}</span><span><span class="sr-only">${!check.ok ? 'Failed: ' : check.fix ? 'Warning: ' : 'Passed: '}</span>${check.name}: ${check.detail}${check.fix ? html`<br><span class="faint">${check.fix}</span>` : ''}</span></li>`)}</ul>`);
   } catch (error) {

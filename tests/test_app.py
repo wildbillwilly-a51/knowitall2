@@ -263,6 +263,39 @@ class LifetimeTests(AppTestCase):
 
 
 class ScreenTests(AppTestCase):
+    def test_overview_distinguishes_pending_skipped_and_incomplete_setup(self) -> None:
+        from knowitall2.agents import adapter_for, server_launch
+        from knowitall2.agents.base import remove_skill
+        from knowitall2.agents.setup_state import set_skipped
+
+        codex = adapter_for("codex")
+        codex.home.mkdir()
+        codex.setup(server_launch())
+        claude = adapter_for("claude-code")
+        claude.config_dir.mkdir()
+        claude.config_path.write_text("{}", encoding="utf-8")
+
+        for expected in ("pending", "skipped", "configured"):
+            if expected == "skipped":
+                set_skipped("claude-code", True)
+            elif expected == "configured":
+                set_skipped("claude-code", False)
+                claude.setup(server_launch())
+                remove_skill(claude.skills_dir)
+            api._agents.clear()
+            status, data, _ = self.request("GET", "/api/overview")
+            self.assertEqual(200, status)
+            agents = {agent["key"]: agent for agent in data["agents"]}
+            self.assertEqual("configured", agents["codex"]["setup"])
+            self.assertEqual(expected, agents["claude-code"]["setup"])
+            items = [item for item in data["health"]["items"] if "Claude Code" in item["text"]]
+            if expected == "skipped":
+                self.assertEqual([], items)
+            else:
+                self.assertEqual(["attention" if expected == "pending" else "problem"],
+                                 [item["level"] for item in items])
+                self.assertIn("setup claude-code", items[0]["action"]["hint"])
+
     def test_the_overview_reports_health_use_and_learning(self) -> None:
         store, memory = self.memory()
         try:

@@ -68,7 +68,7 @@ class SetupCommandTests(unittest.TestCase):
 
         code, output, _ = self.run_cli("doctor")
         self.assertEqual(0, code, output)
-        self.assertIn("OK   Codex: not set up; skipped", output)
+        self.assertIn("OK   Codex: setup skipped by choice", output)
 
         # Asked about by name, an agent is checked in full.
         code, output, _ = self.run_cli("doctor", "--agent", "codex")
@@ -79,14 +79,77 @@ class SetupCommandTests(unittest.TestCase):
         self.assertIn("-P -m knowitall2 setup codex", fix)
         self.assertIn("PYTHONPATH", fix)
 
-    def test_doctor_after_setting_up_one_agent_skips_the_other(self) -> None:
-        code, _, _ = self.run_cli("setup", "codex")
+    def test_doctor_and_named_setup_surface_the_other_installed_agent(self) -> None:
+        code, setup, _ = self.run_cli("setup", "codex")
+        self.assertIn("Claude Code: installed but KnowItAll2 setup is pending", setup)
         self.assertEqual(0, code)
         code, output, _ = self.run_cli("doctor")
         self.assertEqual(0, code, output)
-        self.assertIn("OK   Claude Code: not set up; skipped", output)
+        self.assertIn("NOTE Claude Code: installed but KnowItAll2 setup is pending", output)
+        self.assertIn("setup claude-code", output)
+        self.assertIn("setup --skip claude-code", output)
         self.assertNotIn("Claude Code registration", output)
         self.assertIn("OK   Codex registration", output)
+
+    def test_bulk_setup_registers_both_and_respects_a_removed_agent(self) -> None:
+        code, output, errors = self.run_cli("setup", "all")
+        self.assertEqual(0, code, errors)
+        self.assertIn("KnowItAll2 setup for Codex", output)
+        self.assertIn("KnowItAll2 setup for Claude Code", output)
+        for name in ("codex", "claude-code"):
+            self.assertEqual(0, self.run_cli("doctor", "--agent", name)[0])
+        self.assertEqual(0, self.run_cli("uninstall", "claude-code")[0])
+        code, output, errors = self.run_cli("setup", "all")
+        self.assertEqual(0, code, errors)
+        self.assertIn("Claude Code: setup skipped by choice", output)
+        self.assertEqual(1, self.run_cli("doctor", "--agent", "claude-code")[0])
+
+    def test_bulk_skip_can_be_reversed_by_named_setup(self) -> None:
+        code, output, errors = self.run_cli("setup", "all", "--skip", "claude-code")
+        self.assertEqual(0, code, errors)
+        self.assertIn("Claude Code: setup skipped by choice", output)
+        self.assertNotIn("knowitall2", (self.user_home / ".claude.json").read_text(encoding="utf-8"))
+        self.assertIn("setup skipped by choice", self.run_cli("doctor")[1])
+        self.assertFalse((database_path().parent / "agent-setup").exists())
+        self.assertEqual(0, self.run_cli("setup", "claude-code")[0])
+        self.assertEqual(0, self.run_cli("doctor", "--agent", "claude-code")[0])
+        self.assertFalse((self.user_home / ".knowitall2" / "agent-setup" / "claude-code.skip").exists())
+
+    def test_bulk_preflight_failure_registers_no_agent(self) -> None:
+        (self.user_home / ".claude.json").write_text("{broken", encoding="utf-8")
+        code, _, errors = self.run_cli("setup", "all")
+        self.assertEqual(1, code)
+        self.assertIn("Claude Code", errors)
+        self.assertFalse((self.user_home / ".codex" / "config.toml").exists())
+
+    def test_bulk_runtime_failure_finishes_the_first_agent_once(self) -> None:
+        with (mock.patch.object(claude_code.ClaudeCodeAdapter, "setup", side_effect=OSError("disk full")),
+              mock.patch("knowitall2.cli._after_agent_changes", return_value=["setup finalized"]) as finish):
+            code, output, errors = self.run_cli("setup", "all")
+        self.assertEqual(1, code)
+        self.assertIn("KnowItAll2 setup for Codex", output)
+        self.assertIn("setup finalized", output)
+        self.assertIn("Claude Code: disk full", errors)
+        self.assertEqual(1, finish.call_count)
+        self.assertEqual(0, self.run_cli("doctor", "--agent", "codex")[0])
+        self.assertEqual(1, self.run_cli("doctor", "--agent", "claude-code")[0])
+
+    def test_registered_agent_with_missing_skill_fails_doctor(self) -> None:
+        with mock.patch.object(claude_code, "install_skill", side_effect=OSError("disk full")):
+            self.assertEqual(1, self.run_cli("setup", "claude-code")[0])
+        code, output, _ = self.run_cli("doctor")
+        self.assertEqual(1, code)
+        self.assertIn("OK   Claude Code registration", output)
+        self.assertIn("FAIL Claude Code Skill", output)
+
+    def test_bulk_join_rejects_the_code_before_setup(self) -> None:
+        with mock.patch("knowitall2.cli._connect_agent") as connect:
+            code, _, errors = self.run_cli("setup", "all", "--server", "http://127.0.0.1:9",
+                                           "--join-code", "ABCD-EFGH-JKLM-NPQR")
+        self.assertEqual(1, code)
+        self.assertIn("separate join code", errors)
+        connect.assert_not_called()
+        self.assertFalse((self.user_home / ".codex" / "config.toml").exists())
 
     def test_the_location_check_fails_inside_package_storage(self) -> None:
         self.assertTrue(doctor._location_check().ok)
@@ -145,6 +208,30 @@ class UninstallTests(unittest.TestCase):
         payload = json.dumps({"session_id": "s1", "cwd": str(self.test_home), "prompt": "hello"}).encode()
         return subprocess.run([sys.executable, "-B", str(launcher), event], input=payload, capture_output=True,
                               timeout=60)
+
+    def test_bulk_setup_requires_named_setup_on_a_shared_profile(self) -> None:
+        folder = self.data / "server"
+        folder.mkdir(parents=True)
+        (folder / "connection.json").write_text('{"address":"https://kia.example.lan"}', encoding="utf-8")
+        code, output = self.run_cli("setup", "all", "--no-app-shortcut")
+        self.assertEqual(1, code, output)
+        self.assertIn("separate code for each agent", output)
+        self.assertFalse((self.codex / "config.toml").exists())
+        self.assertEqual(0, self.run_cli("setup", "--skip", "claude-code")[0])
+        self.assertTrue((self.data / "agent-setup" / "claude-code.skip").is_file())
+
+    def test_skip_record_failure_does_not_skip_uninstall_cleanup(self) -> None:
+        self.assertEqual(0, self.run_cli("setup", "claude-code", "--no-app-shortcut")[0])
+        with (mock.patch("knowitall2.cli.set_skipped", side_effect=OSError("disk full")),
+              mock.patch("knowitall2.cli._forget_agent_key", return_value=[]) as forget,
+              mock.patch("knowitall2.cli._after_agent_changes", return_value=[]) as finish):
+            code, output = self.run_cli("uninstall", "claude-code")
+        self.assertEqual(0, code, output)
+        forget.assert_called_once_with("claude-code")
+        self.assertEqual(1, finish.call_count)
+        self.assertIn("Could not save the setup choice for Claude Code", output)
+        self.assertIn("setup --skip claude-code", output)
+        self.assertFalse(adapter_for("claude-code").has_registration_or_hooks())
 
     def test_uninstall_against_another_home_leaves_the_data_home_alone(self) -> None:
         # Review 2026-10-11, A-M4: the real agent's launcher, its server key and the connection stay.

@@ -113,6 +113,10 @@ class AgentAdapter:
     def installed(self) -> bool:
         raise NotImplementedError
 
+    def has_registration_or_hooks(self) -> bool:
+        """Whether setup left any owned agent registration, even if it did not finish."""
+        return False
+
     def preflight(self, launch: ServerLaunch | None = None) -> None:
         """Raise :class:`AgentError` if setup could not finish, before setup (or a server connection) changes anything."""
 
@@ -335,7 +339,7 @@ def skill_state(skills_dir: Path) -> str:
         return "foreign"
     try:
         current = (target / "SKILL.md").read_text(encoding="utf-8") == SKILL_MARKDOWN
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         current = False
     return "current" if current else "outdated"
 

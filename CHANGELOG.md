@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.14.11 (2026-12-09)
+
+Update KnowItAll2 on your computer to get this fix. No server update is
+needed.
+
+- **Setup covers both supported agents on a computer.** On a local profile,
+  `knowitall2 setup all` registers Codex and Claude Code when detected and
+  respects agents you chose to skip. Shared profiles still use a separate
+  join code for each agent.
+- **Setup status agrees across update, Doctor, and the app.** If an installed
+  agent still needs setup, KnowItAll2 shows how to add or skip it. Updates
+  can repair a partial registration (GitHub issue 3).
+
 ## 0.14.10 (2026-12-09)
 
 Update the server to get this fix. Existing 0.14.x clients can use it.

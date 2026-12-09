@@ -236,7 +236,9 @@ def finish(*, previous: str, unchanged: bool, codex_running=None) -> int:
 
     from .agents import AGENT_NAMES, AgentError, adapter_for, server_launch
     from .agents import instructions
-    from .agents.base import install_skill, was_set_up
+    from .agents.base import install_skill
+    from .agents.setup_state import SetupState, setup_note, setup_state
+    from .connected import is_connected
     from .agents.codex import hooks_unavailable
     from .app import shortcut
     from .doctor import run_checks
@@ -258,10 +260,19 @@ def finish(*, previous: str, unchanged: bool, codex_running=None) -> int:
         first = f"KnowItAll2 was updated from {previous} to {__version__}."
     lines = [first]
     todo: list[str] = []
+    pending_setup = False
     launch = server_launch()
+    shared = is_connected()
     for name in AGENT_NAMES:
         adapter = adapter_for(name)
-        if not was_set_up(adapter):
+        state = setup_state(adapter)
+        if state == SetupState.PENDING:
+            pending_setup = True
+        if state != SetupState.CONFIGURED:
+            if note := setup_note(adapter, state, shared=shared):
+                lines.append(f"- {note.name}: {note.detail}.")
+                if note.fix:
+                    todo.append(note.fix)
             continue
         # The hook launcher is KnowItAll2's own file and the agent's hook command does not change
         # with it: refresh it even while the agent is open, and with nothing to trust again.
@@ -364,6 +375,8 @@ def finish(*, previous: str, unchanged: bool, codex_running=None) -> int:
     failing = [check for check in run_checks() if not check.ok]
     if failing:
         lines.append("Health check: " + "; ".join(f"{check.name}: {check.detail}" for check in failing))
+    elif pending_setup:
+        lines.append("Health check: checks passed with setup pending.")
     else:
         lines.append("Health check: everything is working.")
     if not unchanged:

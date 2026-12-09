@@ -75,6 +75,19 @@ class ClaudeCodeAdapter(AgentAdapter):
     def installed(self) -> bool:
         return self.config_path.is_file() or self.config_dir.is_dir()
 
+    def has_registration_or_hooks(self) -> bool:
+        try:
+            servers = _object(self._config.load()[1], "mcpServers", self.config_path)
+            if _is_knowitall2_server(servers.get(SERVER_NAME)):
+                return True
+        except (AgentError, OSError):
+            pass
+        try:
+            settings = self._settings.load()[1]
+            return any(_find_hooks(_event_groups(settings, event, self.settings_path)) for event in HOOK_EVENTS)
+        except (AgentError, OSError):
+            return False
+
     def restart_hint(self) -> str:
         return f"Quit and reopen Claude Code, then run `{cli_command('doctor')}` to confirm it kept the registration."
 

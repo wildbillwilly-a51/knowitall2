@@ -14,6 +14,8 @@ from typing import Sequence
 
 from . import __version__, journal, review
 from .agents import AGENT_NAMES, AgentError, adapter_for, describe_checks, server_launch
+from .agents.base import cli_command
+from .agents.setup_state import SetupState, set_skipped, setup_note, setup_state
 from .journal import EVENT_KINDS
 from .memory import KINDS, RECALL_SCOPES, SCOPES, SOURCES, Memory, MemoryInputError
 from .paths import data_home, database_path
@@ -110,8 +112,10 @@ def build_parser() -> argparse.ArgumentParser:
     answer.add_argument("choice", help="the key of the option you choose")
 
     user_home_help = "use this folder instead of the user's home (for testing)"
-    setup = commands.add_parser("setup", help="register KnowItAll2 with a coding agent, and install the app's shortcut")
-    setup.add_argument("agent", choices=AGENT_NAMES)
+    setup = commands.add_parser("setup", help="set up KnowItAll2 for one agent or all detected agents")
+    setup.add_argument("agent", choices=(*AGENT_NAMES, "all"), nargs="?")
+    setup.add_argument("--skip", choices=AGENT_NAMES, action="append", default=[],
+                       help="skip this agent on this profile (repeatable, with or without all)")
     setup.add_argument("--user-home", type=Path, help=user_home_help)
     setup.add_argument("--no-app-shortcut", action="store_true", help="do not add the KnowItAll2 app shortcut")
     _add_server_options(setup, required_code=False)
@@ -515,8 +519,13 @@ def _run_agent_command(arguments: argparse.Namespace) -> int:
         checks = run_checks(agents=arguments.agents, user_home=arguments.user_home)
         print(describe_checks(checks))
         healthy = all(check.ok for check in checks)
-        print("KnowItAll2 is healthy." if healthy else "KnowItAll2 needs attention; see the fixes above.")
+        if healthy:
+            print("KnowItAll2 is healthy." + (" Review the NOTE lines above." if any(c.fix for c in checks) else ""))
+        else:
+            print("KnowItAll2 needs attention. See the fixes above.")
         return 0 if healthy else 1
+    if arguments.command == "setup" and (arguments.agent in (None, "all") or arguments.skip):
+        return _run_setup_selection(arguments)
     adapter = adapter_for(arguments.agent, user_home=arguments.user_home)
     shared: list[str] = []
     if arguments.command == "setup" and (arguments.join_code or arguments.server):
@@ -547,17 +556,13 @@ def _run_agent_command(arguments: argparse.Namespace) -> int:
         # Testing against another home leaves the data home alone: its server keys, connection, and knowledge files.
         shared = [*_forget_agent_key(arguments.agent), *_remove_knowledge_files_if_last()]
     verb = "setup" if arguments.command == "setup" else "uninstall"
-    # The app is installed with KnowItAll2; testing against another home leaves the real shortcut alone.
-    app_changes: list[str] = []
-    if verb == "setup" and arguments.user_home is None:
-        _write_update_script()
-        if not arguments.no_app_shortcut:
-            app_changes = _install_app_shortcut()
-    if arguments.user_home is None:
-        from .learning.wakeup import reconcile
-
-        if wakeup := reconcile():
-            app_changes.append(wakeup)
+    app_changes = _after_agent_changes(arguments, setting_up=verb == "setup")
+    try:
+        set_skipped(adapter.name, verb == "uninstall", user_home=arguments.user_home)
+    except OSError as exc:
+        retry = cli_command("setup", "--skip", adapter.name) if verb == "uninstall" else adapter.setup_command()
+        app_changes.append(f"Could not save the setup choice for {adapter.display_name} ({exc}). "
+                           f"To retry, run {retry}.")
     lines = [f"KnowItAll2 {verb} for {adapter.display_name}:"]
     if changes or app_changes:
         lines.extend(f"- {change}" for change in [*changes, *app_changes])
@@ -568,8 +573,110 @@ def _run_agent_command(arguments: argparse.Namespace) -> int:
         lines.append(adapter.restart_hint())
     elif changes:
         lines.extend(_after_uninstall(adapter.display_name, arguments.user_home))
+    if verb == "setup":
+        from .connected import is_connected
+
+        shared_profile = arguments.user_home is None and is_connected()
+        for name in AGENT_NAMES:
+            if name == adapter.name:
+                continue
+            other = adapter_for(name, user_home=arguments.user_home)
+            state = setup_state(other, user_home=arguments.user_home)
+            if note := setup_note(other, state, shared=shared_profile):
+                lines.append(f"- {note.name}: {note.detail}." + (f" {note.fix}" if note.fix else ""))
     print("\n".join(lines))
     return 0
+
+
+def _run_setup_selection(arguments: argparse.Namespace) -> int:
+    """Set up the detected local agents, or save an explicit decision to skip some."""
+    from .connected import is_connected
+
+    bulk = arguments.agent == "all"
+    skip = set(arguments.skip)
+    if arguments.agent not in (None, "all") or (not bulk and not skip):
+        print("knowitall2: use setup all, setup <agent>, or setup --skip <agent>", file=sys.stderr)
+        return 1
+    if any((arguments.server, arguments.join_code, arguments.send_memories, arguments.replace_memories)):
+        print("knowitall2: use setup <agent> with a separate join code for each server agent", file=sys.stderr)
+        return 1
+    if bulk and arguments.user_home is None and is_connected():
+        print("knowitall2: this profile shares memory with a server. Use setup <agent> --join-code <code> "
+              "with a separate code for each agent you want to add.", file=sys.stderr)
+        return 1
+
+    adapters = {name: adapter_for(name, user_home=arguments.user_home) for name in AGENT_NAMES}
+    states = {name: setup_state(adapter, user_home=arguments.user_home) for name, adapter in adapters.items()}
+    for name, state in states.items():
+        if name in skip and state == SetupState.CONFIGURED:
+            print(f"knowitall2: {adapters[name].display_name} already uses KnowItAll2. "
+                  f"Use uninstall {name} to remove and skip it.", file=sys.stderr)
+            return 1
+    selected = [adapter for name, adapter in adapters.items()
+                if bulk and name not in skip and states[name] in (SetupState.PENDING, SetupState.CONFIGURED)]
+    launch = server_launch()
+    for adapter in selected:
+        try:
+            adapter.preflight(launch)
+        except (AgentError, OSError) as exc:
+            print(f"knowitall2: {adapter.display_name}: {exc}", file=sys.stderr)
+            print(f"Run setup all --skip {adapter.name} to continue without it, or set up one agent by name.",
+                  file=sys.stderr)
+            return 1
+
+    lines: list[str] = []
+    for name, adapter in adapters.items():
+        if name in skip:
+            try:
+                set_skipped(name, True, user_home=arguments.user_home)
+            except OSError as exc:
+                print(f"knowitall2: could not save the skip for {adapter.display_name}: {exc}", file=sys.stderr)
+                return 1
+        if name in skip or states[name] == SetupState.SKIPPED:
+            lines.append(f"- {adapter.display_name}: setup skipped by choice.")
+    completed = 0
+    failure = None
+    for adapter in selected:
+        try:
+            changes = adapter.setup(launch)
+        except (AgentError, OSError) as exc:
+            failure = f"knowitall2: {adapter.display_name}: {exc}. Run setup all again after correcting this."
+            break
+        completed += 1
+        if changes:
+            lines.append(f"KnowItAll2 setup for {adapter.display_name}:")
+            lines.extend(f"- {change}" for change in changes)
+            lines.append(adapter.restart_hint())
+        else:
+            lines.append(f"- {adapter.display_name}: already set up.")
+    if completed:
+        lines.extend(f"- {change}" for change in _after_agent_changes(arguments, setting_up=True))
+    if lines:
+        print("\n".join(lines))
+    if failure:
+        print(failure, file=sys.stderr)
+        return 1
+    if not lines:
+        print("knowitall2: no supported agents found. Open Codex or Claude Code once and run setup again.",
+              file=sys.stderr)
+        return 1
+    return 0
+
+
+def _after_agent_changes(arguments: argparse.Namespace, *, setting_up: bool) -> list[str]:
+    # The app and the wakeup belong to the real installation, outside any alternate test home.
+    if arguments.user_home is not None:
+        return []
+    app_changes = []
+    if setting_up:
+        _write_update_script()
+        if not arguments.no_app_shortcut:
+            app_changes.extend(_install_app_shortcut())
+    from .learning.wakeup import reconcile
+
+    if wakeup := reconcile():
+        app_changes.append(wakeup)
+    return app_changes
 
 
 def _after_uninstall(display_name: str, user_home: Path | None) -> list[str]:

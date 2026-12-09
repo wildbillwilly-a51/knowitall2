@@ -5,7 +5,7 @@ learn about your projects, systems, and preferences, learns more as you work,
 and gives Codex, Claude Code, and other MCP-capable agents the right context
 when they need it, without you having to manage it.
 
-> **Status:** pre-release, version 0.14.10. Source-available: free to install
+> **Status:** pre-release, version 0.14.11. Source-available: free to install
 > and use on your own computers; see [`NOTICE`](NOTICE). Testers: start with [`docs/testing.md`](docs/testing.md).
 
 ## Installing
@@ -102,11 +102,14 @@ KnowItAll2 keeps working when the server is down.
   candidate memory and why it was kept or rejected, maintenance changes, and
   problems. `knowitall2 activity` shows it (`--problems` for failures); entries
   are kept for 90 days, redacted like everything else.
-- `knowitall2 setup codex|claude-code`, `doctor`, and `uninstall`. These change
+- `knowitall2 setup all` registers KnowItAll2 for all detected agents on a
+  local profile. Use `setup codex` or `setup claude-code` for one agent,
+  including when using separate server join codes. Use `setup --skip <agent>`
+  to intentionally skip an agent. Setup, `doctor`, and `uninstall` use
   only settings that KnowItAll2 owns and keep the rest of each file, with its
-  line endings and indentation. Uninstalling removes what setup added; it can
-  leave an empty settings section behind, or change the blank lines at the end
-  of a file.
+  line endings and indentation. Uninstalling removes what setup added and
+  records the agent as skipped. It can leave an empty settings section behind
+  or change the blank lines at the end of a file.
 - Project identity from Git, so moved and cloned copies share their memories.
 - Searchable text copies of memories are written to `knowitall2-known/` in
   eligible Git projects by default, even with learning off. See
