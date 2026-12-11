@@ -9,6 +9,7 @@ from typing import Any
 from .. import catalog
 from ..memory import fts_query
 from ..store import Store
+from . import inventory
 
 SECTION_TITLES = {
     "about": "What it does",
@@ -138,13 +139,49 @@ def overview(store: Store, records: list[dict[str, Any]],
              elsewhere: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
     result = catalog.overview(store, noted=records, elsewhere=elsewhere)
     themes: dict[str, set[str]] = defaultdict(set)
+    filed: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for record in records:
-        if record["system_id"] and (key := section_key(record)) is not None:
-            themes[record["system_id"]].add(key)
+        if system_id := record["system_id"]:
+            if (key := section_key(record)) is not None:
+                themes[system_id].add(key)
+            filed[system_id].append(record)
+    indexed = {system["id"]: system for system in store.systems_list()}
+    mentions = inventory.service_mentions(indexed, elsewhere)
+    questioned = store.open_question_record_ids()
     for area in result["areas"]:
         for entry in area["systems"]:
-            entry["sections"] = [key for key in SECTION_TITLES if key in themes[entry["id"]]]
+            system_id = entry["id"]
+            entry["sections"] = [key for key in SECTION_TITLES if key in themes[system_id]]
+            if inventory.applies(entry, area["area"]):
+                facts = inventory.read(entry, filed[system_id], elsewhere.get(system_id, []), indexed, questioned, mentions)
+                entry["inventory"] = {
+                    "address": facts["address"], "addresses": facts["addresses"], "platform": facts["facts"].get("platform"),
+                    "services": facts["services"], "roles": facts["roles"], "observed_on": facts["observed_on"],
+                }
     result["library"] = True
+    result["server_inventory"] = inventory.SERVER_AREA
+    return result
+
+
+def system_inventory(store: Store, system: dict[str, Any], records: list[dict[str, Any]],
+                     elsewhere: dict[str, list[dict[str, Any]]]) -> dict[str, Any] | None:
+    if not inventory.applies(system, system["area"]):
+        return None
+    named = elsewhere.get(system["id"], [])
+    systems = {entry["id"]: entry for entry in store.systems_list()}
+    questioned = store.open_question_record_ids()
+    result = inventory.read(system, records, named, systems, questioned, inventory.service_mentions(systems, elsewhere), work=True)
+    evidence = {item["source"] for item in (*result["facts"].values(), *result["services"], *result["roles"], *result["work"])}
+    if result["address"]:
+        evidence.add(result["address"]["source"])
+        evidence.update(item["source"] for item in result["address"]["alternatives"])
+    for field in result["facts"].values():
+        evidence.update(item["source"] for item in field["alternatives"])
+    result["sources"] = [
+        {"id": item["id"], "title": item["headline"] or item["text"][:120],
+         "topic": section_key(item) or "other", "verification": item["verification"], "saved_at": item["created_at"]}
+        for item in (*records, *(entry for entry in named if entry["id"] in evidence))
+    ]
     return result
 
 

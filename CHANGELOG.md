@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.16.1 (2026-12-11)
+
+- **Scan more servers at once.** Compact rows show the name, purpose, IP
+  address, and platform. Roles and services are searchable and appear in
+  tiles and system profiles.
+- **Browse the library your way.** Switch between List and Tile throughout
+  What it knows. Use Browse to jump between areas and Filter and sort to
+  narrow results. Opening a source and returning restores your view.
+- **Switch profile views faster.** Overview, Work log, and Sources reuse
+  the loaded system data.
+
+## 0.16.0 (2026-12-11)
+
+This update covers the workstation and shared-server dashboards.
+
+- **Find a server by what it does.** Search names, addresses, and hosted
+  services in the server inventory. Filter entries and sort by name, IP
+  address, or observation date.
+- **See system details up front.** Open a server for its address, technical
+  specs, roles, and hosted services. Copy an address when the evidence
+  supports it, and inspect competing reports when sources disagree.
+- **Browse work and sources separately.** Filter the dated work log or look
+  through original memories from the Sources page.
+
 ## 0.15.0 (2026-12-11)
 
 Update KnowItAll2 on your computer to use the new library in its local dashboard.

@@ -933,6 +933,79 @@ class QuestionScreenTests(AppTestCase):
 
 
 class KnowledgeScreenTests(AppTestCase):
+    def test_server_inventory_uses_dated_facts_and_explicit_hosting(self) -> None:
+        from knowitall2 import catalog
+
+        now = "2026-12-11T12:00:00Z"
+        store, memory = self.memory()
+        try:
+            ids = {}
+            for name, kind, aliases in (
+                ("vault-node", "server", ["vault-node.example.net", "192.0.2.42"]),
+                ("archive-node", "server", []),
+                ("Build service", "service", []),
+                ("Storage service", "service", []),
+                ("Mentioned service", "service", []),
+            ):
+                ids[name] = catalog.system_id_for(name)
+                store.upsert_system(system_id=ids[name], name=name, kind=kind, aliases=aliases,
+                                    area="Servers and virtual machines", now=now)
+            host = ids["vault-node"]
+
+            def file(name, text, facet, *, recorded="observed"):
+                row = memory.remember(text, source=recorded).record
+                store.set_note(row.id, headline=text, system_id=ids[name], facet=facet, written_by="catalog", now=now)
+                return row.id
+
+            address = file("vault-node", "vault-node (192.0.2.42) is the Ubuntu 24.04 host.", "about")
+            latest = file("vault-node", "As of 2026-12-07, vault-node has 16 vCPUs and 32 GiB RAM.", "status")
+            earlier = file("vault-node", "As of 2026-11-02, vault-node has 8 vCPUs and 16 GiB RAM.", "status")
+            file("vault-node", "As of 2026-12-10, vault-node has 96 GiB RAM.", "status", recorded="inferred")
+            file("vault-node", "On 2026-12-10, a container on vault-node reports 512 MiB RAM.", "status")
+            file("vault-node", "As of 2026-12-10, vault-node is hosted on esx01, which has 128 GiB RAM.", "where")
+            file("vault-node", "vault-node (formerly 192.0.2.40) is Ubuntu 24.04.", "where")
+            file("vault-node", "2026-12-10, vault-node should be upgraded to the new release.", "status")
+            file("vault-node", "2026-12-10, a network-disabled fixture on vault-node ran the tests.", "status")
+            event = file("vault-node", "On December 8, 2026, the vault-node Docker engine moved to a new disk.", "where")
+            service = file("Build service", "Build service runs on vault-node.", "where")
+            storage = file("vault-node", "vault-node hosts Storage service.", "where")
+            file("Storage service", "Storage service archives project files.", "about")
+            file("Mentioned service", "Mentioned service was tested against vault-node.", "about")
+            file("archive-node", "archive-node is at 192.0.2.50.", "access")
+            file("archive-node", "archive-node is at 192.0.2.51.", "access")
+            file("archive-node", "archive-node is Windows 11.", "about")
+            file("archive-node", "archive-node is Ubuntu 24.04.", "about")
+            file("archive-node", "archive-node has 8 vCPUs and 1 TB SSD.", "status")
+        finally:
+            store.close()
+
+        _, directory, _ = self.request("GET", "/api/knowledge")
+        group = next(area for area in directory["areas"] if area["area"] == directory["server_inventory"])
+        entry = next(item for item in group["systems"] if item["id"] == host)
+        summary = entry["inventory"]
+        self.assertEqual(("192.0.2.42", address), (summary["address"]["value"], summary["address"]["source"]))
+        self.assertEqual(["192.0.2.42"], [row["value"] for row in summary["addresses"]])
+        self.assertEqual(("Ubuntu 24.04", "2026-12-07"), (summary["platform"]["value"], summary["observed_on"]))
+        self.assertEqual([(ids["Build service"], service), (ids["Storage service"], storage)],
+                         [(row["id"], row["source"]) for row in summary["services"]])
+        archive = next(item["inventory"] for item in group["systems"] if item["id"] == ids["archive-node"])
+        self.assertTrue(archive["address"]["uncertain"])
+        self.assertTrue(archive["platform"]["uncertain"])
+        _, archive_profile, _ = self.request("GET", f"/api/knowledge/{ids['archive-node']}?view=guide")
+        self.assertNotIn("memory", archive_profile["inventory"]["facts"])
+
+        _, profile, _ = self.request("GET", f"/api/knowledge/{host}?view=guide")
+        inventory = profile["inventory"]
+        memory_fact = inventory["facts"]["memory"]
+        self.assertEqual(("32 GiB", "2026-12-07", latest),
+                         (memory_fact["value"], memory_fact["date"], memory_fact["source"]))
+        self.assertEqual([(earlier, "16 GiB")], [(row["source"], row["value"]) for row in memory_fact["alternatives"]])
+        self.assertEqual([(event, "2026-12-08", "Storage")],
+                         [(row["source"], row["date"], row["type"]) for row in inventory["work"]])
+        self.assertIn(service, {row["id"] for row in inventory["sources"]})
+        _, legacy, _ = self.request("GET", f"/api/knowledge/{host}")
+        self.assertIn("facets", legacy)
+
     def test_library_guides_and_scoped_search_use_active_catalog_sources(self) -> None:
         from knowitall2 import catalog
 

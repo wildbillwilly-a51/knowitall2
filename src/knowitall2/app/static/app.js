@@ -32,6 +32,7 @@ const state = {
   updated: null,    // when the page's data last came in
   timers: [],       // the page's own timers, stopped when it is left
   traceSkip: 0,
+  profile: null,
 };
 
 /* ---------- The key, safely ---------- */
@@ -312,6 +313,7 @@ function details(content, { show = 'Details', open = false, className = '' } = {
 }
 
 function showLocked() {
+  state.profile = null;
   state.refresh = null;
   stopTimers();
   if (SERVER || COMPUTER) {
@@ -374,14 +376,16 @@ async function route({ scroll = true, quiet = false } = {}) {
     else link.removeAttribute('aria-current');
   });
   const token = ++state.gen;
+  const profile = !quiet && view === 'knowledge' && state.profile?.id === args[0] ? state.profile : null;
+  state.profile = null;
   state.view = view;
   state.refresh = null;
-  state.updated = null;
+  if (!profile) state.updated = null;
   stopTimers();
-  if (!quiet) setMain(skeleton(view));
+  if (!quiet && !profile) setMain(skeleton(view));
   if (scroll) window.scrollTo(0, 0);
   try {
-    await VIEWS[view](args, params, token);
+    await VIEWS[view](args, params, token, profile);
     if (token === state.gen && !quiet) main().focus({ preventScroll: true });
   } catch (error) {
     if (error instanceof Stale || token !== state.gen) return;
@@ -985,14 +989,43 @@ const SORTS = { recent: 'Recently confirmed', changed: 'Recently changed', used:
 const LIBRARY_SHELVES = { systems: 'Systems', projects: 'Projects', practices: 'Practices' };
 const LIBRARY_KINDS = { service: 'Service', server: 'Server', device: 'Device', software: 'Software', project: 'Project', practice: 'Practice', other: 'Other' };
 const LIBRARY_ORDERS = { az: 'Name A–Z', za: 'Name Z–A', recent: 'Newest memory', memories: 'Most memories' };
+const INVENTORY_ORDERS = { az: 'Name A–Z', za: 'Name Z–A', address: 'IP address', observed: 'Most recently observed' };
+
+function libraryTiles(params) {
+  return params.get('layout') === 'cards';
+}
+
+function layoutToggle(params) {
+  return html`<div class="tabs" role="group" aria-label="View">
+    <button type="button" data-knowledge-layout="list" aria-pressed="${!libraryTiles(params)}">List</button>
+    <button type="button" data-knowledge-layout="cards" aria-pressed="${libraryTiles(params)}">Tile</button>
+  </div>`;
+}
+
+function collectionClass(params) {
+  return libraryTiles(params) ? 'list library-tiles' : 'list library-list';
+}
+
+document.addEventListener('click', (event) => {
+  const button = event.target.closest('[data-knowledge-layout]');
+  if (!button || button.getAttribute('aria-pressed') === 'true') return;
+  const { params } = currentRoute();
+  params.set('layout', button.dataset.knowledgeLayout);
+  location.hash = location.hash.split('?')[0] + (params.size ? '?' + params : '');
+});
 
 function libraryHref(params = new URLSearchParams()) {
   const query = params.toString();
   return '#/knowledge' + (query ? '?' + query : '');
 }
 
-function guideHref(id, params, section = '') {
-  const query = new URLSearchParams();
+function memoryHref(id, back) {
+  return '#/memories/' + id + '?' + new URLSearchParams({ back });
+}
+
+function guideHref(id, params, section = '', view = {}) {
+  const query = new URLSearchParams(view);
+  if (!query.has('layout') && params && libraryTiles(params)) query.set('layout', 'cards');
   if (section) query.set('section', section);
   if (params?.toString()) query.set('back', params.toString());
   return '#/knowledge/' + encodeURIComponent(id) + (query.toString() ? '?' + query : '');
@@ -1002,9 +1035,12 @@ function entryShelf(entry) {
   return entry.kind === 'project' ? 'projects' : entry.kind === 'practice' ? 'practices' : 'systems';
 }
 
-VIEWS.knowledge = async (args, params, token) => {
+VIEWS.knowledge = async (args, params, token, profile) => {
   if (args[0]) {
-    await systemProfile(args[0], token);
+    const facet = document.getElementById('tell-facet');
+    const text = document.getElementById('tell-text');
+    const keep = profile && facet && text ? { facet: facet.value, text: text.value } : null;
+    await systemProfile(args[0], token, { data: profile?.data, keep });
     return;
   }
   const data = await load(token, '/api/knowledge');
@@ -1013,7 +1049,7 @@ VIEWS.knowledge = async (args, params, token) => {
   const searching = (params.get('search') || '').trim();
   if (listing || (searching && !data.library)) {
     if (!listing) filters.q = searching;
-    setMain(memoriesPage(data, filters), token);
+    setMain(memoriesPage(data, filters, params), token);
     bindMemories(filters, token);
     return;
   }
@@ -1033,14 +1069,18 @@ VIEWS.memories = async (args, params, token) => {
   await VIEWS.knowledge([], query, token);
 };
 
-function memoriesPage(data, filters) {
-  return html`<div class="page">
-    ${pageHead('Memories', '', { back: ['#/knowledge', 'What it knows'] })}
-    <div class="search-row">
+function memoriesPage(data, filters, params) {
+  return html`<div class="page knowledge-compact">
+    ${pageHead('Memories', '', { status: false, back: ['#/knowledge', 'What it knows'] })}
+    <div class="toolbar knowledge-toolbar">
+      <button class="btn" type="button" data-library-open="library-browse" aria-haspopup="dialog">Browse</button>
       <label class="sr-only" for="know-search">Search memories</label>
-      <input class="search" type="search" id="know-search" placeholder="Search memories" value="${filters.q}" autocomplete="off">
+      <input class="input knowledge-search" type="search" id="know-search" placeholder="Search memories" value="${filters.q}" autocomplete="off">
+      <button class="btn" type="button" data-library-open="memory-filters" aria-haspopup="dialog">Filter and sort</button>
+      ${layoutToggle(params)}
     </div>
-    ${memoriesShell(filters, data.areas.flatMap((area) => area.systems))}
+    ${browseTargets(data, params)}
+    ${memoriesShell(filters, data.areas.flatMap((area) => area.systems), params)}
   </div>`;
 }
 
@@ -1052,11 +1092,69 @@ function entryMeta(entry) {
   return html`${plural(entry.memories, 'memory', 'memories')}${entry.latest ? html` · Latest save ${timeTag(entry.latest)}` : ''}`;
 }
 
-function librarySelect(key, label, choices, params) {
-  return html`<label class="library-option"><span>${label}</span><select class="input" data-library-option="${key}">
-    ${Object.entries(choices).map(([value, name]) => html`<option value="${value}"
-      ${(params.get(key) || Object.keys(choices)[0]) === value ? raw('selected') : ''}>${name}</option>`)}
-  </select></label>`;
+function libraryChoices(key, label, choices, params) {
+  const chosen = Object.hasOwn(choices, params.get(key)) ? params.get(key) : Object.keys(choices)[0];
+  return html`<fieldset class="library-choices"><legend>${label}</legend>
+    ${Object.entries(choices).map(([value, name]) => html`<label>
+      <input type="radio" name="${key}" value="${value}" ${value === chosen ? raw('checked') : ''}>${name}</label>`)}
+  </fieldset>`;
+}
+
+function libraryDialog(id, title, contents) {
+  return html`<dialog class="library-dialog" id="${id}" aria-labelledby="${id}-title">
+    <section class="card stack">
+      <div class="card-head"><h2 id="${id}-title">${title}</h2>
+        <button class="btn" type="button" data-library-close>Close</button></div>
+      ${contents}
+    </section>
+  </dialog>`;
+}
+
+function bindLibraryDialogs(page) {
+  page.querySelectorAll('[data-library-open]').forEach((button) => {
+    const dialog = page.querySelector('#' + button.dataset.libraryOpen);
+    let pressedOutside = false;
+    button.addEventListener('click', () => {
+      dialog.querySelector('form')?.reset();
+      dialog.showModal();
+    });
+    dialog.addEventListener('pointerdown', (event) => { pressedOutside = event.target === dialog; });
+    dialog.addEventListener('click', (event) => {
+      if (event.target.closest('[data-library-close]') || pressedOutside && event.target === dialog) dialog.close();
+    });
+  });
+}
+
+function bindLibraryFilter(form, apply) {
+  form?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const values = new FormData(form);
+    form.querySelectorAll('input[type=radio]').forEach((radio) => { radio.defaultChecked = values.get(radio.name) === radio.value; });
+    form.querySelectorAll('input[type=date]').forEach((input) => { input.defaultValue = input.value; });
+    form.querySelectorAll('select').forEach((select) => {
+      for (const option of select.options) option.defaultSelected = values.get(select.name) === option.value;
+    });
+    form.closest('dialog').close();
+    apply(values);
+  });
+}
+
+function browseTargets(data, params, shelf, area) {
+  const layout = libraryTiles(params) ? { layout: 'cards' } : {};
+  const link = (label, query = {}, current = false) => html`<a class="btn"
+    href="${libraryHref(new URLSearchParams({ ...layout, ...query }))}" ${current ? raw('aria-current="page"') : ''}>${label}</a>`;
+  return libraryDialog('library-browse', 'Browse What it knows', html`
+    <nav class="toolbar library-nav" aria-label="Library sections">
+      ${link('Systems by area', {}, shelf === 'systems' && !area && params.get('view') !== 'all')}
+      ${link('All systems', { view: 'all' }, shelf === 'systems' && !area && params.get('view') === 'all')}
+      ${link('Projects', { shelf: 'projects' }, shelf === 'projects')}
+      ${link('Practices', { shelf: 'practices' }, shelf === 'practices')}
+      ${link('Memories', { list: '1' })}
+    </nav>
+    <nav class="library-area-links library-nav" aria-label="System areas">
+      ${data.areas.filter((group) => group.systems.some((entry) => entryShelf(entry) === 'systems'))
+        .map((group) => link(group.area, { area: group.area }, group.area === area?.area))}
+    </nav>`);
 }
 
 function libraryEntries(data, params) {
@@ -1064,73 +1162,71 @@ function libraryEntries(data, params) {
   const shelf = Object.hasOwn(LIBRARY_SHELVES, params.get('shelf')) ? params.get('shelf') : 'systems';
   const area = shelf === 'systems' ? data.areas.find((item) => item.area === params.get('area')) : null;
   const directory = (area?.systems || entries).filter((entry) => entryShelf(entry) === shelf);
-  return { entries, shelf, area, directory };
+  return { entries, shelf, area, directory, inventory: Boolean(area && data.server_inventory === area.area) };
 }
 
 function libraryPage(data, params, searching) {
-  const { entries, shelf, area, directory } = libraryEntries(data, params);
+  const { shelf, area, directory, inventory } = libraryEntries(data, params);
   const byArea = shelf === 'systems' && !area && params.get('view') !== 'all';
-  const cards = params.get('layout') === 'cards';
-  const counts = Object.fromEntries(Object.keys(LIBRARY_SHELVES).map((key) => [key, entries.filter((entry) => entryShelf(entry) === key).length]));
+  const browsingAreas = !searching && byArea;
   const browseParams = new URLSearchParams(params);
   ['search', 'scope', 'match', 'resultOrder'].forEach((key) => browseParams.delete(key));
   const other = new URLSearchParams({ list: '1' });
-  if (searching) other.set('q', searching);
+  if (libraryTiles(params)) other.set('layout', 'cards');
   const types = Object.fromEntries(Object.entries(LIBRARY_KINDS).filter(([kind]) => directory.some((entry) => entry.kind === kind)));
-  return html`<div class="page library">
-    ${pageHead(searching ? 'Search results' : 'What it knows', searching ? '' : plural(entries.length, 'entry', 'entries') + ' in the library.',
-      { back: searching ? [libraryHref(browseParams), 'What it knows'] : null })}
-    <form class="search-row" id="library-search">
-      <label class="sr-only" for="library-query">Search What it knows</label>
-      <input class="search" id="library-query" type="search" maxlength="200" placeholder="Search what it knows" value="${searching}" autocomplete="off" required>
-      <button class="btn" type="submit">Search</button>
-      <a class="btn" href="${libraryHref(other)}">Memories</a>
-    </form>
-    ${searching ? html`
-      <div class="toolbar library-options">
-        ${librarySelect('scope', 'Search in', { '': 'Whole library', ...LIBRARY_SHELVES }, params)}
-        ${librarySelect('match', 'Match', { all: 'Everything', names: 'Names and aliases', sections: 'Guide sections', sources: 'Sources' }, params)}
-        ${librarySelect('resultOrder', 'Sort results', { relevance: 'Best match', ...LIBRARY_ORDERS }, params)}
-      </div><div class="stack" id="library-results" aria-busy="true"><p class="muted" role="status">Searching…</p></div>` : html`
-      <nav class="library-nav toolbar" aria-label="Browse the library">
-        ${Object.entries(LIBRARY_SHELVES).map(([key, name]) => html`
-          <a class="btn" href="${libraryHref(new URLSearchParams(key === 'systems' ? {} : { shelf: key }))}"
-           ${key === shelf ? raw('aria-current="page"') : ''}>${name} <span class="small muted">${number(counts[key])}</span></a>`)}
-      </nav>
-      ${shelf === 'systems' ? html`<nav class="toolbar library-nav" aria-label="Browse systems">
-        <a class="btn" href="#/knowledge" ${byArea ? raw('aria-current="page"') : ''}>By area</a>
-        <a class="btn" href="#/knowledge?view=all" ${!byArea && !area ? raw('aria-current="page"') : ''}>All systems</a>
-      </nav>` : ''}
-      ${byArea ? libraryAreas(data) : html`<section class="stack" aria-label="${area?.area || LIBRARY_SHELVES[shelf]}">
-        <h2>${area?.area || LIBRARY_SHELVES[shelf]}</h2>
-        <div class="toolbar library-options">
-          <label class="library-option library-find"><span>Find an entry</span><input class="input" id="library-find" type="search"
-            placeholder="Name or alias" maxlength="100" value="${params.get('find') || ''}"></label>
-          ${Object.keys(types).length > 1 ? librarySelect('type', 'Type', { '': 'All types', ...types }, params) : ''}
-          ${data.library ? librarySelect('coverage', 'Coverage', { '': 'All entries', guide: 'With a guide', summary: 'Catalog summary' }, params) : ''}
-          ${librarySelect('order', 'Sort by', LIBRARY_ORDERS, params)}
-          <div class="library-option"><span id="library-view-label">View</span><div class="toolbar" role="group" aria-labelledby="library-view-label">
-            <button type="button" class="btn" data-library-layout="list" aria-pressed="${!cards}">List</button>
-            <button type="button" class="btn" data-library-layout="cards" aria-pressed="${cards}">Cards</button>
-          </div></div>
-        </div>
-        <div id="library-directory">${libraryDirectory(directory, params)}</div>
-      </section>`}
-      ${data.unfiled ? html`<p class="muted small">${plural(data.unfiled, 'new memory is', 'new memories are')} still being sorted.</p>` : ''}
-      ${data.general ? html`<p class="muted small"><a href="#/knowledge?list=1&system=none">${plural(data.general, 'memory', 'memories')} without a system or project</a></p>` : ''}`}
+  const scoped = !searching && !byArea;
+  const title = searching ? 'Search results' : byArea ? 'What it knows' : area?.area || (shelf === 'systems' ? 'All systems' : LIBRARY_SHELVES[shelf]);
+  const searchLabel = scoped ? (inventory ? 'Find a server or service' : 'Find an entry') : 'Search What it knows';
+  const rootParams = new URLSearchParams(libraryTiles(params) ? { layout: 'cards' } : {});
+  return html`<div class="page library knowledge-compact">
+    ${pageHead(title, '', { status: false, back: searching ? [libraryHref(browseParams), 'Back to browsing']
+      : scoped ? [libraryHref(rootParams), 'What it knows'] : null })}
+    <div class="toolbar knowledge-toolbar">
+      <button class="btn" type="button" data-library-open="library-browse" aria-haspopup="dialog">Browse</button>
+      <form id="library-search" class="toolbar knowledge-search">
+        <label class="sr-only" for="library-query">${searchLabel}</label>
+        <input class="input" id="library-query" type="search" maxlength="200" autocomplete="off"
+          placeholder="${scoped ? (inventory ? 'Name, IP or service' : 'Name or alias') : 'Search What it knows'}"
+          value="${scoped ? params.get('find') || '' : searching}">
+        <button class="btn" type="submit">${scoped ? 'Search all' : 'Search'}</button>
+      </form>
+      ${browsingAreas ? html`<a class="btn" href="${libraryHref(other)}">Memories</a>`
+        : html`<button class="btn" type="button" data-library-open="library-filters" aria-haspopup="dialog">Filter and sort</button>`}
+      ${layoutToggle(params)}
+    </div>
+    ${browseTargets(data, params, shelf, area)}
+    ${browsingAreas ? libraryAreas(data, params) : libraryDialog('library-filters', 'Filter and sort', html`
+      <form class="stack" id="knowledge-filter-form">
+        ${searching ? html`
+          ${libraryChoices('scope', 'Search in', { '': 'Whole library', ...LIBRARY_SHELVES }, params)}
+          ${libraryChoices('match', 'Match', { all: 'Everything', names: 'Names and aliases', sections: 'Guide sections', sources: 'Sources' }, params)}
+          ${libraryChoices('resultOrder', 'Sort by', { relevance: 'Best match', ...LIBRARY_ORDERS }, params)}` : html`
+          ${Object.keys(types).length > 1 ? libraryChoices('type', 'Type', { '': 'All types', ...types }, params) : ''}
+          ${inventory ? libraryChoices('address', 'Address', { '': 'Any', known: 'Recorded', unknown: 'Not recorded' }, params)
+            : data.library ? libraryChoices('coverage', 'Coverage', { '': 'Any', guide: 'With a guide', summary: 'Catalog summary' }, params) : ''}
+          ${inventory && directory.some((entry) => entry.inventory?.services.length)
+            ? libraryChoices('hosting', 'Hosted services', { '': 'Any', known: 'Recorded', unknown: 'Not recorded' }, params) : ''}
+          ${libraryChoices('order', 'Sort by', inventory ? INVENTORY_ORDERS : LIBRARY_ORDERS, params)}`}
+        <div><button class="btn primary" type="submit">Apply</button></div>
+      </form>`)}
+    ${searching ? html`<div class="stack" id="library-results" aria-busy="true"><p class="muted" role="status">Searching…</p></div>`
+      : scoped ? html`<div id="library-directory" aria-label="${title}">${libraryDirectory(directory, params, inventory)}</div>` : ''}
+    ${browsingAreas && data.unfiled ? html`<p class="muted small">${plural(data.unfiled, 'new memory is', 'new memories are')} still being sorted.</p>` : ''}
+    ${browsingAreas && data.general ? html`<p class="muted small"><a href="${libraryHref(new URLSearchParams({ list: '1', system: 'none', layout: libraryTiles(params) ? 'cards' : 'list' }))}">${plural(data.general, 'memory', 'memories')} without a system or project</a></p>` : ''}
   </div>`;
 }
 
-function libraryAreas(data) {
+function libraryAreas(data, params) {
   const areas = data.areas.map(({ area, systems }) => ({ area, systems: systems.filter((entry) => entryShelf(entry) === 'systems') }))
     .filter((item) => item.systems.length).sort((a, b) => b.systems.length - a.systems.length || a.area.localeCompare(b.area));
   if (!areas.length) return html`<section class="card"><div class="empty">No systems have been filed yet.</div></section>`;
   return html`<section class="area">
     <h2 class="card-title">Systems by area</h2>
-    <div class="system-grid library-areas">${areas.map(({ area, systems }) => html`
-      <a class="system-card" href="${libraryHref(new URLSearchParams({ area }))}">
+    <div class="${libraryTiles(params) ? 'system-grid library-areas' : 'card library-area-list'}">${areas.map(({ area, systems }) => html`
+      <a class="${libraryTiles(params) ? 'system-card' : 'library-area-row'}"
+        href="${libraryHref(new URLSearchParams(libraryTiles(params) ? { area, layout: 'cards' } : { area }))}">
         <span class="system-top"><strong>${area}</strong><span class="muted small">${number(systems.length)}</span></span>
-        <span class="muted small">${systems.slice(0, 2).map((item) => item.name).join(' · ')}</span>
+        ${libraryTiles(params) ? html`<span class="muted small">${systems.slice(0, 2).map((item) => item.name).join(' · ')}</span>` : ''}
       </a>`)}</div>
   </section>`;
 }
@@ -1143,74 +1239,123 @@ function orderEntries(a, b, order) {
   return name;
 }
 
-function libraryDirectory(directory, params) {
+function readDate(day) {
+  return html`<time datetime="${day}">${new Intl.DateTimeFormat(undefined, {
+    year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC',
+  }).format(new Date(day + 'T00:00:00Z'))}</time>`;
+}
+
+function inventoryAddress(known) {
+  if (known?.address?.uncertain) return html`<span class="muted">Sources disagree</span>`;
+  if (known?.address) return html`<code>${known.address.value}</code>`;
+  return known?.addresses.length ? html`<span class="muted">${plural(known.addresses.length, 'recorded address', 'recorded addresses')}</span>` : '';
+}
+
+function inventoryTable(entries, params) {
+  return html`<div class="card inventory-table-wrap"><table class="inventory-table" aria-label="Servers and virtual machines">
+    <thead><tr><th scope="col">System</th><th scope="col">IP address</th><th scope="col">Platform</th></tr></thead>
+    <tbody>${entries.map((entry) => {
+      const known = entry.inventory;
+      return html`<tr><th scope="row"><div class="inventory-name">
+        <a href="${guideHref(entry.id, params)}">${entry.name}</a>
+        ${entry.summary ? html`<span class="muted">${entry.summary}</span>` : ''}</div></th>
+        <td>${inventoryAddress(known) || html`<span class="faint" aria-label="Address not recorded">—</span>`}</td>
+        <td>${known?.platform?.uncertain ? html`<span class="muted">Sources disagree</span>`
+          : known?.platform?.value || html`<span class="faint" aria-label="Platform not recorded">—</span>`}</td></tr>`;
+    })}</tbody></table></div>`;
+}
+
+function inventoryTiles(entries, params) {
+  return html`<div class="system-grid">${entries.map((entry) => {
+    const known = entry.inventory;
+    const roles = [...(known?.roles || []).map((role) => role.label), ...(known?.services || []).map((service) => service.name)];
+    return html`<a class="system-card" href="${guideHref(entry.id, params)}">
+      <span class="system-top"><strong>${entry.name}</strong>${entryBadge(entry)}</span>
+      ${known?.addresses.length || known?.platform?.value ? html`<span class="toolbar small">
+        ${inventoryAddress(known)} ${known.platform?.uncertain ? 'Platform sources disagree' : known.platform?.value || ''}</span>` : ''}
+      ${entry.summary ? html`<span class="muted">${entry.summary}</span>` : ''}
+      ${roles.length ? html`<span class="muted small">${listWords(roles)}</span>` : ''}
+    </a>`;
+  })}</div>`;
+}
+
+function libraryDirectory(directory, params, inventory) {
   const find = (params.get('find') || '').trim().toLocaleLowerCase();
   const type = params.get('type');
-  const coverage = params.get('coverage');
-  const shown = directory.filter((entry) => (!type || entry.kind === type) &&
-    (!coverage || (coverage === 'guide') === Boolean(entry.sections?.length)) &&
-    (!find || [entry.name, ...(entry.aliases || [])].some((name) => name.toLocaleLowerCase().includes(find))))
-    .sort((a, b) => orderEntries(a, b, params.get('order')));
+  const coverage = inventory ? '' : params.get('coverage');
+  const address = inventory ? params.get('address') : '';
+  const hosting = inventory ? params.get('hosting') : '';
+  const order = params.get('order');
+  const shown = directory.filter((entry) => {
+    if (type && entry.kind !== type || coverage && (coverage === 'guide') !== Boolean(entry.sections?.length)) return false;
+    const known = entry.inventory;
+    if (address && (address === 'known') !== Boolean(known?.addresses.length)) return false;
+    if (hosting && (hosting === 'known') !== Boolean(known?.services.length)) return false;
+    const names = [entry.name, ...(entry.aliases || [])];
+    if (!inventory) return !find || names.some((name) => name.toLocaleLowerCase().includes(find));
+    const haystack = [entry.summary, ...names, ...(known?.addresses || []).map((ip) => ip.value),
+      known?.platform?.value, ...(known?.roles || []).map((role) => role.label),
+      ...(known?.services || []).map((service) => service.name)]
+      .join(' ').toLocaleLowerCase();
+    return !find || find.split(/\s+/).every((term) => haystack.includes(term));
+  }).sort((a, b) => {
+    if (inventory && order === 'address') {
+      const key = ({ inventory: item }) => item?.address?.uncertain ? '~' : item?.address?.sort || item?.addresses[0]?.sort || '~';
+      return key(a).localeCompare(key(b)) || orderEntries(a, b, 'az');
+    }
+    if (inventory && order === 'observed') return (b.inventory?.observed_on || '').localeCompare(a.inventory?.observed_on || '') || orderEntries(a, b, 'az');
+    return orderEntries(a, b, inventory && !Object.hasOwn(INVENTORY_ORDERS, order) ? 'az' : order);
+  });
   return html`
     <div class="toolbar library-result-count">
       <p class="muted small" role="status">${number(shown.length)} of ${plural(directory.length, 'entry', 'entries')}</p>
-      ${find || type || coverage ? html`<button type="button" class="link-button" id="library-clear">Clear filters</button>` : ''}
+      ${find || type || coverage || address || hosting ? html`<button type="button" class="link-button" id="library-clear">Clear filters</button>` : ''}
     </div>
     ${!shown.length ? html`<section class="card"><div class="empty">No entries match.</div></section>`
-      : params.get('layout') === 'cards' ? html`<div class="system-grid">${shown.map((entry) => html`
+      : inventory ? (libraryTiles(params) ? inventoryTiles(shown, params) : inventoryTable(shown, params))
+      : libraryTiles(params) ? html`<div class="system-grid">${shown.map((entry) => html`
         <a class="system-card" href="${guideHref(entry.id, params)}">
           <span class="system-top"><strong>${entry.name}</strong>${entryBadge(entry)}</span>
           ${entry.summary ? html`<span class="muted">${entry.summary}</span>` : ''}
           <span class="faint small">${entryMeta(entry)}</span>
         </a>`)}</div>`
-      : html`<section class="card"><ul class="list">${shown.map((entry) => html`
-        <li class="memory-row">
-          <div class="system-top"><a class="text" href="${guideHref(entry.id, params)}">${entry.name}</a>${entryBadge(entry)}</div>
-          ${entry.summary ? html`<p>${entry.summary}</p>` : ''}
-          <p class="faint small">${entryMeta(entry)}</p>
+      : html`<section class="card compact-entries"><ul class="list">${shown.map((entry) => html`
+        <li class="library-entry-line">
+          <a href="${guideHref(entry.id, params)}">${entry.name}</a>
+          <span class="muted">${entry.summary || ''}</span>
+          <span class="muted small">${entryMeta(entry)}</span>
         </li>`)}</ul></section>`}
   `;
 }
 
-function memoriesShell(filters, systems) {
+function memoriesShell(filters, systems, params) {
   const option = (value, label, current) => html`<option value="${value}" ${value === current ? raw('selected') : ''}>${label}</option>`;
   const sorted = systems.slice().sort((a, b) => a.name.localeCompare(b.name));
   return html`
-    <div class="toolbar" aria-label="Narrow the list">
-      <select class="input" data-filter="system" aria-label="System">
+    ${libraryDialog('memory-filters', 'Filter and sort memories', html`<form class="stack" id="memory-filter-form">
+      <label class="library-option">System<select class="input" name="system">
         ${option('', 'Every system', filters.system)}
         ${sorted.map((system) => option(system.id, system.name, filters.system))}
         ${option('none', 'Not about any one system', filters.system)}
-      </select>
-      <select class="input" data-filter="kind" aria-label="Kind">
-        ${option('', 'Any kind', filters.kind)}${Object.entries(KIND_WORDS).map(([key, label]) => option(key, label, filters.kind))}
-      </select>
-      <select class="input" data-filter="verification" aria-label="How sure">
-        ${option('', 'However sure', filters.verification)}
-        ${Object.entries(VERIFICATION_WORDS).map(([key, label]) => option(key, label, filters.verification))}
-      </select>
-      <select class="input" data-filter="origin" aria-label="Where it came from">
-        ${option('', 'From anywhere', filters.origin)}
-        ${Object.entries(ORIGINS).map(([key, label]) => option(key, `From ${label}`, filters.origin))}
-      </select>
-      <select class="input" data-filter="status" aria-label="Status">
-        ${option('', 'Current', filters.status)}${option('inactive', 'Forgotten or replaced', filters.status)}
-      </select>
-      <select class="input" data-filter="sort" aria-label="Order">
-        ${Object.entries(SORTS).map(([key, label]) => option(key === 'recent' ? '' : key, label, filters.sort))}
-      </select>
-    </div>
+      </select></label>
+      ${libraryChoices('kind', 'Kind', { '': 'Any', ...KIND_WORDS }, params)}
+      ${libraryChoices('verification', 'How sure', { '': 'Any', ...VERIFICATION_WORDS }, params)}
+      ${libraryChoices('origin', 'Source', { '': 'Any', ...ORIGINS }, params)}
+      ${libraryChoices('status', 'Status', { '': 'Current', inactive: 'Forgotten or replaced' }, params)}
+      ${libraryChoices('sort', 'Sort by', Object.fromEntries(Object.entries(SORTS).map(([key, label]) => [key === 'recent' ? '' : key, label])), params)}
+      <div><button class="btn primary" type="submit">Apply</button></div>
+    </form>`)}
     <section class="card">
       <p class="muted small" id="memory-summary" role="status">Loading…</p>
-      <ul class="list" id="memory-list"></ul>
+      <ul class="${collectionClass(params)}" id="memory-list"></ul>
       <div class="more" id="memory-more" hidden><button type="button" class="btn">Show more</button></div>
     </section>`;
 }
 
-function memoryRow(item) {
+function memoryRow(item, back) {
   return html`
     <li class="memory-row">
-      <a class="text" href="#/memories/${item.id}">${headlineOf(item)}</a>
+      <a class="text" href="${memoryHref(item.id, back)}">${headlineOf(item)}</a>
       <span class="meta">
         ${item.system_name ? html`<a class="chip teal" href="#/knowledge/${item.system_id}">${item.system_name}</a>` : ''}
         <span class="chip">${kindWord(item.kind)}</span>${verificationChip(item.verification)}
@@ -1226,19 +1371,25 @@ function bindMemories(filters, token) {
   const summary = document.getElementById('memory-summary');
   const more = document.getElementById('memory-more');
   const button = more.querySelector('button');
+  const params = currentRoute().params;
+  const page = main().querySelector('.knowledge-compact');
+  bindLibraryDialogs(page);
   let timer, offset = 0, generation = 0;
 
   const refresh = async (append = false) => {
     const mine = ++generation;
     const query = new URLSearchParams(Object.entries(filters).filter(([, value]) => value));
-    history.replaceState(null, '', libraryHref(new URLSearchParams({ ...Object.fromEntries(query), list: '1' })));
+    const view = new URLSearchParams(query);
+    view.set('list', '1');
+    if (params.has('layout')) view.set('layout', params.get('layout'));
+    history.replaceState(null, '', libraryHref(view));
     if (append) query.set('offset', String(offset));
     button.disabled = true;
     try {
       const result = await load(token, '/api/memories?' + query);
       if (mine !== generation) return;
       offset = result.offset + result.items.length;
-      const rows = part(result.items.map(memoryRow));
+      const rows = part(result.items.map((item) => memoryRow(item, libraryHref(view))));
       if (append) list.insertAdjacentHTML('beforeend', rows);
       else list.innerHTML = rows || part(html`<li><div class="empty">Nothing matches.</div></li>`);
       summary.textContent = plural(result.total, 'memory', 'memories') + (filters.q ? ' match' : '');
@@ -1258,12 +1409,12 @@ function bindMemories(filters, token) {
       refresh();
     }, 250);
   });
-  main().querySelectorAll('[data-filter]').forEach((control) => control.addEventListener('change', () => {
+  bindLibraryFilter(page.querySelector('#memory-filter-form'), (values) => {
     clearTimeout(timer);
     filters.q = input.value.trim();
-    filters[control.dataset.filter] = control.value;
+    for (const [key, value] of values) filters[key] = value;
     refresh();
-  }));
+  });
   button.addEventListener('click', () => refresh(true));
   refresh();
 }
@@ -1283,7 +1434,7 @@ function libraryResults(result, params, entries) {
   }
   const total = catalogEntries.length + sections.length + sources.length;
   const namesFirst = catalogEntries.some((entry) => entry.exact);
-  const named = catalogEntries.length ? html`<section class="card"><h2 class="card-title">Catalog entries</h2><ul class="list">
+  const named = catalogEntries.length ? html`<section class="card"><h2 class="card-title">Catalog entries</h2><ul class="${collectionClass(params)}">
     ${catalogEntries.map((entry) => html`<li class="memory-row">
       <a class="text" href="${guideHref(entry.id, params)}">${entry.name}</a>
       ${entry.summary ? html`<p class="muted">${entry.summary}</p>` : ''}
@@ -1292,7 +1443,7 @@ function libraryResults(result, params, entries) {
     <p class="muted small" role="status">${plural(total, 'result')} for “${params.get('search')}”</p>
     ${!total ? html`<section class="card"><div class="empty">No results match these options.</div></section>` : ''}
     ${namesFirst ? named : ''}
-    ${sections.length ? html`<section class="card"><h2 class="card-title">Guide sections</h2><ul class="list">
+    ${sections.length ? html`<section class="card"><h2 class="card-title">Guide sections</h2><ul class="${collectionClass(params)}">
       ${sections.map(({ entry, id, title, text, questioned, verification }) => html`<li class="memory-row">
         <p class="muted small">${entry.name}</p><a class="text" href="${guideHref(entry.id, params, id)}">${title}</a>
         ${text ? html`<p class="muted">${text}
@@ -1300,9 +1451,9 @@ function libraryResults(result, params, entries) {
             : verification === 'unverified' ? verificationChip(verification) : ''}</p>` : ''}
       </li>`)}</ul></section>` : ''}
     ${namesFirst ? '' : named}
-    ${sources.length ? html`<section class="card"><h2 class="card-title">Matching memories</h2><ul class="list">
+    ${sources.length ? html`<section class="card"><h2 class="card-title">Matching memories</h2><ul class="${collectionClass(params)}">
       ${sources.map((item) => html`<li class="memory-row">
-        <a class="text" href="#/memories/${item.id}">${headlineOf(item)}</a>
+        <a class="text" href="${memoryHref(item.id, libraryHref(params))}">${headlineOf(item)}</a>
         <span class="meta">${item.system_name || ''} ${verificationChip(item.verification)}
           ${item.questioned ? html`<span class="chip warn">Open question</span>` : ''} ${timeTag(item.created_at)}</span>
       </li>`)}</ul>
@@ -1312,13 +1463,11 @@ function libraryResults(result, params, entries) {
 
 function bindLibrary(data, params, searching, token) {
   const page = main().querySelector('.library');
-  const { directory, entries } = libraryEntries(data, params);
+  const { directory, entries, inventory } = libraryEntries(data, params);
   const results = page.querySelector('#library-results');
   const list = page.querySelector('#library-directory');
-  const input = page.querySelector('#library-find');
+  const input = page.querySelector('#library-query');
   let generation = 0;
-  let latest = null;
-  const rendered = () => libraryResults(latest, params, entries);
 
   const showSearch = async () => {
     const mine = ++generation;
@@ -1326,9 +1475,7 @@ function bindLibrary(data, params, searching, token) {
     results.setAttribute('aria-busy', 'true');
     try {
       const result = await load(token, '/api/knowledge?' + query);
-      if (mine !== generation) return;
-      latest = result;
-      results.innerHTML = part(rendered());
+      if (mine === generation) results.innerHTML = part(libraryResults(result, params, entries));
     } catch (error) {
       if (!(error instanceof Stale) && mine === generation) results.innerHTML = part(html`<p class="notice bad" role="alert">${error.message}</p>`);
     } finally {
@@ -1341,11 +1488,12 @@ function bindLibrary(data, params, searching, token) {
     else params.delete(key);
     history.replaceState(null, '', libraryHref(params));
   };
-  const refreshDirectory = () => { list.innerHTML = part(libraryDirectory(directory, params)); };
+  const refreshDirectory = () => { list.innerHTML = part(libraryDirectory(directory, params, inventory)); };
+  bindLibraryDialogs(page);
 
   page.querySelector('#library-search').addEventListener('submit', (event) => {
     event.preventDefault();
-    const value = page.querySelector('#library-query').value.trim();
+    const value = input.value.trim();
     if (!value) return;
     const query = new URLSearchParams(params);
     query.set('search', value);
@@ -1353,29 +1501,25 @@ function bindLibrary(data, params, searching, token) {
     if (location.hash === address && results) showSearch();
     else location.hash = address;
   });
-  page.addEventListener('change', (event) => {
-    const key = event.target.dataset.libraryOption;
-    if (!key) return;
-    change(key, event.target.value);
-    if (!searching) refreshDirectory();
-    else if (key === 'resultOrder' && latest && !results.hasAttribute('aria-busy')) results.innerHTML = part(rendered());
-    else if (key !== 'resultOrder') showSearch();
+  bindLibraryFilter(page.querySelector('#knowledge-filter-form'), (values) => {
+    for (const [key, value] of values) change(key, value);
+    if (searching) showSearch();
+    else refreshDirectory();
   });
-  if (input) {
+  if (list) {
     input.addEventListener('input', () => {
       change('find', input.value.trim());
       refreshDirectory();
     });
     page.addEventListener('click', (event) => {
       const button = event.target.closest('button');
-      if (button?.dataset.libraryLayout) {
-        change('layout', button.dataset.libraryLayout === 'cards' ? 'cards' : '');
-        page.querySelectorAll('[data-library-layout]').forEach((control) => control.setAttribute('aria-pressed', String(control === button)));
-        refreshDirectory();
-      } else if (button?.id === 'library-clear') {
-        ['find', 'type', 'coverage'].forEach((key) => change(key, ''));
+      if (button?.id === 'library-clear') {
+        const filters = ['find', 'type', 'coverage', 'address', 'hosting'];
+        filters.forEach((key) => change(key, ''));
         input.value = '';
-        page.querySelectorAll('[data-library-option="type"], [data-library-option="coverage"]').forEach((control) => { control.value = ''; });
+        page.querySelectorAll('#knowledge-filter-form input[type=radio]').forEach((radio) => {
+          if (filters.includes(radio.name)) radio.defaultChecked = radio.value === '';
+        });
         refreshDirectory();
         input.focus();
       }
@@ -1384,20 +1528,18 @@ function bindLibrary(data, params, searching, token) {
   if (searching) showSearch();
 }
 
-function legacyGuide(data) {
-  return html`<section class="card"><dl class="profile">
-    ${data.facets.map((facet) => html`
-      <dt>${facet.label}</dt>
-      <dd><ul class="plain-list">${facet.memories.map((item) => html`
-        <li>${headlineOf(item)} ${details(memoryDetails(item))}</li>`)}</ul></dd>`)}
-    ${data.elsewhere.length ? html`
-      <dt>Also mentioned in</dt>
-      <dd><ul class="plain-list">${data.elsewhere.map((item) => html`
-        <li>${headlineOf(item)} ${details(memoryDetails(item))}</li>`)}</ul></dd>` : ''}
-  </dl></section>`;
+function legacyGuide(data, params) {
+  const sections = data.elsewhere.length ? [...data.facets, { label: 'Also mentioned in', memories: data.elsewhere }] : data.facets;
+  return html`<div class="${libraryTiles(params) ? 'system-grid' : 'stack compact-guide'}">
+    ${sections.map((section) => html`<section class="card guide-passage">
+      <h2 class="card-title">${section.label}</h2>
+      <ul class="plain-list">${section.memories.map((item) => html`
+        <li>${headlineOf(item)} ${details(memoryDetails(item))}</li>`)}</ul>
+    </section>`)}
+  </div>`;
 }
 
-function guideBody(data, back, selected) {
+function guideBody(data, back, selected, params) {
   const { sections, related } = data.guide;
   const connections = new Map();
   related.forEach((item) => {
@@ -1406,7 +1548,7 @@ function guideBody(data, back, selected) {
     connections.get(label).push(item);
   });
   return html`<div class="library-guide">
-    <div class="stack">
+    <div class="${libraryTiles(params) && !selected ? 'system-grid' : 'stack compact-guide'}">
       ${(selected ? [selected] : sections).map((section) => html`
         <section class="card guide-passage">
           ${selected ? '' : html`<h2 class="card-title">${section.title}</h2>`}
@@ -1476,25 +1618,225 @@ function bindGuideSources(guide) {
   });
 }
 
-async function systemProfile(id, token, { keep = null } = {}) {
+const INVENTORY_TABS = { overview: 'Overview', work: 'Work log', sources: 'Sources' };
+const INVENTORY_SPECS = { cpu: 'CPU', memory: 'Memory', swap: 'Swap', storage: 'Storage' };
+const SOURCE_PAGE_SIZE = 30;
+
+function inventorySource(id, back, label = 'Source') {
+  return html`<a href="${memoryHref(id, back)}">${label}</a>`;
+}
+
+function inventoryFact(field, back) {
+  const options = field.uncertain ? [field, ...field.alternatives] : field.alternatives;
+  return html`${field.uncertain ? '' : field.value}
+    ${field.source && !field.uncertain ? html`<div class="muted small">${field.date ? html`Observed ${readDate(field.date)} · ` : ''}
+      ${inventorySource(field.source, back)}</div>` : ''}
+    ${options.length ? html`<details class="muted small"><summary>${field.uncertain ? 'Sources disagree' : 'Earlier observations'}</summary>
+      <ul class="plain-list">${options.map((item) => html`<li>${item.value} ·
+        ${item.date ? readDate(item.date) : 'Date not recorded'} · ${inventorySource(item.source, back)}</li>`)}</ul>
+      </details>` : ''}`;
+}
+
+function serverOverview(inventory, back, profile, params) {
+  const { hostname, facts, services, roles } = inventory;
+  const specs = Object.entries(INVENTORY_SPECS).filter(([key]) => facts[key]);
+  const tiles = libraryTiles(params);
+  return html`
+    <div class="${tiles ? 'two even inventory-facts' : 'card inventory-facts inventory-facts-list'}">
+      <section class="${tiles ? 'card' : ''}">
+        <h2 class="card-title">Platform</h2>
+        <dl class="kv">
+          <dt>Operating system</dt><dd>${facts.platform ? inventoryFact(facts.platform, profile) : 'Not recorded'}</dd>
+          ${hostname ? html`<dt>Hostname</dt><dd><code>${hostname}</code></dd>` : ''}
+        </dl>
+      </section>
+      <section class="${tiles ? 'card' : ''}">
+        <h2 class="card-title">Technical specs</h2>
+        ${specs.length ? html`<dl class="kv">${specs.map(([key, label]) =>
+          html`<dt>${label}</dt><dd>${inventoryFact(facts[key], profile)}</dd>`)}</dl>`
+          : html`<p class="muted">No technical specs recorded.</p>`}
+      </section>
+    </div>
+    <section class="card">
+      <h2 class="card-title">Roles and hosted services</h2>
+      ${roles.length || services.length ? html`<ul class="${collectionClass(params)}">${roles.map((role) => html`<li class="row-item">
+        <span>${role.label}</span><span class="muted small">${inventorySource(role.source, profile)}</span></li>`)}
+        ${services.map((service) => html`<li class="row-item">
+          <div><a href="${guideHref(service.id, back)}">${service.name}</a><span class="muted small"> · Hosted service</span></div>
+          <span class="muted small">${inventorySource(service.source, profile)}</span></li>`)}
+      </ul>` : html`<p class="muted">No roles or hosted services confirmed in the available sources.</p>`}
+    </section>`;
+}
+
+function inventoryCollection(inventory, tab, params, profile, limit = SOURCE_PAGE_SIZE) {
+  const work = tab === 'work';
+  const rows = work ? inventory.work : inventory.sources;
+  const query = (params.get('find') || '').trim().toLocaleLowerCase();
+  const type = params.get('topic');
+  const from = work && params.get('since');
+  const order = params.get('order') === 'oldest' ? 1 : -1;
+  const time = (item) => work ? item.date : item.saved_at;
+  const shown = rows.filter((item) => {
+    const category = work ? item.type : item.topic;
+    return (!type || category === type) && (!from || item.date >= from)
+      && (!query || (item.title + ' ' + category).toLocaleLowerCase().includes(query));
+  }).sort((a, b) => order * time(a).localeCompare(time(b)) || a.title.localeCompare(b.title));
+  return html`
+    <p class="muted small" role="status">${number(shown.length)} of ${plural(rows.length, work ? 'event' : 'source')}</p>
+    ${shown.length ? html`<ul class="${collectionClass(params)}">${shown.slice(0, limit).map((item) => html`<li class="row-item">
+      <div>
+        ${inventorySource(work ? item.source : item.id, profile, item.title)}
+        <div class="muted small">${work ? item.type : INVENTORY_TOPICS[item.topic]}
+          ${work ? '' : html` · ${verificationChip(item.verification)}`}</div>
+      </div>
+      ${work ? readDate(item.date) : timeTag(item.saved_at)}
+    </li>`)}</ul>` : html`<p class="empty">${rows.length ? 'Nothing matches these filters.'
+      : work ? 'No dated work recorded for this system.' : 'No sources filed under this system.'}</p>`}
+    ${shown.length > limit ? html`<div class="more"><button type="button" class="btn" id="inventory-more">Show more</button></div>` : ''}`;
+}
+
+function collectionControls(inventory, tab, params) {
+  const work = tab === 'work';
+  const keys = new Set((work ? inventory.work : inventory.sources).map((item) => work ? item.type : item.topic));
+  const choices = Object.fromEntries(Array.from(keys).sort().map((key) => [key, work ? key : INVENTORY_TOPICS[key]]));
+  const label = work ? 'Find work' : 'Find by source title';
+  return html`<div class="toolbar knowledge-toolbar">
+    <label class="sr-only" for="inventory-find">${label}</label>
+    <input class="input knowledge-search" id="inventory-find" type="search" maxlength="100" placeholder="${label}" value="${params.get('find') || ''}">
+    <button type="button" class="btn" data-library-open="inventory-filters" aria-haspopup="dialog">Filter and sort</button>
+  </div>
+  ${libraryDialog('inventory-filters', 'Filter and sort', html`<form class="stack" id="inventory-filter-form">
+    ${keys.size ? libraryChoices('topic', work ? 'Event type' : 'Topic', { '': 'Any', ...choices }, params) : ''}
+    ${work ? html`<label class="library-option">From date
+      <input class="input" name="since" type="date" value="${params.get('since') || ''}"></label>` : ''}
+    ${libraryChoices('order', 'Sort by', { newest: work ? 'Newest first' : 'Recently saved', oldest: 'Oldest first' }, params)}
+    <div><button type="submit" class="btn primary">Apply</button></div>
+  </form>`)}`;
+}
+
+const INVENTORY_TOPICS = {
+  about: 'What it does', where: 'Where it runs', access: 'Access', signin: 'Sign-in', can_do: 'What you can do',
+  howto: 'How-tos', backup: 'Backups and recovery', build: 'Builds and deployments',
+  troubleshooting: 'Troubleshooting', rule: 'Rules', decision: 'Decisions', lesson: 'Lessons learned',
+  status: 'Current state', other: 'Other notes',
+};
+
+function profileUrl(id, back, tab, params) {
+  const view = new URLSearchParams();
+  if (tab !== 'overview') view.set('tab', tab);
+  ['find', 'topic', 'since', 'order', 'layout'].forEach((key) => {
+    if (params.get(key)) view.set(key, params.get(key));
+  });
+  return guideHref(id, back, '', view);
+}
+
+function inventoryProfile(data, back, tab, params) {
+  const inventory = data.inventory;
+  const address = inventory.address;
+  const selected = address && !address.uncertain ? address : null;
+  const other = inventory.addresses.filter((item) => item.value !== selected?.value);
+  const profile = profileUrl(data.id, back, tab, params);
+  const evidence = new Map((address ? [address, ...address.alternatives] : []).map((item) => [item.value, item]));
+  return html`
+    <div class="toolbar inventory-address">
+      <span class="muted small">${selected ? 'IP address' : 'IP addresses'}</span>
+      ${selected ? html`<code>${selected.value}</code>
+        <button type="button" class="btn small" id="inventory-copy">Copy IP</button>
+        ${selected.source ? html`<span class="small">${inventorySource(selected.source, profile)}</span>`
+          : html`<span class="muted small">Catalog address</span>`}`
+        : address?.uncertain ? html`<span>Sources disagree</span>`
+          : other.length ? '' : html`<span>Not recorded</span>`}
+    </div>
+    ${other.length ? html`<details class="muted small address-details" ${selected ? '' : raw('open')}>
+      <summary>${selected ? 'Other recorded addresses' : 'Recorded addresses'}</summary>
+      <ul class="plain-list">${other.map((item) => {
+        const claim = evidence.get(item.value);
+        return html`<li><code>${item.value}</code>
+          ${claim?.date ? html` · ${readDate(claim.date)}` : ''}
+          ${claim?.source ? html` · ${inventorySource(claim.source, profile)}` : ''}</li>`;
+      })}</ul>
+    </details>` : ''}
+    <div class="toolbar knowledge-view-row">
+      <nav class="tabs" aria-label="System views">
+        ${Object.entries(INVENTORY_TABS).map(([key, label]) => html`<a
+          href="${profileUrl(data.id, back, key, new URLSearchParams({ layout: libraryTiles(params) ? 'cards' : 'list' }))}"
+          ${key === tab ? raw('aria-current="page"') : ''}>${label}</a>`)}
+      </nav>
+      ${layoutToggle(params)}
+    </div>
+    ${tab === 'overview' ? serverOverview(inventory, back, profile, params) : html`<section class="card inventory-collection" aria-label="${INVENTORY_TABS[tab]}">
+      ${collectionControls(inventory, tab, params)}
+      <div id="inventory-results">${inventoryCollection(inventory, tab, params, profile)}</div>
+    </section>`}`;
+}
+
+function bindInventory(data, back, tab, params) {
+  const copy = document.getElementById('inventory-copy');
+  copy?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(data.inventory.address.value);
+      toast('IP address copied.');
+    } catch {
+      const range = document.createRange();
+      range.selectNodeContents(copy.previousElementSibling);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      toast('IP address selected for copying.');
+    }
+  });
+  const results = document.getElementById('inventory-results');
+  if (!results) return;
+  const panel = results.closest('.inventory-collection');
+  bindLibraryDialogs(panel);
+  let limit = SOURCE_PAGE_SIZE;
+  const render = () => {
+    const url = profileUrl(data.id, back, tab, params);
+    history.replaceState(null, '', url);
+    results.innerHTML = part(inventoryCollection(data.inventory, tab, params, url, limit));
+  };
+  const refresh = (values) => {
+    for (const [key, value] of values) {
+      if (value.trim()) params.set(key, value.trim());
+      else params.delete(key);
+    }
+    limit = SOURCE_PAGE_SIZE;
+    render();
+  };
+  panel.querySelector('#inventory-find').addEventListener('input', (event) => refresh([['find', event.target.value]]));
+  bindLibraryFilter(panel.querySelector('#inventory-filter-form'), refresh);
+  results.addEventListener('click', (event) => {
+    if (event.target.id !== 'inventory-more') return;
+    const first = limit;
+    limit += SOURCE_PAGE_SIZE;
+    render();
+    results.querySelectorAll('li a')[first]?.focus();
+  });
+}
+
+async function systemProfile(id, token, { data = null, keep = null } = {}) {
   const params = currentRoute().params;
   const back = new URLSearchParams(params.get('back') || '');
-  const data = await load(token, '/api/knowledge/' + encodeURIComponent(id) + '?view=guide');
+  data ??= await load(token, '/api/knowledge/' + encodeURIComponent(id) + '?view=guide');
   const selected = data.guide?.sections.find((section) => section.id === params.get('section'));
+  const inventory = data.inventory && !selected;
+  const tab = Object.hasOwn(INVENTORY_TABS, params.get('tab')) ? params.get('tab') : 'overview';
+  const actions = !inventory || tab === 'sources';
   const backLink = selected ? [guideHref(id, back), data.name]
-    : [libraryHref(back), back.get('search') ? 'Search results' : 'What it knows'];
-  setMain(html`<div class="page">
-    ${pageHead(selected?.title || data.name, selected ? '' : data.summary || '', { back: backLink })}
-    <div class="profile-top muted small">
+    : [libraryHref(back), back.get('search') ? 'Search results' : back.get('area') || 'What it knows'];
+  setMain(html`<div class="page knowledge-compact">
+    ${pageHead(selected?.title || data.name, selected ? '' : data.summary || '', { status: false, back: backLink })}
+    ${inventory ? inventoryProfile(data, back, tab, params) : html`<div class="profile-top muted small">
       <span class="chip ${STATUS_TONES[data.status.key] || ''}">${data.status.label}</span>
       <span>${plural(data.memories, 'memory', 'memories')}</span>
       ${data.aliases.length ? html`<span class="guide-aliases">Also called ${data.aliases.join(', ')}</span>` : ''}
       ${data.last_seen_working ? html`<span>Last seen working ${timeTag(data.last_seen_working)}</span>` : ''}
+      ${layoutToggle(params)}
     </div>
-    ${data.guide ? guideBody(data, back, selected) : legacyGuide(data)}
-    ${(data.missing.length || data.gaps.length || data.finding) ? html`
+    ${data.guide ? guideBody(data, back, selected, params) : legacyGuide(data, params)}`}
+    ${actions && (data.missing.length || data.gaps.length || data.finding) ? html`
       <section class="card" id="missing-card">${missingCard(data)}</section>` : ''}
-    ${SERVER ? '' : html`<section class="card">
+    ${SERVER || !actions ? '' : html`<section class="card">
       <h2 class="card-title">Tell KnowItAll2 something about ${data.name}</h2>
       <div class="form-grid">
         <label for="tell-facet">Which part</label>
@@ -1504,17 +1846,19 @@ async function systemProfile(id, token, { keep = null } = {}) {
       </div>
       <div class="btn-row mt-8"><button type="button" class="btn primary" id="tell-save">Save</button><span class="faint small">Saved as your own words.</span></div>
     </section>`}
-    <p><a href="#/knowledge?list=1&system=${data.id}">Browse all memories filed under ${data.name}</a></p>
+    ${actions ? html`<p><a href="#/knowledge?list=1&system=${data.id}">Browse all memories filed under ${data.name}</a></p>` : ''}
   </div>`, token);
-  if (data.guide) bindGuideSources(data.guide);
-  if (keep) {
+  if (inventory) bindInventory(data, back, tab, params);
+  else if (data.guide) bindGuideSources(data.guide);
+  if (keep && actions) {
     // A refresh after a search finished: keep what the user was typing.
     document.getElementById('tell-facet').value = keep.facet;
     document.getElementById('tell-text').value = keep.text;
   }
-  if (!SERVER) bindSystemActions(data, token);
-  const looking = data.finding && data.finding.status === 'looking';
+  if (!SERVER && actions) bindSystemActions(data, token);
+  const looking = actions && data.finding && data.finding.status === 'looking';
   state.refresh = looking ? () => refreshFinding(id, token) : null;
+  state.profile = { id, data };
 }
 
 // While an agent looks, only the status line updates; when it is done, the whole profile does.
@@ -1617,8 +1961,14 @@ async function memoryDetail(id, token) {
   const item = data.memory;
   const uses = item.uses || {};
   const active = item.status === 'active';
-  setMain(html`<div class="page">
-    ${pageHead(headlineOf(item), '', { back: ['#/knowledge', 'What it knows'] })}
+  const params = currentRoute().params;
+  const previous = params.get('back') || '';
+  const libraryBack = /^#\/knowledge(?:\?|$)/.test(previous);
+  const back = /^#\/knowledge\/sys-[0-9a-f]{12}(?:\?|$)/.test(previous)
+    ? [previous, 'System profile'] : [libraryBack ? previous : '#/knowledge', 'What it knows'];
+  setMain(html`<div class="page knowledge-compact">
+    ${pageHead(headlineOf(item), '', { status: false, back })}
+    ${layoutToggle(params)}
     <section class="card">
       <p class="muted small">Exact wording</p>
       <div class="memory-text">${item.text}</div>
@@ -1632,7 +1982,7 @@ async function memoryDetail(id, token) {
       <div id="memory-form"></div>
     </section>
     ${data.questions.length && !SERVER ? html`<div class="notice info">There is an open question about this. <a href="#/questions">See it</a></div>` : ''}
-    <div class="two even">
+    <div class="${libraryTiles(params) ? 'two even' : 'stack'}">
       <section class="card">
         <h2 class="card-title">About it</h2>
         <dl class="kv">
@@ -1660,7 +2010,7 @@ async function memoryDetail(id, token) {
     </div>
     <section class="card">
       <h2 class="card-title">History</h2>
-      ${data.events.length ? html`<ul class="feed">${data.events.map((event) => eventRow(event))}</ul>`
+      ${data.events.length ? html`<ul class="feed ${collectionClass(params)}">${data.events.map((event) => eventRow(event))}</ul>`
         : html`<div class="empty">Nothing has happened to it yet.</div>`}
     </section>
   </div>`, token);

@@ -997,6 +997,8 @@ def knowledge_profile(store: Store, system_id: str, *, compact: bool = False) ->
     elsewhere = _elsewhere(store)
     shown = catalog.profile(store, system, elsewhere=elsewhere, records=records, include_records=not compact)
     shown["guide"] = library.guide(store, system, records, elsewhere)
+    if compact and (inventory := library.system_inventory(store, system, records, elsewhere)) is not None:
+        shown["inventory"] = inventory
     shown["requests"] = store.tasks(status=None, kind="find_out", system_id=system_id)[-10:]
     shown["facet_labels"] = catalog.FACETS
     names = {item["id"]: item["name"] for item in store.project_list()}

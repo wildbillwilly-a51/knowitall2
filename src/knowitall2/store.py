@@ -1772,6 +1772,8 @@ class Store:
             "(SELECT MAX(seq) FROM records), (SELECT MAX(updated_at) FROM records), "
             "(SELECT COUNT(*) FROM record_notes), (SELECT MAX(written_at) FROM record_notes), "
             "(SELECT COUNT(*) FROM systems), (SELECT MAX(updated_at) FROM systems), "
+            "(SELECT COUNT(*) FROM questions WHERE status = 'open'), "
+            "(SELECT MAX(seq) FROM questions WHERE status = 'open'), "
             # A sync can change a row without moving any of the marks above; each one that received rows counts.
             "(SELECT MAX(seq) FROM events WHERE kind = 'sync' AND json_extract(details, '$.received') > 0)",
         ).fetchone())
