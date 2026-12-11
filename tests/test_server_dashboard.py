@@ -135,10 +135,18 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(caught.exception.status, 401)
 
     def test_the_shared_memory_is_read_through_the_apps_own_routes(self) -> None:
+        from knowitall2 import catalog
+
         self.sign_in()
         store = open_store(self.home / "knowitall2.db")
+        system_id = catalog.system_id_for("NAS")
+        now = "2026-10-01T12:00:00Z"
         try:
-            Memory(store, agent="codex").remember("The NAS is nas01.", subjects=["NAS"])
+            record = Memory(store, agent="codex").remember("The NAS is nas01.", subjects=["NAS"]).record
+            store.upsert_system(system_id=system_id, name="NAS", area="Storage and backups",
+                                kind="device", aliases=["nas01"], now=now)
+            store.set_note(record.id, headline="The NAS name", system_id=system_id, facet="where",
+                           written_by="catalog", now=now)
         finally:
             store.close()
         listing = self.browser.request("GET", "/dashboard/api/memories?q=NAS")[1]
@@ -148,7 +156,11 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual((status, detail["memory"]["id"]), (200, item["id"]))
         self.assertEqual(self.browser.request("GET", "/dashboard/api/memories/k-missing")[0], 404)
         self.assertEqual(self.browser.request("GET", "/dashboard/api/projects")[0], 200)
-        self.assertIn("areas", self.browser.request("GET", "/dashboard/api/knowledge")[1])
+        self.assertTrue(self.browser.request("GET", "/dashboard/api/knowledge")[1]["library"])
+        search = self.browser.request("GET", "/dashboard/api/knowledge?search=nas01&match=names")[1]
+        self.assertEqual([system_id], [result["id"] for result in search["entries"]])
+        guide = self.browser.request("GET", f"/dashboard/api/knowledge/{system_id}?view=guide")[1]["guide"]
+        self.assertEqual(record.id, guide["sections"][0]["passages"][0]["source"]["id"])
         self.assertEqual(self.browser.request("GET", "/dashboard/api/memories?kind=nonsense")[0], 400)
 
 

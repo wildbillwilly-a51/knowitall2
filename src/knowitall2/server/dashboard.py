@@ -22,7 +22,7 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Callable
 
-from .. import __version__, catalog
+from .. import __version__
 from ..app import api
 from ..memory import MemoryInputError
 from ..store import Store
@@ -168,14 +168,7 @@ def _computer_trace(handler: Any, store: Store, query: dict[str, list[str]], mat
 def _system(handler: Any, store: Store, query: dict[str, list[str]], match: re.Match) -> dict[str, Any]:
     """A system's profile, without the parts that look in a computer's own folders."""
 
-    system = store.system(match.group("id"))
-    if system is None:
-        raise api.NotFound("That system is not known.")
-    shown = catalog.profile(store, system, elsewhere=api._elsewhere(store))
-    shown["requests"] = store.tasks(status=None, kind="find_out", system_id=system["id"])[-10:]
-    shown["facet_labels"] = catalog.FACETS
-    names = {item["id"]: item["name"] for item in store.project_list()}
-    shown["main_project_name"] = names.get(shown["main_project"])
+    shown = api.knowledge_profile(store, match.group("id"), compact=api._one(query, "view") == "guide")
     shown["finding"] = None
     shown["search"] = None
     return shown

@@ -142,7 +142,7 @@ def named_elsewhere(store: Store, *, records: list[dict[str, Any]] | None = None
 
 def profile(store: Store, system: dict[str, Any], *, now: datetime | None = None,
             elsewhere: dict[str, list[dict[str, Any]]] | None = None,
-            records: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+            records: list[dict[str, Any]] | None = None, include_records: bool = True) -> dict[str, Any]:
     """One system's profile: its memories by part, what is missing, its status, and when it was last seen working.
 
     ``elsewhere`` is ``named_elsewhere(store)`` and ``records`` the system's own ``store.system_records``, worked
@@ -169,11 +169,10 @@ def profile(store: Store, system: dict[str, Any], *, now: datetime | None = None
     return {
         **system,
         "memories": len(records),
-        "facets": [
-            {"facet": facet, "label": label, "memories": [_brief(item) for item in by_facet[facet]]}
+        **({"facets": [
+            {"facet": facet, "label": label, "memories": [memory_source(item) for item in by_facet[facet]]}
             for facet, label in FACETS.items() if facet in by_facet
-        ],
-        "elsewhere": [_brief(item) for item in reversed(named)],
+        ], "elsewhere": [memory_source(item) for item in reversed(named)]} if include_records else {}),
         "missing": [{"facet": facet, "label": FACETS[facet]} for facet in missing],
         "last_seen_working": seen,
         "status": status_of(system["kind"], missing, seen, len(records), moment),
@@ -194,23 +193,26 @@ def status_of(kind: str, missing: list[str], seen: str | None, count: int, now: 
     return {"key": "partial", "label": "Partly known"}
 
 
-def overview(store: Store, *, now: datetime | None = None) -> dict[str, Any]:
+def overview(store: Store, *, now: datetime | None = None, noted: list[dict[str, Any]] | None = None,
+             elsewhere: dict[str, list[dict[str, Any]]] | None = None) -> dict[str, Any]:
     """Every system, grouped by area, with its status and how much is known and missing."""
 
     # One read of every filed memory, grouped by system, instead of one query per system (251 queries took
     # half a minute on a real database, 2026-12-05).
-    noted = store.noted_records()
+    noted = store.noted_records() if noted is None else noted
     by_system: dict[str | None, list[dict[str, Any]]] = {}
     for record in noted:
         by_system.setdefault(record["system_id"], []).append(record)
-    elsewhere = named_elsewhere(store, records=noted)
+    elsewhere = named_elsewhere(store, records=noted) if elsewhere is None else elsewhere
     areas: dict[str, list[dict[str, Any]]] = {}
     for system in store.systems_list():
         if not by_system.get(system["id"]):
             continue
-        item = profile(store, system, now=now, elsewhere=elsewhere, records=by_system[system["id"]])
+        item = profile(store, system, now=now, elsewhere=elsewhere, records=by_system[system["id"]],
+                       include_records=False)
         areas.setdefault(area_for(system["kind"], system["area"]), []).append({
             "id": item["id"], "name": item["name"], "kind": item["kind"], "summary": item["summary"],
+            "aliases": item["aliases"], "latest": max(record["created_at"] for record in by_system[item["id"]]),
             "status": item["status"], "memories": item["memories"],
             "missing": len(item["missing"]) + len(item["gaps"]),
         })
@@ -239,7 +241,7 @@ def tell(memory: Any, system: dict[str, Any], facet: str, text: str) -> Any:
     return result
 
 
-def _brief(item: dict[str, Any]) -> dict[str, Any]:
+def memory_source(item: dict[str, Any]) -> dict[str, Any]:
     return {key: item[key] for key in (
         "id", "headline", "text", "kind", "verification", "created_at", "confirmed_at", "source_agent",
         "source_kind", "scope", "project_name", "recall_count",

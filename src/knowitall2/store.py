@@ -1166,6 +1166,7 @@ class Store:
 
     def search(
         self, match: str, *, project_id: str | None, scope: str, limit: int, other_projects: bool = False,
+        system_kinds: Sequence[str] | None = None,
     ) -> list[tuple[RecordRow, float]]:
         """Full-text search; returns rows with their bm25 rank (lower is better)."""
 
@@ -1175,6 +1176,13 @@ class Store:
             where, parameters = _scope_filter(scope, project_id)
         if where is None:
             return []
+        if system_kinds is not None:
+            if not system_kinds:
+                return []
+            marks = ", ".join("?" for _ in system_kinds)
+            where += (" AND EXISTS (SELECT 1 FROM record_notes n JOIN systems s ON s.id = n.system_id "
+                      f"WHERE n.record_id = r.id AND s.kind IN ({marks}))")
+            parameters = (*parameters, *system_kinds)
         sql = (
             f"SELECT {_COLUMNS}, bm25(records_fts, 1.0, 2.0, 1.5) AS rank "
             "FROM records_fts JOIN records r ON r.seq = records_fts.rowid "

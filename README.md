@@ -5,7 +5,7 @@ learn about your projects, systems, and preferences, learns more as you work,
 and gives Codex, Claude Code, and other MCP-capable agents the right context
 when they need it, without you having to manage it.
 
-> **Status:** pre-release, version 0.14.11. Source-available: free to install
+> **Status:** pre-release, version 0.15.0. Source-available: free to install
 > and use on your own computers; see [`NOTICE`](NOTICE). Testers: start with [`docs/testing.md`](docs/testing.md).
 
 ## Installing
@@ -59,11 +59,11 @@ KnowItAll2 keeps working when the server is down.
     to an agent that was given it; and the last two weeks. Enough for
     someone watching over the user's shoulder to follow; search words,
     memory text and error details stay behind "Details".
-  - What it knows: one search over every memory, and every system and
-    project, by area, with a profile of what
-    is known (what it is, where, how agents reach it, where the sign-in is
-    kept, what agents can do, how-tos, rules, decisions, lessons), a status
-    (ready to use, partly known, only mentioned), what is missing, "Tell
+  - What it knows: a library of systems, projects, and practices with
+    searchable guides and links to the original memories. Browse systems by
+    area or in one directory, switch between lists and cards, and sort or
+    filter entries. Search names, guide sections, or sources. Guides show
+    related entries, how much is known, and where information is missing. "Tell
     KnowItAll2", and "Ask an agent to find these out": one agent, started
     right away in the system's project folder, reads files only (itself, so
     nothing is redacted first, and also while learning is off) and keeps an

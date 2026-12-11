@@ -352,6 +352,41 @@ textarea.input { width: 100%; resize: vertical; min-height: 80px; line-height: 1
 
 /* What it knows */
 
+.library-nav .btn[aria-current="page"] { background: var(--accent-soft); }
+.library-options { align-items: flex-end; gap: 8px 12px; }
+.library-option { display: grid; gap: 4px; min-width: 0; }
+.library-option > span { color: var(--muted); font-size: 13px; }
+.library-option .input { max-width: 100%; }
+.library-find { flex: 1 1 160px; }
+.library-find .input { width: 100%; }
+.library-result-count { justify-content: space-between; margin-bottom: 8px; }
+.library-areas { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.library .system-card { overflow-wrap: anywhere; }
+.library-guide { display: grid; grid-template-columns: minmax(0, 1fr) minmax(180px, 220px); gap: 18px; align-items: start; }
+.guide-aliases, .guide-passage, .guide-aside { overflow-wrap: anywhere; }
+.guide-source-actions { margin-top: 12px; }
+.guide-aside > * + * { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); }
+#guide-sources {
+  inset: 0; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0;
+  padding: 0; border: 0; background: transparent; color: var(--text);
+}
+#guide-sources[open] { display: grid; place-items: center; }
+#guide-sources::backdrop { background: rgb(12 14 25 / 0.74); }
+.guide-source-gutter { position: absolute; inset: 0 auto 0 0; width: max(16px, calc((100% - 620px) / 2)); }
+.guide-source-content {
+  position: relative; width: min(calc(100% - 32px), 620px); max-height: calc(100% - 32px);
+  overflow: auto; overflow-wrap: anywhere; background: var(--surface);
+}
+.guide-source-content .card-head { align-items: flex-start; }
+
+@media (max-width: 1080px) {
+  .library-areas { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 760px) {
+  .library-guide { grid-template-columns: minmax(0, 1fr); }
+  .library .system-grid { grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); }
+}
+
 .memory-row { padding: 11px 2px; display: grid; gap: 5px; }
 .memory-row .text { font-size: 14.5px; overflow-wrap: anywhere; color: var(--text); }
 .memory-row a.text:hover { color: var(--accent-text); text-decoration: none; }

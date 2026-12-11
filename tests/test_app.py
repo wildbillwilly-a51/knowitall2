@@ -933,6 +933,61 @@ class QuestionScreenTests(AppTestCase):
 
 
 class KnowledgeScreenTests(AppTestCase):
+    def test_library_guides_and_scoped_search_use_active_catalog_sources(self) -> None:
+        from knowitall2 import catalog
+
+        store, memory = self.memory()
+        now = "2026-10-01T12:00:00Z"
+        gitlab = catalog.system_id_for("Forge service")
+        project = catalog.system_id_for("Board project")
+        try:
+            store.upsert_system(system_id=gitlab, name="Forge service", area="Code and deployment",
+                                kind="service", aliases=["Team Forge"], now=now)
+            store.upsert_system(system_id=project, name="Board project", area="Projects and practices",
+                                kind="project", aliases=["Forge board"], now=now)
+            backup = memory.remember("Forge service backups run every Friday in the evening.",
+                                     source="observed").record
+            old = memory.remember("Forge service backup archives formerly ran on Mondays.").record
+            project_note = memory.remember("Board project uses Forge service. The project documents backup retention.",
+                                           source="observed").record
+            for record, system_id, headline in (
+                (backup, gitlab, "Weekly backups"),
+                (old, gitlab, "Old backup schedule"),
+                (project_note, project, "Backup retention"),
+            ):
+                store.set_note(record.id, headline=headline, system_id=system_id, facet="howto",
+                               written_by="catalog", now=now)
+            store.retire(old.id, reason="old schedule", now=now)
+        finally:
+            store.close()
+
+        _, directory, _ = self.request("GET", "/api/knowledge")
+        self.assertTrue(directory["library"])
+        entry = next(item for area in directory["areas"] for item in area["systems"] if item["id"] == gitlab)
+        self.assertEqual((["Team Forge"], ["backup"], 1), (entry["aliases"], entry["sections"], entry["memories"]))
+        _, profile, _ = self.request("GET", f"/api/knowledge/{gitlab}?view=guide")
+        self.assertNotIn("facets", profile)
+        [topic] = profile["guide"]["sections"]
+        [passage] = topic["passages"]
+        self.assertEqual(("Backups and recovery", backup.text, backup.id),
+                         (topic["title"], passage["text"], passage["source"]["id"]))
+        _, legacy, _ = self.request("GET", f"/api/knowledge/{gitlab}")
+        self.assertEqual(backup.id, legacy["facets"][0]["memories"][0]["id"])
+        self.assertIn("elsewhere", legacy)
+        relation = profile["guide"]["related"][0]
+        self.assertEqual((project, "Used by", project_note.id), (relation["id"], relation["label"], relation["source"]))
+
+        _, matches, _ = self.request("GET", "/api/knowledge?search=Forge+backups&shelf=systems")
+        self.assertEqual([backup.id], [source["id"] for source in matches["sources"]])
+        self.assertEqual([(gitlab, "backup")], [(item["entry"]["id"], item["id"]) for item in matches["sections"]])
+        _, matches, _ = self.request("GET", "/api/knowledge?search=Forge+backups")
+        self.assertEqual(gitlab, matches["sections"][0]["entry"]["id"])
+        _, matches, _ = self.request("GET", "/api/knowledge?search=Team+Forge&match=names")
+        self.assertEqual(([gitlab], [], []), ([item["id"] for item in matches["entries"]],
+                                               matches["sections"], matches["sources"]))
+        _, matches, _ = self.request("GET", "/api/knowledge?search=Forge+backups&shelf=projects&match=sources")
+        self.assertEqual([project_note.id], [source["id"] for source in matches["sources"]])
+
     def test_systems_are_listed_by_area_and_the_user_can_fill_in_or_ask(self) -> None:
         from knowitall2 import catalog
 

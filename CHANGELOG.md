@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.15.0 (2026-12-11)
+
+Update KnowItAll2 on your computer to use the new library in its local dashboard.
+
+- **What it knows is now a knowledge library.** Browse systems by area, or
+  open separate directories for projects and practices. Switch between
+  lists and cards, sort entries, and filter by type or guide coverage.
+- **Find the section that answers your question.** Search names and aliases,
+  guide sections, or source memories across the library or within a category.
+- **See where the information came from.** Guides use active learned memories.
+  Open the original wording, see whether it has been verified, and follow
+  relationships between systems and projects.
+
 ## 0.14.11 (2026-12-09)
 
 Update KnowItAll2 on your computer to get this fix. No server update is

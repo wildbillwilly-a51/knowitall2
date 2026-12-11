@@ -29,6 +29,7 @@ from ..learning.state import LearnerState, RunLock, load_settings
 from ..memory import KINDS, Memory, MemoryInputError, fts_query
 from ..paths import data_home, database_path
 from ..store import Store
+from . import library
 
 APP_AGENT = "app"
 KEPT_OUTCOMES = ("saved", "updated", "saved with a question")
@@ -963,31 +964,52 @@ def knowledge(query, body, match) -> dict[str, Any]:
     """Everything KnowItAll2 knows, by area and system."""
 
     with open_store() as store:
-        found = dict(_knowledge_cache.get(store, lambda: catalog.overview(store)))
+        def build() -> dict[str, Any]:
+            records = store.noted_records()
+            return library.overview(store, records, _elsewhere(store, records=records))
+
+        found = _knowledge_cache.get(store, build)
+        if _one(query, "search") is not None:
+            text = " ".join((_one(query, "search") or "").split())[:200]
+            scope = _one(query, "shelf") or ""
+            match_type = _one(query, "match") or "all"
+            if scope not in ("", *library.SHELVES) or match_type not in ("all", "names", "sections", "sources"):
+                raise MemoryInputError("Unknown library search option.")
+            return library.search(store, found, text, scope, match_type)
+        found = dict(found)
         found["requests"] = len(store.tasks(status="open", kind="find_out"))
     return found
 
 
-def _elsewhere(store: Store) -> dict[str, list[dict[str, Any]]]:
+def _elsewhere(store: Store, *, records: list[dict[str, Any]] | None = None) -> dict[str, list[dict[str, Any]]]:
     """``catalog.named_elsewhere``, read once for the systems the user opens one after another."""
 
-    return _elsewhere_cache.get(store, lambda: catalog.named_elsewhere(store))
+    return _elsewhere_cache.get(store, lambda: catalog.named_elsewhere(store, records=records))
+
+
+def knowledge_profile(store: Store, system_id: str, *, compact: bool = False) -> dict[str, Any]:
+    """The shared read projection for the computer and server dashboards."""
+
+    system = store.system(system_id)
+    if system is None:
+        raise NotFound("That system is not known.")
+    records = store.system_records(system_id)
+    elsewhere = _elsewhere(store)
+    shown = catalog.profile(store, system, elsewhere=elsewhere, records=records, include_records=not compact)
+    shown["guide"] = library.guide(store, system, records, elsewhere)
+    shown["requests"] = store.tasks(status=None, kind="find_out", system_id=system_id)[-10:]
+    shown["facet_labels"] = catalog.FACETS
+    names = {item["id"]: item["name"] for item in store.project_list()}
+    shown["main_project_name"] = names.get(shown["main_project"])
+    return shown
 
 
 def knowledge_system(query, body, match) -> dict[str, Any]:
     with open_store() as store:
-        system = store.system(match.group("id"))
-        if system is None:
-            raise NotFound("That system is not known.")
-        shown = catalog.profile(store, system, elsewhere=_elsewhere(store))
-        shown["requests"] = store.tasks(status=None, kind="find_out", system_id=system["id"])[-10:]
-        shown["facet_labels"] = catalog.FACETS
-        project = store.project_list()
-        names = {item["id"]: item["name"] for item in project}
-        shown["main_project_name"] = names.get(shown["main_project"])
-        folder = finder.folder_for(store, system, shown)
+        shown = knowledge_profile(store, match.group("id"), compact=_one(query, "view") == "guide")
+        folder = finder.folder_for(store, shown, shown)
     settings = load_settings()
-    shown["finding"] = finder.status(system["id"])
+    shown["finding"] = finder.status(shown["id"])
     shown["search"] = {"folder": folder.name if folder else "",
                        "engine": _ENGINE_NAMES.get(settings.backend, settings.backend)}
     return shown
