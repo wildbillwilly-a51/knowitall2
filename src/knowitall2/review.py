@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 from . import journal
 from .secrets import redact
@@ -44,6 +44,9 @@ from .memory import (
 )
 from .store import RecordRow, Store
 from .question_schema import check_question
+
+if TYPE_CHECKING:
+    from .corrections import Correction
 
 UNCONFIRMED_RULE_PREFIX = "Possible rule, not confirmed by the user: "
 LIST_LIMIT = 5
@@ -733,14 +736,15 @@ def settle_task(memory: Memory, task_id: str, *, choice: str, found: str, certai
             return f"Settled: {outcome}"
         if refusal == [memory.DROPS_DETAILS]:
             # Not the user's to decide, even for what the user said about a system: the rules allowed the agent
-            # this change but for the details it leaves out, so it may correct it with the whole statement
+            # this change but for the details it leaves out, so it may correct the disputed parts
             older, newer = question["record_ids"]
             kept, loser = (newer, older) if choice == "use_new" else (older, newer)
             if not leave_unresolved(memory, question["id"], finding=f"{who} checked: {found}"):
                 return "Those memories already changed, so nothing was needed. Thanks."
             return (f"Thanks. [{kept}] does not replace [{loser}]: [{loser}] also says what [{kept}] leaves out, "
-                    f"so both stay as they are, with your finding. If you know the whole correct statement, save it "
-                    f"with remember, replaces={loser}, changing only what is wrong.")
+                    "so both stay as they are, with your finding. If exact verified edits can make the two memories "
+                    f"agree in full, recall both versions and use correct on [{loser}] with conflict.task [{task['id']}] "
+                    "and conflict.accepted_version.")
         routed = _not_settled(memory, question, finding=f"{who} checked: {found}",
                               reason="Only you can change something you said yourself.")
         if routed == "escalated":
@@ -760,6 +764,49 @@ def settle_task(memory: Memory, task_id: str, *, choice: str, found: str, certai
             return "Those memories already changed, so nothing was needed. Thanks."
         memory.store.set_question_stage(question["id"], stage="checking", finding=unsure, now=memory.now())
     return "Thanks. Your note is kept; the check stays open for a session whose work shows the answer."
+
+
+def settle_correction(memory: Memory, record_id: str, correction: Correction, *,
+                      task_id: str, accepted_version: str) -> str:
+    """Apply a confirmed scoped edit and close its associated conflict in one write."""
+    from .corrections import apply_checked, correction_version
+
+    by = memory.agent or "an agent"
+    record_id = record_id.strip().strip("[]")
+    with memory.store.transaction():
+        task = memory.store.task(task_id.strip().strip("[]"))
+        if (task is None or task["kind"] != "check" or not task["question_id"]
+                or task["status"] not in ("open", "unresolved")):
+            raise MemoryInputError("This task is no longer available for a scoped settlement.")
+        live = _live(memory, task["question_id"])
+        if live is None:
+            return "Those memories already changed, so nothing was needed. Thanks."
+        question, records = live
+        _check_question(question)
+        if question["kind"] != "conflict":
+            raise MemoryInputError("This task no longer refers to a conflict.")
+        older, newer = records
+        if record_id not in (older.id, newer.id):
+            raise MemoryInputError("This task does not refer to the memory you are correcting.")
+        choice = "use_new" if record_id == older.id else "keep_mine"
+        rejected, accepted = (older, newer) if choice == "use_new" else (newer, older)
+        if accepted_version != correction_version(accepted):
+            raise MemoryInputError("The accepted memory version changed. Look up both memories again with recall.")
+        if choice == "keep_mine" and newer.verification == "user_stated":
+            raise MemoryInputError("The newer memory is in the user's own words. The user decides.")
+        record = apply_checked(memory, rejected.id, correction, accepted=accepted, question_id=question["id"])
+        _close(memory, question["id"], f"{choice} (settled by {by})")
+        _close_tasks(memory, question["id"], "done")
+        if task["status"] == "unresolved":
+            memory.store.update_task(task["id"], status="done", now=memory.now())
+        outcome = f"Corrected [{rejected.id}] as [{record.id}] and kept the other details."
+        finding = redact(" | ".join(" ".join(edit.evidence.split()) for edit in correction.edits))[:600]
+        journal.record(
+            memory.store, "settle", outcome, outcome=choice, agent=by,
+            record_ids=[*question["record_ids"], record.id],
+            details={"question": question["id"], "evidence": finding}, at=memory.now(),
+        )
+    return f"Settled: {outcome}"
 
 
 def offer_tasks(store: Store, *, project_id: str | None, record_ids: list[str] | tuple = (), limit: int = 1,

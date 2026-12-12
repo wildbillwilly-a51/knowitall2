@@ -8,7 +8,7 @@ import platform
 import sqlite3
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import EllipsisType
@@ -76,6 +76,20 @@ CREATE TABLE IF NOT EXISTS records (
 );
 CREATE INDEX IF NOT EXISTS records_by_scope ON records (status, scope, project_id);
 CREATE INDEX IF NOT EXISTS records_by_hash ON records (content_hash, status);
+-- Local write revisions for corrections. Updating a record can repeat its original content and timestamp.
+-- The revision changes in the same transaction as the record, including updates applied by sync.
+CREATE TRIGGER IF NOT EXISTS correction_revision_insert AFTER INSERT ON records BEGIN
+    INSERT INTO meta (key, value) VALUES ('correction.revision.' || NEW.id, lower(hex(randomblob(16))))
+    ON CONFLICT (key) DO UPDATE SET value = excluded.value;
+END;
+CREATE TRIGGER IF NOT EXISTS correction_revision_update AFTER UPDATE OF
+    text, kind, scope, project_id, status, verification, confirmed_at, updated_at, subjects, tags ON records BEGIN
+    INSERT INTO meta (key, value) VALUES ('correction.revision.' || NEW.id, lower(hex(randomblob(16))))
+    ON CONFLICT (key) DO UPDATE SET value = excluded.value;
+END;
+CREATE TRIGGER IF NOT EXISTS correction_revision_delete AFTER DELETE ON records BEGIN
+    DELETE FROM meta WHERE key = 'correction.revision.' || OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS usage (
     seq INTEGER PRIMARY KEY,
     at TEXT NOT NULL,
@@ -466,7 +480,8 @@ _NO_ORIGIN_SECONDS = 300
 _COLUMNS = (
     "r.id, r.kind, r.text, r.subjects, r.tags, r.scope, r.project_id, p.name AS project_name, "
     "r.status, r.verification, r.source_kind, r.source_agent, r.source_session, "
-    "r.created_at, r.updated_at, r.confirmed_at, r.superseded_by, r.retired_reason, r.source_computer"
+    "r.created_at, r.updated_at, r.confirmed_at, r.superseded_by, r.retired_reason, r.source_computer, "
+    "(SELECT value FROM meta WHERE key = 'correction.revision.' || r.id) AS write_revision"
 )
 _FROM = "FROM records r LEFT JOIN projects p ON p.id = r.project_id"
 
@@ -727,6 +742,13 @@ class RecordRow:
     superseded_by: str | None
     retired_reason: str | None = None
     source_computer: str | None = None
+    write_revision: str | None = field(default=None, compare=False, repr=False)
+
+    def to_dict(self) -> dict[str, Any]:
+        """The record as exposed by the app. The local correction revision is an internal field."""
+        fields = vars(self).copy()
+        del fields["write_revision"]
+        return fields
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "RecordRow":
@@ -750,6 +772,7 @@ class RecordRow:
             superseded_by=row["superseded_by"],
             retired_reason=row["retired_reason"],
             source_computer=row["source_computer"],
+            write_revision=row["write_revision"],
         )
 
 
@@ -1029,9 +1052,11 @@ class Store:
         source_computer: str | None = None,
         confirmed_at: str | None = None,
         undated: bool = False,
+        created_at: str | None = None,
     ) -> None:
         """``confirmed_at``: when its evidence was given, if not ``now`` (a chat learned late); ``undated``: unknown,
-        so none (F3)."""
+        so none (F3). A scoped correction may keep the original `created_at` for the freshness fallback when
+        there is no confirmation date, while `updated_at` records the change."""
 
         refuse_secrets(text, *subjects, *tags)
         self._connection.execute(
@@ -1040,7 +1065,7 @@ class Store:
             "source_computer) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 record_id, kind, text, json.dumps(list(subjects)), json.dumps(list(tags)), scope, project_id,
-                verification, source_kind, source_agent, source_session, content_hash, now, now,
+                verification, source_kind, source_agent, source_session, content_hash, created_at or now, now,
                 None if undated else (confirmed_at or now),
                 source_computer or computer_name(),
             ),
@@ -1847,14 +1872,15 @@ class Store:
             (status, 1 if offered else 0, scrub(result), now, task_id),
         )
 
-    def open_question_record_ids(self) -> set[str]:
+    def open_question_record_ids(self, *, except_id: str | None = None) -> set[str]:
         """The memories an open question is about, which maintenance and corrections leave alone. An unresolved
         disagreement holds its memories too: a merge or a partial correction would replace one with a copy that
         still disagrees, while the question about the original closed."""
 
         ids: set[str] = set()
-        for row in self._connection.execute("SELECT record_ids FROM questions WHERE status = 'open'").fetchall():
-            ids.update(json.loads(row[0]))
+        for row in self._connection.execute("SELECT id, record_ids FROM questions WHERE status = 'open'"):
+            if row[0] != except_id:
+                ids.update(json.loads(row[1]))
         return ids
 
     def review(self, fingerprint: str) -> dict[str, Any] | None:
@@ -2241,7 +2267,7 @@ class Store:
         ]:
             details["uses"][operation] = details["uses"].get(operation, 0) + int(count)
         details["replaced"] = [
-            RecordRow.from_row(item).__dict__ for item in self._connection.execute(
+            RecordRow.from_row(item).to_dict() for item in self._connection.execute(
                 f"SELECT {_COLUMNS} {_FROM} WHERE r.superseded_by = ? ORDER BY r.updated_at DESC", (record_id,),
             ).fetchall()
         ]
@@ -2354,7 +2380,7 @@ def _system_dict(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _record_dict(row: sqlite3.Row) -> dict[str, Any]:
-    details = RecordRow.from_row(row).__dict__.copy()
+    details = RecordRow.from_row(row).to_dict()
     details["subjects"] = list(details["subjects"])
     details["tags"] = list(details["tags"])
     details["recall_count"] = int(row["recall_count"])

@@ -8,6 +8,7 @@ from unittest import mock
 
 from _support import Clock, make_repository
 
+from knowitall2 import review
 from knowitall2.mcp_server import LATEST_PROTOCOL_VERSION, McpServer
 from knowitall2.memory import Memory
 from knowitall2.store import Store, StoreError
@@ -49,10 +50,126 @@ class McpServerTests(unittest.TestCase):
     def test_lists_the_tools_with_schemas(self) -> None:
         tools = self.request("tools/list")["result"]["tools"]
         self.assertEqual(
-            {"briefing", "recall", "remember", "forget", "questions", "answer", "settle", "learn"},
+            {"briefing", "recall", "remember", "correct", "forget", "questions", "answer", "settle", "learn"},
             {tool["name"] for tool in tools},
         )
         self.assertTrue(all(tool["inputSchema"]["type"] == "object" for tool in tools))
+        self.assertEqual(
+            ["correct"],
+            [tool["name"] for tool in tools if "correction" in tool["inputSchema"]["properties"]],
+        )
+        self.assertTrue(next(tool for tool in tools if tool["name"] == "correct")["annotations"]["destructiveHint"])
+
+    def test_observed_rename_preserves_unrelated_text_scope_and_freshness(self) -> None:
+        memory = Memory(self.store, clock=Clock("2026-12-01T12:00:00Z"))
+        old = memory.remember(
+            "The appliance is archive-old and its mesh name is OldArchive.\n"
+            "Reach it at 192.0.2.17 and keep its Backup tag.",
+            scope="project", project_path=self.project, source="observed", tags=["backup"],
+            subjects=["archive-old", "storage"],
+        ).record
+        version = self.version(old.id)
+        changes = [
+            {"old": "OldArchive", "new": "NewArchive", "evidence": "The mesh admin page lists NewArchive."},
+            {"old": "archive-old", "new": "archive-new", "evidence": "The appliance admin page shows archive-new."},
+        ]
+        reply = self.call("correct", id=old.id, correction={"version": version, "edits": changes})
+        self.assertFalse(reply["isError"], reply)
+        updated = self.store.get(self.saved_id(reply))
+        self.assertEqual("The appliance is archive-new and its mesh name is NewArchive.\n"
+                         "Reach it at 192.0.2.17 and keep its Backup tag.", updated.text)
+        self.assertEqual(("archive-new", "storage"), updated.subjects)
+        self.assertEqual((old.project_id, old.tags, old.created_at, old.confirmed_at),
+                         (updated.project_id, updated.tags, updated.created_at, updated.confirmed_at))
+        self.assertEqual(updated.id, self.store.get(old.id).superseded_by)
+        retry = self.call("correct", id=old.id, correction={"version": version, "edits": changes})
+        self.assertTrue(retry["isError"], retry)
+        self.assertEqual(1, self.store.stats()["active"])
+
+    def test_insertion_only_cannot_reverse_advice_and_independent_additions_still_save(self) -> None:
+        old = self.saved_id(self.call("remember", text="Run the export command before backup."))
+        reply = self.call("correct", id=old, correction={"version": self.version(old), "edits": [
+            {"old": "Run the export command", "new": "Never Run the export command",
+             "evidence": "The new instructions say Never Run the export command."},
+        ]})
+        self.assertTrue(reply["isError"], reply)
+        self.assertIn("only adds", reply["content"][0]["text"])
+        extra = self.call("remember", text="The export merge request has no conflicts and no pipeline.",
+                          source="observed", distinct=True)
+        self.assertFalse(extra["isError"], extra)
+        self.assertEqual("active", self.store.get(old).status)
+        self.assertEqual(2, self.store.stats()["active"])
+
+    def test_same_second_user_restore_invalidates_a_pending_correction(self) -> None:
+        memory = Memory(self.store, clock=Clock())
+        old = memory.remember("The private tab is Reports.", source="user").record
+        version = self.version(old.id)
+        memory.forget(old.id, by_user=True)
+        memory.restore(old.id, by_user=True)
+        restored = self.store.get(old.id)
+        self.assertEqual((old.updated_at, old.confirmed_at), (restored.updated_at, restored.confirmed_at))
+        self.assertNotEqual(version, self.version(old.id))
+        result = self.call("correct", id=old.id, correction={"version": version, "edits": [
+            {"old": "Reports", "new": "Summary", "evidence": "The deployed tab is Summary."},
+        ]})
+        self.assertTrue(result["isError"], result)
+        self.assertEqual(restored, self.store.get(old.id))
+
+    def test_failed_edit_in_a_batch_leaves_the_original_intact(self) -> None:
+        memory = Memory(self.store, clock=Clock())
+        old = memory.remember("Use amber for the toolbar. The marker says red red red.", source="observed").record
+        first = {"old": "amber", "new": "blue", "evidence": "The release displays blue."}
+        for failed, reason in (
+            ({"old": "red red", "new": "green", "evidence": "The marker displays green."}, "exactly once"),
+            ({"old": "amber for", "new": "black on", "evidence": "The guide says black on."}, "overlap"),
+            ({"old": "red red red", "new": "green", "evidence": "The marker displays orange."}, "exact new phrase"),
+        ):
+            with self.subTest(reason=reason):
+                result = self.call("correct", id=old.id, correction={"version": self.version(old.id),
+                                                                    "edits": [first, failed]})
+                self.assertTrue(result["isError"], result)
+                self.assertIn(reason, result["content"][0]["text"])
+                self.assertEqual(old, self.store.get(old.id))
+                self.assertEqual(1, self.store.stats()["active"])
+
+    def test_only_correct_can_rewrite_and_close_a_conflict(self) -> None:
+        memory = Memory(self.store, agent="codex", clock=Clock())
+        old = memory.remember("The private tab is Reading Log. Library and Discover stay visible.",
+                              source="observed").record
+        accepted = memory.remember("The private tab is My Reads. Library and Discover stay visible.",
+                                   source="observed").record
+        review.ask_conflict(memory, old, accepted)
+        question, = self.store.open_questions(limit=2)
+        task = review.start_check(memory, question, [old, accepted], plain=None, labels=None, reason=None)
+        observation = "The deployed tab is named My Reads."
+        correction = {
+            "version": self.version(old.id),
+            "edits": [{"old": "Reading Log", "new": "My Reads", "evidence": observation}],
+        }
+        accepted_version = self.version(accepted.id)
+        wrong_tool = self.call("settle", task=task, choice="use_new", certain=True, what_you_saw=observation,
+                               correction=correction, accepted_version=accepted_version)
+        self.assertTrue(wrong_tool["isError"], wrong_tool)
+        self.assertIn("use correct", wrong_tool["content"][0]["text"])
+        self.store.confirm(accepted.id, verification=accepted.verification, now=accepted.confirmed_at)
+        rejected = self.call("correct", id=old.id, correction=correction, conflict={
+            "task": task, "accepted_version": accepted_version,
+        })
+        self.assertTrue(rejected["isError"], rejected)
+        self.assertEqual(2, self.store.stats()["active"])
+        self.assertEqual("open", self.store.question(question["id"])["status"])
+        reply = self.call("correct", id=old.id, correction=correction, conflict={
+            "task": task, "accepted_version": self.version(accepted.id),
+        })
+        self.assertFalse(reply["isError"], reply)
+        replacement = self.store.get(self.store.get(old.id).superseded_by)
+        self.assertEqual("The private tab is My Reads. Library and Discover stay visible.", replacement.text)
+        self.assertEqual("done", self.store.task(task)["status"])
+        self.assertEqual(1, self.store.stats()["active"])
+
+    def version(self, identifier: str) -> str:
+        answer = self.call("recall", query=identifier, scope="everywhere")
+        return re.search(r"Correction version: (\S+)", answer["content"][0]["text"])[1]
 
     def test_both_agents_get_dated_project_pointers_and_can_open_them(self) -> None:
         other = make_repository(Path(self.temporary.name) / "lab", "https://gitlab.example.com/team/lab.git")

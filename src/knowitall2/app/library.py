@@ -234,7 +234,7 @@ def search(store: Store, overview: dict[str, Any], query: str, scope: str, match
             if match in ("all", "sources"):
                 more_sources = len(rows) > SEARCH_LIMIT
             for row, _ in rows[:SEARCH_LIMIT]:
-                item = {**row.__dict__, **notes.get(row.id, {})}
+                item = {**row.to_dict(), **notes.get(row.id, {})}
                 if match in ("all", "sources"):
                     sources.append({
                         "id": row.id, "created_at": row.created_at, "verification": row.verification,

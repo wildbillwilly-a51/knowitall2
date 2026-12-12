@@ -15,6 +15,7 @@ from _support import SOURCE_ROOT, Clock, make_repository
 
 from knowitall2 import review, sync
 from knowitall2.cli import main
+from knowitall2.corrections import Correction, Edit, correction_version
 from knowitall2.mcp_server import McpServer
 from knowitall2.memory import Memory, MemoryInputError, keywords
 from knowitall2.store import APPLYING_KEY, Store
@@ -99,7 +100,7 @@ class EvidenceTests(ReviewTestCase):
         reply = review.settle_task(Memory(self.store, agent="codex", clock=self.clock), task, choice="use_new",
                                    found="smbstatus shows port 445", certain=True)
         self.assertIn(f"[{older.id}] also says what [{newer.id}] leaves out", reply)
-        self.assertIn(f"replaces={older.id}", reply)
+        self.assertIn(f"use correct on [{older.id}]", reply)
         self.assertEqual(("active", "active"), (self.store.get(older.id).status, self.store.get(newer.id).status))
         # Nor does a week without an answer settle it for the newer one.
         self.assertNotEqual("settled", review._settled_by_evidence(self.memory, question["id"]))
@@ -130,7 +131,7 @@ class EvidenceTests(ReviewTestCase):
         task = review.start_check(self.memory, question, [older, newer], plain=None, labels=None, reason=None)
         agent = Memory(self.store, agent="codex", clock=self.clock)
         reply = review.settle_task(agent, task, choice="use_new", found="smbstatus shows port 445", certain=True)
-        self.assertIn(f"replaces={older.id}", reply)
+        self.assertIn(f"use correct on [{older.id}]", reply)
         self.assertNotIn("the user decides", reply)
         self.assertEqual("unresolved", self.store.question_stage(question["id"])["stage"])
         whole = agent.remember("The NAS SMB service listens on port 445 and its recovery page is /status.",
@@ -149,7 +150,7 @@ class EvidenceTests(ReviewTestCase):
         agent = Memory(self.store, agent="codex", clock=self.clock)
         reply = review.settle_task(agent, task, choice="keep_mine", found="smbstatus shows port 1445", certain=True)
         self.assertIn(f"[{newer.id}] also says what [{older.id}] leaves out", reply)
-        self.assertIn(f"replaces={newer.id}", reply)
+        self.assertIn(f"use correct on [{newer.id}]", reply)
         self.assertEqual(("active", "active"), (self.store.get(older.id).status, self.store.get(newer.id).status))
         self.assertEqual("unresolved", self.store.question_stage(question["id"])["stage"])
 
@@ -867,6 +868,135 @@ class CheckedReportTests(ReviewTestCase):
         self.assertEqual(("superseded", seen.id), (self.store.get(stated.id).status,
                                                    self.store.get(stated.id).superseded_by))
         self.assertEqual("observed", self.store.get(seen.id).verification)
+
+    def test_checked_phrase_resolves_a_conflict_with_no_freshness_promotion(self) -> None:
+        old = self.save("Library, Discover, and Reading Log share the bottom bar. "
+                        "Returning from the reader preserves scroll position.",
+                        kind="decision", subjects=["Reading Log", "navigation"])
+        accepted = self.save("Library, Discover, and My Reads share the bottom bar. "
+                             "Returning from the reader preserves scroll position.",
+                             kind="decision", subjects=["My Reads", "bottom bar"])
+        review.ask_conflict(self.memory, old, accepted)
+        question, = self.store.open_questions(limit=5)
+        task = review.start_check(self.memory, question, [old, accepted], plain=None, labels=None, reason=None)
+        found = "The deployed tab is named My Reads."
+        reply = review.settle_task(self.memory, task, choice="use_new", found=found, certain=True)
+        self.assertIn(f"use correct on [{old.id}]", reply)
+        self.assertEqual("unresolved", self.store.task(task)["status"])
+        old, accepted = self.store.get(old.id), self.store.get(accepted.id)
+        correction = Correction(correction_version(old), (Edit("Reading Log", "My Reads", found),))
+        self.clock.value = "2026-10-05T12:00:00Z"
+        reply = review.settle_correction(self.memory, old.id, correction, task_id=task,
+                                         accepted_version=correction_version(accepted))
+        self.assertIn("Settled", reply)
+        record = self.store.get(self.store.get(old.id).superseded_by)
+        self.assertEqual(record.id, self.store.get(accepted.id).superseded_by)
+        self.assertEqual(accepted.text, record.text)
+        self.assertEqual(("My Reads", "navigation", "bottom bar"), record.subjects)
+        self.assertEqual((old.verification, old.confirmed_at), (record.verification, record.confirmed_at))
+        self.assertEqual(1, self.store.stats()["active"])
+        self.assertNotEqual("open", self.store.question(question["id"])["status"])
+        self.assertEqual("done", self.store.task(task)["status"])
+
+    def test_scoped_settlement_rolls_back_if_it_cannot_close_the_conflict(self) -> None:
+        old = self.save("The private tab is Reading Log. The other tabs are Library and Discover.", source="observed")
+        accepted = self.save("The private tab is My Reads. The other tabs are Library and Discover.",
+                             source="observed")
+        review.ask_conflict(self.memory, old, accepted)
+        question, = self.store.open_questions(limit=5)
+        task = review.start_check(self.memory, question, [old, accepted], plain=None, labels=None, reason=None)
+        old, accepted = self.store.get(old.id), self.store.get(accepted.id)
+        found = "The deployed tab is named My Reads."
+        correction = Correction(correction_version(old), (Edit("Reading Log", "My Reads", found),))
+        with mock.patch.object(self.store, "close_question", return_value=False):
+            with self.assertRaisesRegex(MemoryInputError, "already answered"):
+                review.settle_correction(self.memory, old.id, correction, task_id=task,
+                                         accepted_version=correction_version(accepted))
+        self.assertEqual(2, self.store.stats()["active"])
+        self.assertEqual((old, accepted), (self.store.get(old.id), self.store.get(accepted.id)))
+        self.assertEqual("open", self.store.question(question["id"])["status"])
+
+    def test_scoped_settlement_uses_the_same_user_authority_rule(self) -> None:
+        old = self.save("Use Indigo for the toolbar. Leave the sidebar in the default theme.",
+                        kind="decision", source="user")
+        accepted = self.save("Use Blue for the toolbar.", kind="decision")
+        review.ask_conflict(self.memory, old, accepted)
+        question, = self.store.open_questions(limit=5)
+        task = review.start_check(self.memory, question, [old, accepted], plain=None, labels=None, reason=None)
+        old, accepted = self.store.get(old.id), self.store.get(accepted.id)
+        found = "The deployed toolbar is Blue."
+        with self.assertRaisesRegex(MemoryInputError, "user's own words"):
+            review.settle_correction(self.memory, old.id,
+                                     Correction(correction_version(old), (Edit("Indigo", "Blue", found),)),
+                                     task_id=task, accepted_version=correction_version(accepted))
+        self.assertEqual((old, accepted), (self.store.get(old.id), self.store.get(accepted.id)))
+        self.assertEqual("open", self.store.question(question["id"])["status"])
+
+    def test_scoped_settlement_refuses_an_edit_outside_an_existing_accepted_statement(self) -> None:
+        self.assert_correction_keeps_conflict_open(
+            "Export tab is Summary. The active Export tab is Reports. The glossary says Old Label.",
+            "Export tab is Summary.",
+            Edit("Old Label", "Summary", "The deployed Export tab is Summary."),
+        )
+
+    def test_scoped_settlement_refuses_an_obsolete_reference_after_the_edited_statement(self) -> None:
+        self.assert_correction_keeps_conflict_open(
+            "Export tab is Reports. Totals are on Reports.",
+            "Export tab is Summary.",
+            Edit("is Reports", "is Summary", "The deployed Export tab is Summary."),
+        )
+
+    def test_scoped_settlement_refuses_a_batch_with_an_edit_outside_the_resulting_statement(self) -> None:
+        self.assert_correction_keeps_conflict_open(
+            "Export tab is Reports. The glossary says Old Label.",
+            "Export tab is Summary.",
+            Edit("is Reports", "is Summary", "The deployed Export tab is Summary."),
+            Edit("Old Label", "Summary", "The glossary now shows Summary."),
+        )
+
+    def test_scoped_settlement_cannot_close_a_conflict_by_fixing_a_typo_in_another_claim(self) -> None:
+        self.assert_correction_keeps_conflict_open(
+            "The active Export tab is Reports. Export tab is Summery.",
+            "Export tab is Summary.",
+            Edit("Summery", "Summary", "The deployed Export tab is Summary."),
+        )
+
+    def test_scoped_settlement_leaves_shorter_accepted_memory_open_with_unrelated_details(self) -> None:
+        self.assert_correction_keeps_conflict_open(
+            "Export tab is Reports. Totals are on Ledger.",
+            "Export tab is Summary.",
+            Edit("Reports", "Summary", "The deployed Export tab is Summary."),
+        )
+
+    def test_scoped_settlement_keeps_stronger_accepted_memory_without_creating_a_duplicate(self) -> None:
+        old = self.save("Export tab is Reports.", source="observed")
+        accepted = self.save("Export tab is Summary.", source="user")
+        self.assertTrue(review.ask_conflict(self.memory, old, accepted))
+        question, = self.store.open_questions(limit=2)
+        task = review.start_check(self.memory, question, [old, accepted], plain=None, labels=None, reason=None)
+        old, accepted = self.store.get(old.id), self.store.get(accepted.id)
+        edit = Edit("Reports", "Summary", "The deployed Export tab is Summary.")
+        with self.assertRaisesRegex(MemoryInputError, "needs to remain separate"):
+            review.settle_correction(self.memory, old.id, Correction(correction_version(old), (edit,)),
+                                     task_id=task, accepted_version=correction_version(accepted))
+        self.assertEqual((old, accepted), (self.store.get(old.id), self.store.get(accepted.id)))
+        self.assertEqual(2, self.store.stats()["active"])
+        self.assertEqual("open", self.store.question(question["id"])["status"])
+        self.assertEqual("open", self.store.task(task)["status"])
+
+    def assert_correction_keeps_conflict_open(self, base: str, good: str, *edits: Edit) -> None:
+        old = self.save(base, source="observed")
+        accepted = self.save(good, source="observed")
+        self.assertTrue(review.ask_conflict(self.memory, old, accepted))
+        question, = self.store.open_questions(limit=2)
+        task = review.start_check(self.memory, question, [old, accepted], plain=None, labels=None, reason=None)
+        old, accepted = self.store.get(old.id), self.store.get(accepted.id)
+        with self.assertRaisesRegex(MemoryInputError, "full accepted memory"):
+            review.settle_correction(self.memory, old.id, Correction(correction_version(old), edits),
+                                     task_id=task, accepted_version=correction_version(accepted))
+        self.assertEqual((old, accepted), (self.store.get(old.id), self.store.get(accepted.id)))
+        self.assertEqual("open", self.store.question(question["id"])["status"])
+        self.assertEqual("open", self.store.task(task)["status"])
 
 
 if __name__ == "__main__":

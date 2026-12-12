@@ -27,6 +27,7 @@ from . import __version__, journal, review
 from .memory import (
     KINDS, MAX_RECALL_LIMIT, PREFERENCE_TAG, RECALL_SCOPES, SCOPES, SOURCES, Memory, MemoryInputError,
 )
+from .corrections import MAX_EDITS, MAX_EVIDENCE, MAX_PHRASE, Correction, Edit, apply_checked
 from .paths import data_home, database_path
 from .store import Store, StoreError
 
@@ -34,6 +35,31 @@ SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
 # Tools whose answer also gives what is new to the chat since its briefing (``hooks.tool_news``).
 NEWS_TOOLS = ("recall", "remember")
+
+_CORRECTION = {
+    "type": "object",
+    "properties": {
+        "version": {"type": "string", "description": "The original memory's correction version from recall by ID."},
+        "edits": {
+            "type": "array", "minItems": 1, "maxItems": MAX_EDITS,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "old": {"type": "string", "maxLength": MAX_PHRASE,
+                            "description": "Exact phrase in the old memory. It must occur once."},
+                    "new": {"type": "string", "maxLength": MAX_PHRASE,
+                            "description": "Exact replacement phrase, covering only the detail you checked."},
+                    "evidence": {"type": "string", "maxLength": MAX_EVIDENCE,
+                                 "description": "Where and what you directly saw. Include the exact new phrase."},
+                },
+                "required": ["old", "new", "evidence"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["version", "edits"],
+    "additionalProperties": False,
+}
 
 # Claude Code shows an MCP server's instructions only up to a length: the 0.11.0 text (about 2,450 characters) lost
 # its end, the update sentence, in a live session (2026-10-14). Kept under 2,000; the Skill holds the details.
@@ -124,7 +150,8 @@ TOOLS: list[dict[str, Any]] = [
             "user made. Keep it to one self-contained statement. Never include secrets; record where a credential "
             "is kept instead. Set source to 'user' only for the user's own words, 'observed' for something "
             "confirmed by tool output in this session, and otherwise 'inferred'. When it is close to a memory "
-            "already known, nothing is saved and the reply names that memory: add to it with replaces."
+            "already known, the reply names that memory. Use correct for verified phrase changes and "
+            "distinct=true for a separate fact."
         ),
         "inputSchema": {
             "type": "object",
@@ -183,6 +210,40 @@ TOOLS: list[dict[str, Any]] = [
         },
         "annotations": {
             "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False,
+        },
+    },
+    {
+        "name": "correct",
+        "title": "Correct verified details",
+        "description": (
+            "Replace exact, non-overlapping phrases in a memory after directly checking each "
+            "change on the same system or project. Look up the memory ID with recall for its correction version. "
+            "Every other detail is preserved. Supply conflict for a checked conflict, or use remember with "
+            "distinct=true for an independent new fact. Never include secrets."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "ID of the active memory to correct."},
+                "correction": _CORRECTION,
+                "conflict": {
+                    "type": "object",
+                    "description": "Optional. Use only when your observation resolves a conflict task. "
+                                   "The edits must produce the full accepted memory exactly.",
+                    "properties": {
+                        "task": {"type": "string", "description": "The conflict task ID."},
+                        "accepted_version": {"type": "string", "description": "Version from recall of the other "
+                                                                             "memory you accept as right."},
+                    },
+                    "required": ["task", "accepted_version"],
+                    "additionalProperties": False,
+                },
+            },
+            "required": ["id", "correction"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False,
         },
     },
     {
@@ -246,7 +307,8 @@ TOOLS: list[dict[str, Any]] = [
             "Report the result of an optional KnowItAll2 request shown in a briefing or recall result (a task id "
             "such as t-1a2b3c4d): which of two disagreeing memories is right, or information KnowItAll2 asked to "
             "find out. Answer only from what this session showed or one quick look-only check, and set certain to "
-            "false when it is not settled. Never report a secret; say where it is kept instead."
+            "false when it is not settled. Use correct with its conflict information when applying edits. "
+            "Never report a secret; say where it is kept instead."
         ),
         "inputSchema": {
             "type": "object",
@@ -478,8 +540,9 @@ def _remember(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
             known = close[0][1]
             where = f"project {known.project_name}" if known.scope == "project" and known.project_name else "global"
             return (f"Not saved: this is close to [{known.id}] ({known.kind}, {where}): \"{_short(known.text)}\" "
-                    f"If it adds to that memory, call remember again with replaces={known.id} and the whole combined "
-                    "text; if it says something different, call again with distinct: true.")
+                    f"If it adds context to the same fact, use remember with replaces={known.id} and the whole "
+                    "combined text. For an independent fact use distinct: true. For a verified correction, "
+                    "look up that ID with recall and use correct.")
     result = memory.remember(
         text, kind=kind, subjects=_string_list(arguments, "subjects"), tags=tags, scope=scope, source=source,
         replaces=replaces, project_path=project_path,
@@ -500,6 +563,35 @@ def _short(text: str, limit: int = 300) -> str:
     return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
 
 
+def _parse_correction(value: Any) -> Correction:
+    if not isinstance(value, dict) or set(value) != {"version", "edits"}:
+        raise MemoryInputError("A correction needs a version and edits.")
+    edits = value["edits"]
+    if not isinstance(edits, list) or not 1 <= len(edits) <= MAX_EDITS:
+        raise MemoryInputError(f"Provide between 1 and {MAX_EDITS} edits.")
+    changes = []
+    for edit in edits:
+        if not isinstance(edit, dict) or set(edit) != {"old", "new", "evidence"}:
+            raise MemoryInputError("Each edit needs an old phrase, a new phrase, and evidence.")
+        changes.append(Edit(*(_required_string(edit, field) for field in ("old", "new", "evidence"))))
+    return Correction(_required_string(value, "version"), tuple(changes))
+
+
+def _correct(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
+    record_id = _required_string(arguments, "id")
+    correction = _parse_correction(arguments.get("correction"))
+    if "conflict" in arguments:
+        conflict = arguments["conflict"]
+        if not isinstance(conflict, dict) or set(conflict) != {"task", "accepted_version"}:
+            raise MemoryInputError("A conflict correction needs its task and accepted memory version.")
+        return review.settle_correction(
+            memory, record_id, correction, task_id=_required_string(conflict, "task"),
+            accepted_version=_required_string(conflict, "accepted_version"),
+        )
+    record = apply_checked(memory, record_id, correction)
+    return f"Corrected as [{record.id}]: {record.text}"
+
+
 def _forget(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
     return memory.forget(_required_string(arguments, "id"), reason=_optional_string(arguments, "reason"))
 
@@ -514,6 +606,8 @@ def _answer(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
 
 
 def _settle(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
+    if {"correction", "accepted_version", "conflict"} & arguments.keys():
+        raise MemoryInputError("To rewrite a memory and close a conflict, use correct with its conflict information.")
     certain = arguments.get("certain")
     if not isinstance(certain, bool):
         raise MemoryInputError("'certain' must be true or false.")
@@ -536,6 +630,7 @@ _HANDLERS: dict[str, Callable[[Memory, dict[str, Any], Path], str]] = {
     "briefing": _briefing,
     "recall": _recall,
     "remember": _remember,
+    "correct": _correct,
     "forget": _forget,
     "questions": _questions,
     "answer": _answer,

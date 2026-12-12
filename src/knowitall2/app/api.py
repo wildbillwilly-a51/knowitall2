@@ -433,7 +433,7 @@ def memory_detail(query, body, match) -> dict[str, Any]:
         _add_notes(store, [details])
     return {
         "memory": details,
-        "replaced_by": replacement.__dict__ if replacement else None,
+        "replaced_by": replacement.to_dict() if replacement else None,
         "questions": questions,
         "events": events,
     }
@@ -935,7 +935,7 @@ def questions(query, body, match) -> dict[str, Any]:
         looking = review.in_progress(store)
         for item in [*for_you, *looking]:
             records = [store.get(record_id) for record_id in item["record_ids"]]
-            item["memories"] = [record.__dict__ for record in records if record is not None]
+            item["memories"] = [record.to_dict() for record in records if record is not None]
             _add_notes(store, item["memories"])
         answered = store.answered_questions(limit=15)
     labels = {option["key"]: option["label"] for options in review.PLAIN_LABELS.values()

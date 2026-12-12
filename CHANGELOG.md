@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.16.2 (2026-12-12)
+
+- **Correct a specific phrase using direct evidence.** Look up the memory by
+  ID, then use `correct` with the displayed version and the exact edits.
+  Restoring or reconfirming a memory makes an older correction version stale.
+- **Resolve a conflict without losing evidence.** A correction closes a
+  conflict only when it produces the full accepted memory and the originals
+  can safely share one successor. Otherwise, both memories remain active and
+  the conflict stays open. Scoped edits use the approval flow for `correct`.
+
 ## 0.16.1 (2026-12-11)
 
 - **Scan more servers at once.** Compact rows show the name, purpose, IP

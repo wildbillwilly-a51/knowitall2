@@ -148,9 +148,9 @@ class CorrectionDropsDetails(MemoryInputError):
         super().__init__(
             f"Not saved: this would replace [{older.id}] but leaves out more of it than one corrected detail "
             f"({', '.join(dropped)}). [{older.id}] says: \"{_shorten(older.text, 300)}\" A correction keeps what "
-            f"it does not correct, so the other details are not lost: call remember again with replaces={older.id} "
-            "and the whole memory, changing only what is wrong. If its other details are wrong too, forget "
-            f"[{older.id}] with the reason, then save this without replaces."
+            "it does not correct. For verified changes, look up this ID with recall and use correct with exact "
+            "phrases and what you saw for each. Save independent new facts separately with remember, distinct=true. "
+            f"For a full replacement with remember, use replaces={older.id} and preserve the other details."
         )
 
 
@@ -281,6 +281,13 @@ def may_replace_unasked(older: RecordRow, *, kind: str, text: str, verification:
     if not may_supersede(older.verification, verification, older_kind=older.kind):
         return False
     return older.kind != "rule" or kind == "rule" or same_statement(older, kind=kind, text=text)
+
+
+def replacement_refusal(older: RecordRow, newer: RecordRow, *, verification: str | None = None) -> str | None:
+    """Why an agent lacks authority to replace a memory, independently of what the edit would retain."""
+    if may_replace_unasked(older, kind=newer.kind, text=newer.text, verification=verification or newer.verification):
+        return None
+    return "the user's own words" if in_users_words(older) else "weaker evidence"
 
 
 def same_statement(record: RecordRow, *, kind: str, text: str) -> bool:
@@ -630,7 +637,7 @@ class Memory:
                 return "\n".join([f"No active referenced memory is available in scope '{scope}'. "
                                   "For another project's records, use its project_path or scope 'everywhere'.",
                                   *notes])
-            return ("\n".join([_format_recall(cleaned, records, project), *notes])
+            return ("\n".join([_format_recall(cleaned, records, project, show_versions=True), *notes])
                     + self._recall_rechecks(records))
         terms = _query_terms(cleaned)
         match = _fts_match(terms)
@@ -869,11 +876,9 @@ class Memory:
         assert record is not None
         return record
 
-    # Every path that retires an active memory or puts another in its place goes through these two (review
-    # 2026-10-24, R1): the final pass, an agent's settle report, maintenance, reconciliation, tool rules, restore
-    # and remember(replaces=) once applied each its own reading of "who may change what the user said", and the
-    # final pass applied none. The two exceptions keep identical content only: ``rejoin`` folding twin rows of one
-    # project, and ``promote_rule`` turning the user's own note into their rule.
+    # Full replacements and retirements check authority and retention here (review 2026-10-24, R1). Exact edits
+    # use the same replacement_refusal policy, and build the successor from the original text after validating
+    # the edits. Rejoining twin rows and promoting the user's own note to a rule retain identical content.
     #
     # ``actor``: "user" for the user's own choice (the app, an answer, the CLI run for the user), which the gates
     # let through; "agent" for an agent's remember or settle report; "learner" for the final pass and
@@ -910,9 +915,8 @@ class Memory:
             return True, ""
         if operation not in self.MERGE_OPERATIONS and operation not in self.CORRECTION_OPERATIONS:
             return False, f"unknown operation {operation!r}"
-        if not may_replace_unasked(older, kind=newer.kind, text=newer.text,
-                                   verification=verification or newer.verification):
-            return False, "the user's own words" if in_users_words(older) else "weaker evidence"
+        if refusal := replacement_refusal(older, newer, verification=verification):
+            return False, refusal
         if operation in self.MERGE_OPERATIONS:
             from .learning.maintenance import keeps_everything
 
@@ -2096,7 +2100,7 @@ def _confirmed_moment(row: RecordRow) -> float:
 def _format_recall(
     query: str, records: list[RecordRow], project: ProjectIdentity | None, *,
     partial: Sequence[RecordRow] = (), unknown: Sequence[str] = (),
-    ways: Sequence[tuple[str, str, RecordRow]] = (),
+    ways: Sequence[tuple[str, str, RecordRow]] = (), show_versions: bool = False,
 ) -> str:
     missing = f"No memory mentions: {', '.join(unknown)}." if unknown else ""
     if not records and not partial and not ways:
@@ -2128,6 +2132,10 @@ def _format_recall(
         details.append(_provenance(row))
         lines.append(f"{index}. [{row.id}] " + " | ".join(details))
         lines.extend("   " + part for part in row.text.splitlines())
+        if show_versions:
+            from .corrections import correction_version
+
+            lines.append(f"   Correction version: {correction_version(row)}")
     if missing:
         lines.append(missing)
     return "\n".join(lines)
