@@ -94,7 +94,7 @@ class CredentialTests(unittest.TestCase):
         self.assertNotIn(TOKEN, sources.describe_links())
         mine, agents = sources.describe_links(), sources.describe_links(full=False)
         self.assertIn("vault.txt", mine)
-        self.assertIn(Path(sys.executable).name, agents)
+        self.assertIn(Path(sys.executable).name.casefold(), agents.casefold())   # Windows names ignore case
         self.assertNotIn("vault.txt", agents)   # an agent sees the program, not the command
         sources.set_credential(self.item["id"], TOKEN)   # and back to typed
         self.assertEqual({"from": "typed"}, sources.link(self.item["id"])["credential"])

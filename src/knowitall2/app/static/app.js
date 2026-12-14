@@ -1831,6 +1831,7 @@ async function systemProfile(id, token, { data = null, keep = null } = {}) {
       <span>${plural(data.memories, 'memory', 'memories')}</span>
       ${data.aliases.length ? html`<span class="guide-aliases">Also called ${data.aliases.join(', ')}</span>` : ''}
       ${data.last_seen_working ? html`<span>Last seen working ${timeTag(data.last_seen_working)}</span>` : ''}
+      ${INVENTORY_KINDS.includes(data.kind) ? html`<a href="${inventoryUrl(data.id)}">${data.kind === 'project' ? 'Project record' : 'Inventory record'}</a>` : ''}
       ${layoutToggle(params)}
     </div>
     ${data.guide ? guideBody(data, back, selected, params) : legacyGuide(data, params)}`}
@@ -2738,6 +2739,9 @@ const INVENTORY_COLUMNS = [
   ['status', 'Status'], ['name', 'Name'], ['type', 'Type'], ['ip', 'IP address'], ['os', 'OS or version'], ['runs_on', 'Runs on'], ['filled_at', 'Updated'],
 ];
 
+// What has a record in the Inventory (learning/assets.py KINDS and PROJECT_KINDS); practices do not.
+const INVENTORY_KINDS = ['service', 'server', 'device', 'software', 'project'];
+
 function inventoryUrl(id, back) {
   return '#/inventory/' + encodeURIComponent(id) + (back ? '?' + new URLSearchParams({ back }) : '');
 }
@@ -2834,7 +2838,7 @@ async function inventoryList(params, token) {
   const sitePicker = !search && data.sites && data.sites.length ? html`<label class="inventory-site small">Site
       <select id="inventory-site"><option value="">All sites</option>${data.sites.map((item) => html`<option value="${item.name}" ${item.name === site ? raw('selected') : ''}>${item.name} (${number(item.count)})</option>`)}</select></label>` : '';
   setMain(html`<div class="page inventory">
-    ${pageHead('Inventory', 'Every device, server, service and product your agents have worked with, and what is known about each one.', { status: false })}
+    ${pageHead('Inventory', 'Every device, server, service, product and project your agents have worked with, and what is known about each one.', { status: false })}
     <form class="search-row" id="inventory-search" role="search">
       <label class="sr-only" for="inventory-query">Search the Inventory</label>
       <input class="search" id="inventory-query" type="search" autocomplete="off" value="${search || ''}"
@@ -2912,6 +2916,23 @@ function assetTable(title, id, head, rows, cells) {
   </section>`;
 }
 
+// A project record's table (decisions, rules, systems it uses, how-tos, gotchas): its sources after the last cell.
+function projectTable(table, links) {
+  const classes = { why: 'small', applies_to: 'small', used_for: 'small' };
+  return html`<section class="card asset-section" aria-labelledby="table-${table.id}">
+    <div class="card-head"><h2 id="table-${table.id}">${table.title}</h2><span class="sub">${number(table.rows.length)}</span></div>
+    <div class="table-wrap"><table class="asset-table compact">
+      <thead><tr>${table.columns.map((label) => html`<th scope="col">${label}</th>`)}</tr></thead>
+      <tbody>${table.rows.map((row) => html`<tr>${row.cells.map((cell, i) => {
+        const key = table.keys[i];
+        if (key === 'date') return html`<td class="small nowrap">${cell ? shortDay(cell) : ''}</td>`;
+        const last = i === row.cells.length - 1;
+        return html`<td class="${classes[key] || ''}">${linkAssets(cell, links)}${last ? sourceMarks(row.sources) : ''}</td>`;
+      })}</tr>`)}</tbody>
+    </table></div>
+  </section>`;
+}
+
 function assetRelations(title, items) {
   if (!items.length) return '';
   return html`<section class="card inner"><h2>${title}</h2><ul class="plain-list">${items.map((item) => html`<li><a href="${inventoryUrl(item.id)}">${item.name}</a>${item.summary ? html` <span class="faint small">${item.summary}</span>` : ''}</li>`)}</ul></section>`;
@@ -2924,25 +2945,29 @@ async function inventoryRecord(id, params, token) {
   const field = (key) => data.panels.flatMap((panel) => panel.rows).find((row) => row.key === key);
   const polledIp = (data.monitored || []).flatMap((item) => item.fields).find((row) => row.key === 'ip');
   const ip = field('ip') || polledIp;
-  const ssh = data.access.find((row) => /ssh/i.test(row.method) && /\bssh\b/i.test(row.detail));
+  const admin = field('admin_access');
+  const ssh = data.access.find((row) => /ssh/i.test(row.method) && /\bssh\b/i.test(row.detail))
+    || (admin && admin.command ? { detail: admin.command } : null);
   const web = field('admin_url') || field('web_address');
   const webUrl = web && /^https?:\/\/\S+$/.test(web.value) ? web.value : null;
   setMain(html`<div class="page inventory asset-page">
     <header class="page-head"><div>
       <p class="back"><a href="${backLink[0]}">← ${backLink[1]}</a></p>
-      <h1>${data.name} <span class="chip">${field('type')?.value || data.shelf_title}</span>${data.site ? html` <span class="chip">${data.site}</span>` : ''}</h1>
+      <h1>${data.name} <span class="chip">${data.project ? 'Project' : field('type')?.value || data.shelf_title}</span>${data.site ? html` <span class="chip">${data.site}</span>` : ''}</h1>
       ${data.summary ? html`<p class="lede">${data.summary}</p>` : ''}
       ${data.aliases.length ? html`<p class="faint small">Also called ${listWords(data.aliases, 8)}</p>` : ''}
     </div>
     <div class="btn-row asset-actions">
       ${ip ? html`<button type="button" class="btn small" data-copy="${ip.value.split(/[\s,(]/)[0]}">Copy IP</button>` : ''}
-      ${ssh ? html`<button type="button" class="btn small" data-copy="${ssh.detail}">Copy SSH</button>` : ''}
+      ${ssh ? html`<button type="button" class="btn small" data-copy="${ssh.detail}">${/^ssh\b/.test(ssh.detail) ? 'Copy SSH' : 'Copy command'}</button>` : ''}
       ${webUrl ? html`<a class="btn small" href="${webUrl}" target="_blank" rel="noopener noreferrer">Open web page</a>` : ''}
     </div></header>
     ${data.only_monitored ? html`<div class="notice info">Only ${data.source || 'a linked source'} knows this ${data.kind === 'device' || data.kind === 'server' ? `${data.kind} so far. When agents work with it, its record fills in, and it is matched by name or address.` : 'so far; KnowItAll2 polls it, and agents find it when they search.'}</div>`
-      : data.filled ? '' : html`<div class="notice">This record has not been filled in yet. It shows what KnowItAll2 can already tell from its names and memories; the rest is filled in the background.</div>`}
+      : data.filled ? '' : data.unsupported ? html`<div class="notice">The memories this record was filled from were replaced or forgotten, so its values are not shown. It is filled in again in the background.</div>`
+      : html`<div class="notice">This record has not been filled in yet. It shows what KnowItAll2 can already tell from its names and memories; the rest is filled in the background.</div>`}
     ${data.panels.length ? html`<div class="asset-panels">${data.panels.map((panel) => assetPanel(panel, data.links))}</div>` : ''}
     ${(data.monitored || []).map((item) => monitoredSection(item, data.links))}
+    ${(data.tables || []).map((table) => projectTable(table, data.links))}
     ${assetTable('Installed software and services', 'software', ['Name', 'Version', 'Ports', 'Notes'], data.software, (row) => html`
       <td>${linkAssets(row.name, data.links)}${sourceMarks(row.sources)}</td><td>${row.version}</td><td class="mono">${row.port}</td><td class="small">${row.notes}</td>`)}
     ${assetTable('Access', 'access', ['Method', 'How', 'Notes'], data.access, (row) => html`

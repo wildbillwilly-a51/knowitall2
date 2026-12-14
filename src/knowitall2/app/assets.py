@@ -11,7 +11,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from ..learning.assets import FIELDS, KINDS, PANELS, supported
+from ..learning.assets import (FIELDS, KINDS, PANELS, PROJECT_COLUMNS, PROJECT_FIELDS, PROJECT_KINDS,
+                               PROJECT_PANELS, PROJECT_TABLES, command_in, matches, supported)
 from ..store import Store
 from . import library
 
@@ -48,6 +49,12 @@ def _from_names(system: dict[str, Any]) -> dict[str, str]:
     return found
 
 
+def _record_of(system: dict[str, Any]) -> dict[str, Any] | None:
+    """The system's filled record, when it is the kind the system is now (a re-filed one waits to be refilled)."""
+
+    return system.get("asset") if matches(system) else None
+
+
 def _value(asset: dict[str, Any] | None, key: str, fallback: dict[str, str]) -> str:
     field = ((asset or {}).get("fields") or {}).get(key) or {}
     return field.get("value") or fallback.get(key, "")
@@ -62,9 +69,18 @@ def _polled(observed: list[dict[str, Any]], key: str) -> str:
 
 def _row(system: dict[str, Any], usage: dict[str, tuple[int, int]],
          observed: list[dict[str, Any]] = ()) -> dict[str, Any]:
-    asset = system.get("asset")
+    asset = _record_of(system)
     names = _from_names(system)
     count, used = usage.get(system["id"], (0, 0))
+    if system["kind"] in PROJECT_KINDS:
+        # The list's columns, for a project: its version, and where it runs.
+        return {
+            "id": system["id"], "name": system["name"], "kind": system["kind"], "shelf": _shelf(system["kind"]),
+            "summary": (asset or {}).get("summary") or system.get("summary") or "", "type": "Project",
+            "ip": "", "hostname": _value(asset, "web_address", {}), "os": _value(asset, "version", {}),
+            "runs_on": _value(asset, "runs_on", {}), "status": "", "monitored": [], "site": "",
+            "filled": bool(asset), "filled_at": (asset or {}).get("filled_at"), "memories": count, "used": used,
+        }
     # What a linked source polls is newer than what agents last said: it comes first for the list's columns.
     return {
         "id": system["id"], "name": system["name"], "kind": system["kind"], "shelf": _shelf(system["kind"]),
@@ -132,14 +148,41 @@ def _active(store: Store) -> set[str]:
 
 
 def _systems(store: Store) -> list[dict[str, Any]]:
-    """Every system, its asset record showing only what an active memory still supports (``supported``)."""
+    """Every system, its record showing only what an active memory still supports (``supported``), checked as
+    its page checks it: the list and search never show a URL or command the page hides."""
 
-    active = _active(store)
-    return [{**system, "asset": supported(system.get("asset"), active)} for system in store.systems_list()]
+    systems = store.systems_list()
+    cited = sorted({memory_id for system in systems for memory_id in _cites_of(system.get("asset"))})
+    texts: dict[str, str] = {}
+    for start in range(0, len(cited), 500):   # only the memories records cite, a batch at a time
+        chunk = cited[start:start + 500]
+        texts.update(store.connection.execute(
+            f"SELECT id, text FROM records WHERE status = 'active' AND id IN ({','.join('?' * len(chunk))})", chunk))
+    active = set(texts)
+    return [{**system, "asset": supported(system.get("asset"), active, texts)} for system in systems]
+
+
+def _cites_of(record: dict[str, Any] | None) -> set[str]:
+    """Every memory a record cites, in its fields and tables."""
+
+    record = record if isinstance(record, dict) else {}
+    tables = PROJECT_TABLES if record.get("profile") == "project" else ("software", "access", "changes", "notes")
+    return {memory_id for item in [*(record.get("fields") or {}).values(),
+                                   *(row for table in tables for row in record.get(table) or [])]
+            if isinstance(item, dict) for memory_id in item.get("cite") or []}
+
+
+def _cited_texts(store: Store, record: dict[str, Any] | None) -> dict[str, str]:
+    """The text of each active memory a record cites, so a command or URL is shown only while one gives it."""
+
+    return {row.id: row.text for row in (store.get(memory_id) for memory_id in _cites_of(record))
+            if row is not None and row.status == "active"}
 
 
 def _assets(store: Store) -> list[dict[str, Any]]:
-    return [system for system in _systems(store) if system["kind"] in KINDS]
+    """What the Inventory lists: devices, servers, services, software, and projects (practices stay out)."""
+
+    return [system for system in _systems(store) if system["kind"] in KINDS or system["kind"] in PROJECT_KINDS]
 
 
 def home(store: Store) -> dict[str, Any]:
@@ -196,7 +239,7 @@ def search(store: Store, query: str) -> dict[str, Any]:
         polled = observed.get(system["id"], [])
         if not usage.get(system["id"], (0, 0))[0] and not polled:
             continue
-        asset = system.get("asset") or {}
+        asset = _record_of(system) or {}
         names = " ".join([system["name"], *system["aliases"]])
         candidates: list[tuple[str, str]] = [("Name", names)]
         for row in polled:
@@ -204,8 +247,12 @@ def search(store: Store, query: str) -> dict[str, Any]:
             candidates += [("Site", str(row["data"].get("site") or ""))]
             candidates += [(str(label), str(value)) for label, value in (row["data"].get("details") or {}).items()]
             candidates += _table_text(row)
-        candidates += [(FIELDS[key][1], field["value"]) for key, field in (asset.get("fields") or {}).items()
-                       if key in FIELDS]
+        labels = PROJECT_FIELDS if system["kind"] in PROJECT_KINDS else FIELDS
+        candidates += [(labels[key][1], field["value"]) for key, field in (asset.get("fields") or {}).items()
+                       if key in labels]
+        if system["kind"] in PROJECT_KINDS:
+            candidates += [(title, " ".join(str(row.get(column) or "") for column in columns))
+                           for table, (title, columns, _, _) in PROJECT_TABLES.items() for row in asset.get(table) or []]
         candidates += [("Software", " ".join([row["name"], row["version"], row["port"]])) for row in asset.get("software", [])]
         candidates += [("Access", row["method"] + " " + row["detail"]) for row in asset.get("access", [])]
         candidates += [("Summary", asset.get("summary") or system.get("summary") or "")]
@@ -331,14 +378,12 @@ def record(store: Store, system_id: str, elsewhere: dict[str, list[dict[str, Any
     system = store.system(system_id)
     if system is None:
         return None
-    stored = system.get("asset") or {}
-    cited = {memory_id for item in [*(stored.get("fields") or {}).values(),
-                                    *(row for table in ("software", "access", "changes", "notes")
-                                      for row in stored.get(table) or [])]
-             if isinstance(item, dict) for memory_id in item.get("cite") or []}
-    texts = {row.id: row.text for row in (store.get(memory_id) for memory_id in cited)
-             if row is not None and row.status == "active"}
-    asset = supported(system.get("asset"), set(texts), texts) or _fallback(store, system, elsewhere)
+    if system["kind"] in PROJECT_KINDS:
+        return project_record(store, system)
+    stored = _record_of(system)
+    texts = _cited_texts(store, stored)
+    kept = supported(stored, set(texts), texts)
+    asset = kept or _fallback(store, system, elsewhere)
     observed = [row for row in store.observations() if row["system_id"] == system_id and not row["gone_at"]]
     notes = _Notes()
     panels = []
@@ -367,7 +412,7 @@ def record(store: Store, system_id: str, elsewhere: dict[str, list[dict[str, Any
     # What runs on this one, and where this one is installed: other records that name it.
     hosts, installed = [], []
     for other in systems:
-        other_asset = other.get("asset")
+        other_asset = _record_of(other)
         if other["id"] == system_id or not other_asset:
             continue
         runs_on = ((other_asset.get("fields") or {}).get("runs_on") or {}).get("value", "")
@@ -382,9 +427,54 @@ def record(store: Store, system_id: str, elsewhere: dict[str, list[dict[str, Any
         "shelf_title": next(title for key, title, _ in SHELVES if key == _shelf(system["kind"])),
         "aliases": [name for name in system["aliases"] if name not in names[:1]],
         "summary": asset.get("summary") or system.get("summary") or "",
-        "filled": bool(system.get("asset")), "filled_at": asset.get("filled_at"),
+        "filled": bool(kept), "unsupported": bool(stored) and not kept, "filled_at": asset.get("filled_at"),
         "memories": asset.get("memories") or len(store.system_records(system_id)),
         "panels": panels, **tables, "hosts": hosts, "installed_on": installed,
         "links": _names_in(text, systems, system_id), "sources": notes.sources(store),
         "monitored": monitored(observed),
+    }
+
+
+def project_record(store: Store, system: dict[str, Any]) -> dict[str, Any]:
+    """A project's page: panels of fields and tables of decisions, rules, systems, how-tos and gotchas, with
+    numbered sources, like an asset's. An unfilled project shows its summary until the learner fills it."""
+
+    stored = _record_of(system)
+    texts = _cited_texts(store, stored)
+    kept = supported(stored, set(texts), texts)
+    record = kept or {"summary": system.get("summary") or "", "fields": {}}
+    notes = _Notes()
+    panels = []
+    for panel, title in PROJECT_PANELS.items():
+        rows = [{"key": key, "label": label, "value": field["value"], "as_of": field.get("as_of") or "",
+                 "older": field.get("older") or "", "sources": notes(field.get("cite") or [])}
+                for key, (group, label) in PROJECT_FIELDS.items()
+                if group == panel and (field := (record.get("fields") or {}).get(key)) and field.get("value")]
+        for row in rows:
+            if row["key"] == "admin_access":
+                # A Copy button only for a command a cited memory gives word for word, without the notes around it.
+                field = record["fields"]["admin_access"]
+                row["command"] = command_in(field["value"], field.get("cite") or [], texts)
+        if rows:
+            panels.append({"id": panel, "title": title, "rows": rows})
+    tables = []
+    for table, (title, columns, _, _) in PROJECT_TABLES.items():
+        rows = [{"cells": [str(row.get(column) or "") for column in columns], "sources": notes(row.get("cite") or [])}
+                for row in record.get(table) or []]
+        if rows:
+            tables.append({"id": table, "title": title, "columns": [PROJECT_COLUMNS[column] for column in columns],
+                           "keys": list(columns), "rows": rows})
+    systems = store.systems_list()
+    text = " ".join([*(row["value"] for panel in panels for row in panel["rows"]),
+                     *(cell for table in tables for row in table["rows"] for cell in row["cells"])])
+    return {
+        "id": system["id"], "name": system["name"], "kind": system["kind"], "shelf": _shelf(system["kind"]),
+        "shelf_title": next(title for key, title, _ in SHELVES if key == _shelf(system["kind"])), "project": True,
+        "aliases": [name for name in system["aliases"] if name != system["name"]],
+        "summary": record.get("summary") or system.get("summary") or "",
+        "filled": bool(kept), "unsupported": bool(stored) and not kept, "filled_at": record.get("filled_at"),
+        "memories": record.get("memories") or len(store.system_records(system["id"])),
+        "panels": panels, "tables": tables, "software": [], "access": [], "changes": [], "facts": [], "hosts": [],
+        "installed_on": [], "links": _names_in(text, systems, system["id"]), "sources": notes.sources(store),
+        "monitored": [],
     }

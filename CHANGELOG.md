@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.18.0 (2026-12-14)
+
+- **A record for each project, in the Inventory.** Projects now have a page of
+  facts like an asset's, under the Inventory's Projects tab: what it is for,
+  status, users and current version; the repository, working folder, what it
+  is built with, the database and tests; the web address, where it runs and how
+  it is deployed; how people sign in and how agents get in. Tables list what is
+  happening now, your decisions, the rules agents follow there, the systems it
+  uses, how to do common things, and gotchas. Every value shows when it was true
+  and the memories it came from, with the same checks as asset records (only
+  cited facts, hosts and paths a cited memory names, URLs word for word).
+  Practices stay in What it knows.
+- **Filled with their own calls a day.** `project_calls_per_day` (3 by default)
+  keeps the asset records' allowance whole. A busy project is refilled at most
+  every three days. `knowitall2 catalog --projects` fills more on request. A
+  record of the wrong kind (a project re-filed as software) is hidden and
+  refilled.
+- **Commands and URLs must be given exactly.** A command in a project record
+  (how agents get in, a how-to step) must appear verbatim and complete in a
+  memory it cites. A URL in any record, asset or project, must match a cited
+  memory's whole URL, case and query included. Both are checked again each
+  time a record is shown, so a value disappears from the page, the list and
+  search once its memory is forgotten or replaced.
+
 ## 0.17.0 (2026-12-14)
 
 - **An Inventory of your devices, servers, services and products.** A new

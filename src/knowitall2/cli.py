@@ -225,6 +225,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="fill the Inventory's asset records for systems whose memories changed; at most CALLS model calls "
              "(default 10), one for each record",
     )
+    cataloguing.add_argument(
+        "--projects", type=int, nargs="?", const=5, metavar="CALLS",
+        help="fill the project records (facts about each project's code, where it runs, decisions and rules) for "
+             "projects whose memories changed; at most CALLS model calls (default 5), one for each project",
+    )
 
     finding = commands.add_parser(
         "find-out", help="have an agent look up a system's missing parts in its project folder now (read-only)",

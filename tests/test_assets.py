@@ -256,15 +256,17 @@ class InventoryPageTests(AppTestCase):
         finally:
             store.close()
 
-    def test_the_list_has_one_row_for_each_asset_and_no_projects(self) -> None:
+    def test_the_list_has_one_row_for_each_asset_and_project(self) -> None:
         status, data, _ = self.request("GET", "/api/inventory")
         self.assertEqual(200, status)
-        self.assertEqual(["Forge service", "vault-node"], [row["name"] for row in data["rows"]])
-        host = data["rows"][1]
+        self.assertEqual(["Board project", "Forge service", "vault-node"], [row["name"] for row in data["rows"]])
+        self.assertEqual(("Project", "projects", False), (data["rows"][0]["type"], data["rows"][0]["shelf"],
+                                                          data["rows"][0]["filled"]))
+        host = data["rows"][2]
         self.assertEqual(("Virtual machine", "192.0.2.42", "Ubuntu 24.04", "servers"),
                          (host["type"], host["ip"], host["os"], host["shelf"]))
-        self.assertEqual("vault-node (VM)", data["rows"][0]["runs_on"])
-        self.assertEqual({"servers": 1, "services": 1, "devices": 0, "software": 0},
+        self.assertEqual("vault-node (VM)", data["rows"][1]["runs_on"])
+        self.assertEqual({"servers": 1, "services": 1, "devices": 0, "software": 0, "projects": 1},
                          {shelf["id"]: shelf["count"] for shelf in data["shelves"]})
 
     def test_search_finds_an_asset_by_any_field_and_says_what_matched(self) -> None:
@@ -331,6 +333,327 @@ class InventoryPageTests(AppTestCase):
     def test_an_unknown_record_is_not_found(self) -> None:
         status, _, _ = self.request("GET", "/api/inventory/sys-000000000000")
         self.assertEqual(404, status)
+
+
+PROJECT_NOW = "2026-12-14T12:00:00Z"
+
+
+def project_answer(ids: list[str]):
+    about, decision, howto = ids[:3]
+
+    def answer(*_):
+        fields = {key: {"value": "", "as_of": "", "older": "", "cite": []} for key in assets.PROJECT_FIELDS}
+        fields["purpose"] = {"value": "Task boards for the team", "as_of": "2026-12-01", "older": "", "cite": [about]}
+        fields["version"] = {"value": "Revision 3f4bbc4", "as_of": "2026-12-10", "older": "Revision 1a2b3c4",
+                             "cite": [howto]}
+        fields["database"] = {"value": "Invented", "as_of": "", "older": "", "cite": ["k-0000000000"]}
+        fields["signin"] = {"value": "password=hunter22", "as_of": "", "older": "", "cite": [about]}
+        return {
+            "summary": "Task board web app",
+            "fields": fields,
+            "now": [{"date": "2026-12-01", "what": "Older work", "cite": [about]},
+                    {"date": "2026-12-12", "what": "Mobile subtasks", "cite": [howto]},
+                    {"date": "", "what": "Undated but cited", "cite": [about]},
+                    {"date": "2026-12-13", "what": "Uncited", "cite": []}],
+            "decisions": [{"date": "2026-12-11", "decision": "Use the ELD schedule", "why": "The owner chose it",
+                           "cite": [decision]},
+                          {"date": "2026-12-11", "decision": "", "why": "no decision", "cite": [decision]}],
+            "rules": [], "systems": [{"system": "Saltbox", "used_for": "Production host", "cite": [howto]}],
+            "howto": [{"task": "Deploy", "how": "Run release.py on Saltbox with token=abc123secret456def", "cite": [howto]},
+                      {"task": "Check", "how": "`python release.py --check`", "cite": [howto]}],
+            "gotchas": [],
+        }
+    return answer
+
+
+class ProjectRecordTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.environment = mock.patch.dict(os.environ, {"KNOWITALL2_HOME": str(Path(self.temporary.name) / "home")})
+        self.environment.start()
+        self.store = Store.open(database_path())
+        self.memory = Memory(self.store, agent="codex")
+        self.host, _ = add_system(self.store, self.memory, "vault-node", [
+            ("vault-node is an Ubuntu 24.04 server.", "about"), ("Agents reach vault-node with ssh.", "access")])
+        self.project, self.ids = add_system(self.store, self.memory, "Board project", [
+            ("Board project is a task board web app for the team.", "about"),
+            ("The owner decided Board project uses the ELD schedule as its outage template.", "decision"),
+            ("Board project deploys to Saltbox with release.py; revision 3f4bbc4 is live.", "howto"),
+        ], kind="project")
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.environment.stop()
+        self.temporary.cleanup()
+
+    def fill(self, engine, **options):
+        return assets.fill_records(self.store, engine, budget=3, profiles=("project",),
+                                   clock=lambda: PROJECT_NOW, **options)
+
+    def test_projects_have_their_own_calls_and_only_cited_facts_are_kept(self) -> None:
+        self.assertEqual([self.host], [item[0]["id"] for item in assets.due(self.store)])
+        self.assertEqual([self.project], [item[0]["id"] for item in assets.due(self.store, profiles=("project",))])
+        engine = FakeEngine(project_answer(self.ids))
+        report = self.fill(engine)
+        self.assertEqual((1, 1), (report.calls, report.filled))
+        self.assertTrue(report.describe().startswith("Project records:"))
+        self.assertIn("Project: Board project", engine.calls[0])
+        self.assertIsNone(self.store.system(self.host)["asset"])
+        record = self.store.system(self.project)["asset"]
+        self.assertEqual(("project", "Task board web app"), (record["profile"], record["summary"]))
+        self.assertEqual({"purpose", "version", "signin"}, set(record["fields"]))
+        self.assertEqual("Revision 1a2b3c4", record["fields"]["version"]["older"])
+        self.assertNotIn("hunter22", record["fields"]["signin"]["value"])
+        # An undated row is kept when cited; an uncited one is not; newest first.
+        self.assertEqual(["Mobile subtasks", "Older work", "Undated but cited"], [row["what"] for row in record["now"]])
+        self.assertEqual(["Use the ELD schedule"], [row["decision"] for row in record["decisions"]])
+        self.assertNotIn("abc123secret456def", record["howto"][0]["how"])
+        self.assertEqual([], assets.due(self.store, profiles=("project",)))
+
+    def test_a_busy_project_is_refilled_at_most_every_few_days(self) -> None:
+        self.fill(FakeEngine(project_answer(self.ids)))
+        add_system(self.store, self.memory, "Board project", [("Board project now has folios.", "about")],
+                   kind="project")
+        soon = assets.due(self.store, profiles=("project",), now=catalog._parse(PROJECT_NOW))
+        self.assertEqual([], soon)
+        later = catalog._parse("2026-12-18T12:00:00Z")
+        self.assertEqual([self.project], [item[0]["id"] for item in
+                                          assets.due(self.store, profiles=("project",), now=later)])
+
+    def test_a_confirmed_memory_changes_a_project_fingerprint(self) -> None:
+        records = self.store.system_records(self.project)
+        before = assets.fingerprint(records, [], "project")
+        records[0] = {**records[0], "verification": "user_stated"}
+        self.assertNotEqual(before, assets.fingerprint(records, [], "project"))
+        self.assertTrue(before.startswith("p1:"))
+
+    def test_a_project_re_filed_as_software_hides_its_record_and_is_due_as_an_asset(self) -> None:
+        self.fill(FakeEngine(project_answer(self.ids)))
+        system = self.store.system(self.project)
+        self.store.upsert_system(system_id=self.project, name=system["name"], area=system["area"], kind="software",
+                                 aliases=[], now=PROJECT_NOW)
+        moved = self.store.system(self.project)
+        self.assertFalse(assets.matches(moved))
+        self.assertIn(self.project, [item[0]["id"] for item in assets.due(self.store)])
+        self.assertEqual([], assets.due(self.store, profiles=("project",)))
+
+    def test_a_kind_changed_during_the_call_is_not_stored(self) -> None:
+        answer = project_answer(self.ids)
+
+        def moving(text):
+            system = self.store.system(self.project)
+            self.store.upsert_system(system_id=self.project, name=system["name"], area=system["area"],
+                                     kind="practice", aliases=[], now=PROJECT_NOW)
+            return answer(text)
+
+        report = self.fill(FakeEngine(moving))
+        self.assertEqual((1, 0), (report.calls, report.filled))
+        self.assertIsNone(self.store.system(self.project)["asset"])
+
+    def test_nothing_is_called_or_stored_without_the_upkeep_turn(self) -> None:
+        engine = FakeEngine(project_answer(self.ids))
+        report = self.fill(engine, still_ours=lambda: False)
+        self.assertEqual((0, 0), (report.calls, report.filled))
+        self.assertIn("turn", report.blocked)
+        self.assertEqual([], engine.calls)
+        answers = iter([True, False])
+        report = self.fill(engine, still_ours=lambda: next(answers))
+        self.assertEqual((1, 0), (report.calls, report.filled))
+        self.assertIsNone(self.store.system(self.project)["asset"])
+
+    def test_a_project_value_may_only_point_where_its_memories_do(self) -> None:
+        about, decision, howto = self.ids
+        texts = {item["id"]: item["text"] for item in self.store.system_records(self.project)}
+        answer = project_answer(self.ids)()
+        answer["fields"]["runs_on"] = {"value": "otherhost.example.net", "as_of": "", "older": "", "cite": [howto]}
+        answer["fields"]["web_address"] = {"value": "https://board.example.net/", "as_of": "", "older": "",
+                                           "cite": [about]}
+        answer["howto"].append({"task": "Open it", "how": "Browse https://board.example.net", "cite": [howto]})
+        record = assets.clean(answer, set(texts), texts, "Board project", "project")
+        self.assertNotIn("runs_on", record["fields"])
+        self.assertNotIn("web_address", record["fields"])
+        self.assertEqual(["Deploy"], [row["task"] for row in record["howto"]])
+        self.assertIn("version", record["fields"])
+
+    def test_a_copy_button_gets_only_a_command_a_memory_gives_word_for_word(self) -> None:
+        texts = {"k-1": "Reach it with `ssh -o BatchMode=yes admin@192.0.2.12` from the workstation.",
+                 "k-2": "Check it with `ssh board uptime`; forward with ssh -L 8443:localhost:443 board."}
+        value = "ssh -o BatchMode=yes admin@192.0.2.12 (alias edge; key in Vaultwarden)"
+        self.assertEqual("ssh -o BatchMode=yes admin@192.0.2.12", assets.command_in(value, ["k-1"], texts))
+        self.assertEqual("", assets.command_in("ssh root@192.0.2.12 (alias edge)", ["k-1"], texts))
+        self.assertEqual("", assets.command_in("Over the VPN, then the web page", ["k-1"], texts))
+        # Part of a longer command, or another case of a case-sensitive option, is not what the memory gives.
+        self.assertEqual("", assets.command_in("ssh board", ["k-2"], texts))
+        self.assertEqual("ssh board uptime", assets.command_in("ssh board uptime", ["k-2"], texts))
+        self.assertEqual("ssh -L 8443:localhost:443 board", assets.command_in("ssh -L 8443:localhost:443 board", ["k-2"], texts))
+        self.assertEqual("", assets.command_in("ssh -l 8443:localhost:443 board", ["k-2"], texts))
+        quoting = {"k-3": 'Restart it with `ssh board"-prod" uptime` when asked.'}
+        self.assertEqual("", assets.command_in("ssh board", ["k-3"], quoting))
+        self.assertEqual("", assets.command_in('ssh  board"-prod" uptime', ["k-3"], quoting))
+        self.assertEqual('ssh board"-prod" uptime', assets.command_in('ssh board"-prod" uptime', ["k-3"], quoting))
+        # A how-to cell may describe a step in words; a command it shows must be given exactly.
+        self.assertTrue(assets._commands_quoted("Forward the port, then open the page", ["k-2"], texts))
+        self.assertFalse(assets._commands_quoted("Run `ssh board` first", ["k-2"], texts))
+
+    def test_a_partial_project_answer_never_replaces_a_record(self) -> None:
+        texts = {item["id"]: item["text"] for item in self.store.system_records(self.project)}
+        answer = project_answer(self.ids)()
+        del answer["gotchas"]
+        self.assertIsNone(assets.clean(answer, set(texts), texts, "", "project"))
+        answer = project_answer(self.ids)()
+        answer["fields"]["status"] = "Live"
+        self.assertIsNone(assets.clean(answer, set(texts), texts, "", "project"))
+
+    def test_a_project_value_whose_memories_were_retired_is_not_shown(self) -> None:
+        self.fill(FakeEngine(project_answer(self.ids)))
+        about, decision, howto = self.ids
+        record = self.store.system(self.project)["asset"]
+        shown = assets.supported(record, {about, howto})
+        self.assertEqual([], shown["decisions"])
+        self.assertEqual(["Mobile subtasks", "Older work", "Undated but cited"], [row["what"] for row in shown["now"]])
+        self.assertIsNone(assets.supported(record, set()))
+
+    def test_a_failed_call_writes_nothing_once_the_turn_is_lost(self) -> None:
+        answers = iter([True, False])
+        engine = FakeEngine(error=ExtractionError("the answer did not parse"))
+        report = self.fill(engine, still_ours=lambda: next(answers))
+        self.assertEqual((1, 0), (report.calls, report.failed))
+        self.assertIn("turn", report.blocked)
+        self.assertIsNone(self.store.get_meta(assets.SKIPS_KEY))
+
+    def test_a_re_filed_project_that_fails_twice_is_settled_and_its_old_record_stays_hidden(self) -> None:
+        self.fill(FakeEngine(project_answer(self.ids)))
+        system = self.store.system(self.project)
+        self.store.upsert_system(system_id=self.project, name=system["name"], area=system["area"], kind="software",
+                                 aliases=[], now=PROJECT_NOW)
+        failing = FakeEngine(error=ExtractionError("the answer did not parse"))
+        for _ in range(2):
+            assets.fill_records(self.store, failing, budget=3, clock=lambda: PROJECT_NOW)
+        self.assertNotIn(self.project, [item[0]["id"] for item in assets.due(self.store)])
+        self.assertFalse(assets.matches(self.store.system(self.project)))
+
+    def test_moving_a_memory_between_own_and_named_changes_a_project_fingerprint(self) -> None:
+        records = self.store.system_records(self.project)
+        self.assertNotEqual(assets.fingerprint(records, [], "project"),
+                            assets.fingerprint(records[1:], records[:1], "project"))
+
+    def test_rotation_brings_in_a_part_the_most_used_memories_leave_out(self) -> None:
+        records = [{"id": f"k-{index:010d}", "created_at": f"2025-{1 + index // 28 % 12:02d}-{1 + index % 28:02d}T00:00:00Z",
+                    "confirmed_at": None, "recall_count": 50, "verification": "observed", "facet": "howto"}
+                   for index in range(400)]
+        rare = {"id": "k-9999999999", "created_at": "2025-01-01T00:00:00Z", "confirmed_at": None,
+                "recall_count": 0, "verification": "unverified", "facet": "lesson"}
+        chosen = {item["id"] for item in assets._window([rare, *records], assets.PROJECT_MEMORIES,
+                                                         assets.PROJECT_NEWEST, assets.PROJECT_DECIDED)}
+        self.assertIn(rare["id"], chosen)
+        # An asset's window takes the most used: the rare part is left out there.
+        self.assertNotIn(rare["id"], {item["id"] for item in assets._chosen([rare, *records])})
+
+    def test_a_command_is_shown_only_while_a_memory_gives_it_verbatim(self) -> None:
+        about, decision, howto = self.ids
+        record = {"format": 1, "profile": "project", "summary": "Board", "fields": {
+            "admin_access": {"value": "ssh admin@192.0.2.12", "as_of": "", "older": "", "cite": [howto, about]}},
+            **{table: [] for table in assets.PROJECT_TABLES}}
+        record["howto"] = [{"task": "Reach it", "how": "`ssh admin@192.0.2.12`", "cite": [howto, about]}]
+        texts = {howto: "Agents use `ssh admin@192.0.2.12` for Board project.", about: "Board project is a web app."}
+        shown = assets.supported(record, {howto, about}, texts)
+        self.assertIn("admin_access", shown["fields"])
+        self.assertEqual(1, len(shown["howto"]))
+        # The memory that gave the command is retired; the other citation does not give it.
+        self.assertIsNone(assets.supported(record, {about}, {about: texts[about]}))
+
+    def test_a_large_project_shows_its_newest_memories_and_stated_decisions(self) -> None:
+        records = [{"id": f"k-{index:010d}", "created_at": f"2026-{1 + index // 28:02d}-{1 + index % 28:02d}T00:00:00Z",
+                    "confirmed_at": None, "recall_count": 9 if index >= 100 else 0, "verification": "unverified",
+                    "facet": "howto"} for index in range(300)]
+        records[3] = {**records[3], "verification": "user_stated", "facet": "decision"}
+        chosen = {item["id"] for item in assets._window(records, assets.PROJECT_MEMORIES, assets.PROJECT_NEWEST,
+                                                         assets.PROJECT_DECIDED)}
+        self.assertEqual(assets.PROJECT_MEMORIES, len(chosen))
+        self.assertIn(records[3]["id"], chosen)
+        self.assertTrue({record["id"] for record in records[-assets.PROJECT_NEWEST:]} <= chosen)
+
+
+class ProjectPageTests(AppTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        store, memory = self.memory()
+        try:
+            self.host, _ = add_system(store, memory, "saltbox-node", [("saltbox-node hosts web apps.", "about"),
+                                                                      ("Reach saltbox-node over ssh.", "access")])
+            self.project, self.ids = add_system(store, memory, "Board project", [
+                ("Board project is a task board web app.", "about"),
+                ("The owner decided Board project uses the ELD schedule.", "decision"),
+                ("Board project deploys to saltbox-node with release.py.", "howto"),
+            ], kind="project")
+            assets.fill_records(store, FakeEngine(project_answer(self.ids)), budget=1, profiles=("project",),
+                                clock=lambda: PROJECT_NOW)
+        finally:
+            store.close()
+
+    def test_a_project_record_shows_panels_tables_and_sources(self) -> None:
+        status, page, _ = self.request("GET", f"/api/inventory/{self.project}")
+        self.assertEqual(200, status)
+        self.assertTrue(page["project"] and page["filled"])
+        self.assertEqual(["Project", "Access"], [panel["title"] for panel in page["panels"]])
+        self.assertEqual(("What it is for", "Task boards for the team", [1]),
+                         tuple(page["panels"][0]["rows"][0][key] for key in ("label", "value", "sources")))
+        tables = {table["id"]: table for table in page["tables"]}
+        self.assertEqual(["now", "decisions", "systems", "howto"], list(tables))
+        self.assertEqual(["Date", "Decision", "Why"], tables["decisions"]["columns"])
+        self.assertEqual(["2026-12-11", "Use the ELD schedule", "The owner chose it"], tables["decisions"]["rows"][0]["cells"])
+        self.assertEqual(3, len(page["sources"]))
+
+    def test_search_finds_a_project_by_a_table_row(self) -> None:
+        _, found, _ = self.request("GET", "/api/inventory?search=ELD%20schedule")
+        self.assertEqual([("Board project", "Your decisions")],
+                         [(row["name"], row["matched"]["label"]) for row in found["rows"]])
+
+    def test_list_search_and_page_hide_a_url_once_its_exact_memory_is_retired(self) -> None:
+        store, memory = self.memory()
+        try:
+            about, decision, howto = self.ids
+            web = memory.remember("Board project is served at https://board.example.net/ for the team.",
+                                  source="observed").record.id
+            store.set_note(web, headline="web", system_id=self.project, facet="where", written_by="catalog", now=NOW)
+            near = memory.remember("Board project's test mode is https://board.example.net/?mode=test only.",
+                                   source="observed").record.id
+            store.set_note(near, headline="near", system_id=self.project, facet="where", written_by="catalog", now=NOW)
+            record = dict(store.system(self.project)["asset"])
+            record["fields"] = {**record["fields"], "web_address": {
+                "value": "https://board.example.net/", "as_of": "", "older": "", "cite": [web, near, decision]}}
+            store.set_system_asset(self.project, asset=json.dumps(record), asset_from="p1:x", now=NOW)
+            store.connection.commit()
+        finally:
+            store.close()
+        _, listed, _ = self.request("GET", "/api/inventory")
+        self.assertEqual("https://board.example.net/",
+                         next(row for row in listed["rows"] if row["id"] == self.project)["hostname"])
+        store, _ = self.memory()
+        try:
+            store.connection.execute("UPDATE records SET status = 'retired' WHERE id = ?", (web,))
+            store.connection.commit()
+        finally:
+            store.close()
+        _, listed, _ = self.request("GET", "/api/inventory")
+        self.assertEqual("", next(row for row in listed["rows"] if row["id"] == self.project)["hostname"])
+        _, found, _ = self.request("GET", "/api/inventory?search=board.example.net")
+        self.assertEqual([], [row["id"] for row in found["rows"] if row["id"] == self.project])
+        _, page, _ = self.request("GET", f"/api/inventory/{self.project}")
+        self.assertNotIn("web_address", [row["key"] for panel in page["panels"] for row in panel["rows"]])
+
+    def test_a_record_of_another_kind_is_not_shown(self) -> None:
+        store, _ = self.memory()
+        try:
+            system = store.system(self.project)
+            store.upsert_system(system_id=self.project, name=system["name"], area=system["area"], kind="software",
+                                aliases=[], now=PROJECT_NOW)
+        finally:
+            store.close()
+        status, page, _ = self.request("GET", f"/api/inventory/{self.project}")
+        self.assertEqual(200, status)
+        self.assertFalse(page["filled"])
+        self.assertEqual([], [row for panel in page["panels"] for row in panel["rows"] if row.get("sources")])
 
 
 if __name__ == "__main__":

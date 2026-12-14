@@ -5,7 +5,7 @@ learn about your projects, systems, and preferences, learns more as you work,
 and gives Codex, Claude Code, and other MCP-capable agents the right context
 when they need it, without you having to manage it.
 
-> **Status:** pre-release, version 0.17.0. Source-available: free to install
+> **Status:** pre-release, version 0.18.0. Source-available: free to install
 > and use on your own computers; see [`NOTICE`](NOTICE). Testers: start with [`docs/testing.md`](docs/testing.md).
 
 ## Installing
@@ -80,7 +80,9 @@ KnowItAll2 keeps working when the server is down.
     piece of software, with a record for each (identity, network, system,
     hardware, software and ports, how to reach it, recent changes), filled
     from the memories and from linked sources, each value with when it was
-    true and where it came from.
+    true and where it came from. Projects have a record too: what each is
+    for, where its code and site live, how it is deployed and reached, and
+    tables of decisions, rules, systems it uses, how-tos and gotchas.
   - Questions: only what is still unclear or is the user's to decide, in
     plain words, with a "Not sure" choice.
   - Learning: what it just learned (and what it is learning right now), each

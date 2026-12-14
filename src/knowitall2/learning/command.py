@@ -271,10 +271,20 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
                                     RULE_CALLS_PER_RUN, _upkeep_budget(settings, state, "commands")))
                                 # Then the Inventory's records, with their own calls a day, holding the turn again:
                                 # each is a long call.
+                                filled = None
                                 if (not rules.blocked and _upkeep_budget(settings, state, "inventory")
                                         and assets_due(store) and renew_maintenance_turn()):
+                                    filled = fill_waiting_records(store, worker, state=state, run=run,
+                                                                  budget=_upkeep_budget(settings, state, "inventory"),
+                                                                  still_ours=renew_maintenance_turn)
+                                # Then the project records, under their own calls a day.
+                                if (not rules.blocked and not (filled and filled.blocked)
+                                        and _upkeep_budget(settings, state, "projects")
+                                        and assets_due(store, profiles=("project",)) and renew_maintenance_turn()):
                                     fill_waiting_records(store, worker, state=state, run=run,
-                                                         budget=_upkeep_budget(settings, state, "inventory"))
+                                                         budget=_upkeep_budget(settings, state, "projects"),
+                                                         origin="projects", profiles=("project",),
+                                                         still_ours=renew_maintenance_turn)
                     # What this turn changed goes to the server while the turn is still this computer's, so the next
                     # holder plans from it. Unconfirmed, the turn is not let go: it runs out on its own while the
                     # ordinary syncs send it.
@@ -496,14 +506,18 @@ def write_waiting_rules(store: Store, engine: Any, *, state: LearnerState, run: 
 
 
 def fill_waiting_records(store: Store, engine: Any, *, state: LearnerState, run: str, budget: int,
-                         origin: str = "inventory") -> AssetReport:
-    """Fill the Inventory's asset records for systems whose memories changed (docs/inventory-design.md)."""
+                         origin: str = "inventory", profiles: tuple[str, ...] = ("asset",),
+                         still_ours: Callable[[], bool] | None = None) -> AssetReport:
+    """Fill the Inventory's asset records, or the project records, for systems whose memories changed
+    (docs/inventory-design.md)."""
 
     if budget <= 0:
         return AssetReport()
-    moments.set_now({"since": moments.now_iso(), "doing": "filling in the Inventory"})
+    moments.set_now({"since": moments.now_iso(),
+                     "doing": "filling in project records" if profiles == ("project",) else "filling in the Inventory"})
     with ledger.context(run=run):
-        report = fill_records(store, engine, budget=budget, state=state, origin=origin)
+        report = fill_records(store, engine, budget=budget, state=state, origin=origin, profiles=profiles,
+                              still_ours=still_ours)
     print(report.describe())
     if report.calls or report.blocked:
         journal.record(store, "catalog", report.describe(), outcome="stopped" if report.blocked else "ok",
@@ -744,6 +758,15 @@ def run_catalog_command(arguments: argparse.Namespace) -> int:
     commands_budget = getattr(arguments, "commands", None)
     rules_budget = getattr(arguments, "rules", None)
     inventory_budget = getattr(arguments, "inventory", None)
+    projects_budget = getattr(arguments, "projects", None)
+    if arguments.dry_run and projects_budget is not None:
+        store = Store.open(database_path())
+        try:
+            count = len(assets_due(store, profiles=("project",)))
+        finally:
+            store.close()
+        print(f"Project records: {count} to fill or refresh, one model call each. Dry run: no model calls were made.")
+        return 0
     if arguments.dry_run and inventory_budget is not None:
         store = Store.open(database_path())
         try:
@@ -805,10 +828,15 @@ def run_catalog_command(arguments: argparse.Namespace) -> int:
                     _turn_call(ours, "working")
                     capture = capture_turn_writes(store)
                     # The user asked for it now: held back neither by the daily limit nor by upkeep's own calls.
-                    if inventory_budget is not None:
+                    if projects_budget is not None:
+                        # It prints its own report.
+                        fill_waiting_records(store, engine, state=state, run=run, budget=max(0, projects_budget),
+                                             origin="user", profiles=("project",), still_ours=_turn_check(ours))
+                        report = None
+                    elif inventory_budget is not None:
                         # It prints its own report.
                         fill_waiting_records(store, engine, state=state, run=run, budget=max(0, inventory_budget),
-                                             origin="user")
+                                             origin="user", still_ours=_turn_check(ours))
                         report = None
                     elif rules_budget is not None:
                         # It prints its own report.
