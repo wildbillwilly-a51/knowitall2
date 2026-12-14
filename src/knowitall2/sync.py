@@ -30,6 +30,13 @@ from .store import APPLYING_KEY, SYNCED_TABLES, TRACK_KEY, Store, SyncedTable, s
 
 MAX_TEXT = 20_000
 CURSOR_KEY = "sync.cursor"
+# The schema this computer last fetched under, and the columns the server last said it shares (mixed versions).
+FETCHED_SCHEMA_KEY = "sync.fetched_schema"
+SERVER_COLUMNS_KEY = "sync.server_columns"
+# Columns added to a table after its first version, and the value a row has before anything fills them. A row is
+# sent without them while they hold it: a computer that has not fetched them yet (one that pulled them with an
+# older version, which had nowhere to keep them) must not send the empty value over the server's filled one.
+UNSET_LATE_COLUMNS: dict[str, dict[str, Any]] = {"systems": {"asset": "", "asset_from": None}}
 SOURCE_KEY = "sync.source"
 EPOCH_KEY = "sync.server_epoch"
 
@@ -37,10 +44,11 @@ EPOCH_KEY = "sync.server_epoch"
 # It applies to both directions; omitted columns still support older peers.
 _NULLABLE = {
     "projects": {"remote"},
-    "systems": {"profiled"},
+    "systems": {"profiled", "asset_from"},
     "records": {"project_id", "source_agent", "source_session", "confirmed_at", "superseded_by",
                 "retired_reason", "last_used_at", "source_computer"},
     "record_notes": {"system_id"},
+    "observations": {"system_id", "seen_at", "gone_at"},
     "questions": {"answered_at", "answer"},
     "question_stages": {"plain", "reason"},
     "agent_tasks": {"question_id", "system_id", "project_id", "facet", "result"},
@@ -492,6 +500,7 @@ def apply_pulled(store: Store, changes: Sequence[dict[str, Any]], *, cursor: int
     changed = 0
     hold = [] if hold is None else hold
     redacted: list[tuple[str, str]] = []
+    resend: list[tuple[str, str]] = []
     with store.transaction():
         connection.execute("PRAGMA defer_foreign_keys = ON")
         # Read inside the transaction, so a change saved here a moment ago is never overwritten.
@@ -523,6 +532,10 @@ def apply_pulled(store: Store, changes: Sequence[dict[str, Any]], *, cursor: int
                 if isinstance(row, dict):
                     row = {name: value for name, value in row.items() if name in table.columns}
                 row = check_row(table, key, row, existing=current)
+                if keep_set_late_columns(table.name, row, current):
+                    # The other side has not got this value yet (it synced with an older version, or an older
+                    # server stripped it): kept here, and sent again on the version just received.
+                    resend.append((table.name, key))
                 # A secret in a reason or finding that reached the server before it screened them (an older
                 # version) is redacted here too, and the cleaned row sent back, so every copy loses it. Memory text is left as it came: the store refuses new secrets, not old ones.
                 if redact_prose(table, row, current) and store.get_meta(TRACK_KEY) is not None:
@@ -541,6 +554,8 @@ def apply_pulled(store: Store, changes: Sequence[dict[str, Any]], *, cursor: int
         if set_aside is not None:
             keep_set_aside(store, set_aside)
         connection.execute("DELETE FROM meta WHERE key = ?", (APPLYING_KEY,))
+        for name, key in resend:   # after the version received is noted as seen, so it is the base
+            connection.execute("INSERT INTO changes (tbl, key, op) VALUES (?, ?, 'upsert')", (name, key))
         for name, key in redacted:  # sent back without the secret, based on the version fetched
             connection.execute("INSERT INTO changes (tbl, key, op) VALUES (?, ?, 'upsert')", (name, key))
     return changed
@@ -1034,9 +1049,80 @@ def pending_operations(
         if lineage and (base is None or lineage[0][0] == base):
             operation["lineage"] = lineage
         if row:
-            operation["row"] = row
+            operation["row"] = without_unset_late_columns(name, row)
         operations.append(operation)
     return _replacements_after_theirs(connection, prefix, operations)
+
+
+def keep_set_late_columns(name: str, row: dict[str, Any], current: dict[str, Any] | None) -> bool:
+    """Keep this copy's value of a late column that the received row has unset (``UNSET_LATE_COLUMNS``): an unset
+    value never replaces a set one, either way. Returns whether one was kept."""
+
+    unset = UNSET_LATE_COLUMNS.get(name)
+    if not unset or current is None:
+        return False
+    kept = False
+    for column, empty in unset.items():
+        if column in row and row[column] == empty and current.get(column) not in (empty, None, ""):
+            row[column] = current[column]
+            kept = True
+    return kept
+
+
+def without_unset_late_columns(name: str, row: dict[str, Any]) -> dict[str, Any]:
+    """A row to send, without the late columns that still hold their unset value (``UNSET_LATE_COLUMNS``): the
+    server keeps what it has for a column a change leaves out."""
+
+    unset = UNSET_LATE_COLUMNS.get(name)
+    if not unset:
+        return row
+    return {column: value for column, value in row.items() if column not in unset or value != unset[column]}
+
+
+def refetch_after_upgrade(store: Store) -> bool:
+    """Fetch everything again, once, after this computer's version changed what it can keep.
+
+    An older version skips the tables and columns it does not have, and its cursor moves past them; after the
+    upgrade they would never arrive. Rows changed here keep their place (a pull leaves them alone). Returns
+    whether the cursor went back."""
+
+    from .store import SCHEMA_VERSION
+
+    if store.get_meta(FETCHED_SCHEMA_KEY) == str(SCHEMA_VERSION):
+        return False
+    with store.transaction():
+        went_back = store.get_meta(CURSOR_KEY) not in (None, "0")
+        if went_back:
+            move_cursor(store, 0)
+        store.set_meta(FETCHED_SCHEMA_KEY, str(SCHEMA_VERSION))
+    return went_back
+
+
+def resend_for_new_server_columns(store: Store, columns: dict[str, list[str]]) -> int:
+    """Note to send again every row of a table the server now shares more columns of: while it was older, rows
+    went without them (``connected._fit``) and were settled. Returns how many rows were noted."""
+
+    if not columns:
+        return 0
+    try:
+        before = json.loads(store.get_meta(SERVER_COLUMNS_KEY) or "null")
+    except ValueError:
+        before = None
+    noted = 0
+    with store.transaction():
+        if isinstance(before, dict):
+            for name, table in SYNCED_TABLES.items():
+                had, has = before.get(name), columns.get(name)
+                if not isinstance(had, list) or not isinstance(has, list):
+                    continue   # a table the server did not share then is still waiting here, whole
+                gained = (set(has) - set(had)) & set(table.columns)
+                if gained:
+                    noted += store.connection.execute(
+                        f"INSERT INTO changes (tbl, key, op) SELECT ?, {table.key}, 'upsert' FROM {table.name}",
+                        (name,)).rowcount
+        store.set_meta(SERVER_COLUMNS_KEY, json.dumps({name: sorted(value) for name, value in columns.items()
+                                                      if isinstance(value, list)}, sort_keys=True))
+    return noted
 
 
 def _operation_id(connection: sqlite3.Connection, prefix: str, table: SyncedTable, key: str) -> str | None:

@@ -1521,5 +1521,120 @@ class PulledDeleteTests(unittest.TestCase):
             store.close()
 
 
+class MixedVersionTests(TwoComputers):
+    """A computer that synced with an older version, or with an older server, loses nothing of the newer columns."""
+
+    ASSET = json.dumps({"format": 1, "fields": {"role": "router"}})
+
+    def add_system(self, store: Store) -> None:
+        with store.transaction():
+            store.upsert_system(system_id="sys-router", name="router", area="network", kind="device", aliases=[],
+                                now=NOW)
+            store.set_system_asset("sys-router", asset=self.ASSET, asset_from="k-1", now=NOW)
+
+    def server_asset(self) -> str:
+        store = self.server.open()
+        try:
+            return store.connection.execute("SELECT asset FROM systems WHERE id = 'sys-router'").fetchone()[0]
+        finally:
+            store.close()
+
+    def test_an_upgraded_computer_fetches_what_its_older_version_skipped_and_never_sends_it_empty(self) -> None:
+        self.connect("a")
+        self.connect("b")
+        with self.on("a") as store:
+            self.add_system(store)
+            connected.sync_now(store)
+        with self.on("b") as store:
+            connected.sync_now(store)
+            # As an older version left it: the row pulled without the column it had nowhere to keep, the cursor
+            # past it, and not yet fetched under this version.
+            store.set_meta(sync.APPLYING_KEY, "1")
+            store.connection.execute("UPDATE systems SET asset = '', asset_from = NULL WHERE id = 'sys-router'")
+            store.connection.execute("DELETE FROM meta WHERE key IN (?, ?)",
+                                     (sync.APPLYING_KEY, sync.FETCHED_SCHEMA_KEY))
+            store.connection.commit()
+            with store.transaction():   # then an unrelated change of the same system here
+                store.set_system_aliases("sys-router", aliases=["edge router"], now="2026-10-02T12:00:00Z")
+            [operation] = [item for item in sync.pending_operations(store) if item["table"] == "systems"]
+            self.assertNotIn("asset", operation["row"])   # the empty value is not sent
+            connected.sync_now(store)
+            self.assertEqual(self.ASSET, store.connection.execute(
+                "SELECT asset FROM systems WHERE id = 'sys-router'").fetchone()[0])
+            self.assertEqual(["edge router"], json.loads(store.connection.execute(
+                "SELECT aliases FROM systems WHERE id = 'sys-router'").fetchone()[0]))
+        self.assertEqual(self.ASSET, self.server_asset())
+
+    def test_an_upgraded_computer_fetches_from_the_start_once(self) -> None:
+        self.connect("a")
+        with self.on("a") as store:
+            self.remember(store, "The router is at 192.0.2.1.")
+            connected.sync_now(store)
+            self.assertFalse(sync.refetch_after_upgrade(store))   # connected under this version
+            store.connection.execute("DELETE FROM meta WHERE key = ?", (sync.FETCHED_SCHEMA_KEY,))
+            store.connection.commit()
+            self.assertTrue(sync.refetch_after_upgrade(store))
+            self.assertEqual("0", store.get_meta(sync.CURSOR_KEY))
+            self.assertFalse(sync.refetch_after_upgrade(store))
+
+    @contextmanager
+    def older_server(self):
+        """The server as a version without the asset columns: it neither shares nor returns them."""
+
+        def strip(value):
+            if isinstance(value, dict):
+                return {key: strip(item) for key, item in value.items() if key not in ("asset", "asset_from")}
+            if isinstance(value, list):   # also its list of the columns it shares
+                return [strip(item) for item in value if item not in ("asset", "asset_from")]
+            return value
+
+        hello, changes, push = RemoteClient.hello, RemoteClient.changes, RemoteClient.push
+        with mock.patch.object(RemoteClient, "hello", lambda client: strip(hello(client))),                 mock.patch.object(RemoteClient, "changes", lambda client, *a, **k: strip(changes(client, *a, **k))),                 mock.patch.object(RemoteClient, "push", lambda client, operations: strip(push(client, operations))):
+            yield
+
+    def test_an_asset_sent_while_the_server_was_older_survives_a_newer_edit_elsewhere(self) -> None:
+        self.connect("a")
+        self.connect("b")
+        with self.older_server():
+            with self.on("a") as store:
+                self.add_system(store)
+                connected.sync_now(store)
+            with self.on("b") as store:
+                connected.sync_now(store)
+                with store.transaction():
+                    store.set_system_aliases("sys-router", aliases=["edge router"], now="2026-10-02T12:00:00Z")
+                connected.sync_now(store)
+        self.assertEqual("", self.server_asset())   # the older server never had it
+        with self.on("a") as store:   # the server is updated: the asset goes up, the newer aliases come down
+            connected.sync_now(store)
+            row = store.connection.execute("SELECT asset, aliases FROM systems WHERE id = 'sys-router'").fetchone()
+            self.assertEqual((self.ASSET, ["edge router"]), (row[0], json.loads(row[1])))
+            self.assertEqual([], sync.pending_operations(store))
+        self.assertEqual(self.ASSET, self.server_asset())
+        with self.on("b") as store:
+            connected.sync_now(store)
+            self.assertEqual(self.ASSET, store.connection.execute(
+                "SELECT asset FROM systems WHERE id = 'sys-router'").fetchone()[0])
+
+    def test_rows_sent_to_an_older_server_go_again_when_it_shares_the_new_columns(self) -> None:
+        self.connect("a")
+        with self.on("a") as store:
+            self.add_system(store)
+            connected.sync_now(store)
+            self.assertEqual([], [item for item in sync.pending_operations(store) if item["table"] == "systems"])
+            hello = connected.client_for(connected.load(), None).hello()["columns"]
+            older = {**hello, "systems": [column for column in hello["systems"] if not column.startswith("asset")]}
+            store.connection.execute("DELETE FROM meta WHERE key = ?", (sync.SERVER_COLUMNS_KEY,))
+            store.connection.commit()
+            self.assertEqual(0, sync.resend_for_new_server_columns(store, older))   # first seen: nothing to do
+            self.assertEqual(0, sync.resend_for_new_server_columns(store, older))
+            self.assertEqual(1, sync.resend_for_new_server_columns(store, hello))   # the server was updated
+            self.assertEqual(["sys-router"], [item["key"] for item in sync.pending_operations(store)
+                                              if item["table"] == "systems"])
+            connected.sync_now(store)
+            self.assertEqual([], sync.pending_operations(store))
+        self.assertEqual(self.ASSET, self.server_asset())
+
+
 if __name__ == "__main__":
     unittest.main()

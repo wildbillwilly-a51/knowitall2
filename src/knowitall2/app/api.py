@@ -29,7 +29,7 @@ from ..learning.state import LearnerState, RunLock, load_settings
 from ..memory import KINDS, Memory, MemoryInputError, fts_query
 from ..paths import data_home, database_path
 from ..store import Store
-from . import library
+from . import assets, library
 
 APP_AGENT = "app"
 KEPT_OUTCOMES = ("saved", "updated", "saved with a question")
@@ -981,6 +981,28 @@ def knowledge(query, body, match) -> dict[str, Any]:
     return found
 
 
+_inventory_cache = _Versioned(120)
+
+
+def inventory_home(query, body, match) -> dict[str, Any]:
+    """The Inventory: every asset as a row, or with ``search``, the assets that match and what matched."""
+
+    with open_store() as store:
+        if _one(query, "search") is not None:
+            return assets.search(store, " ".join((_one(query, "search") or "").split())[:200])
+        return _inventory_cache.get(store, lambda: assets.home(store))
+
+
+def inventory_record(query, body, match) -> dict[str, Any]:
+    """One asset's record; the shared read projection for the computer and server dashboards."""
+
+    with open_store() as store:
+        found = assets.record(store, match.group("id"), _elsewhere(store))
+    if found is None:
+        raise NotFound("That system is not known.")
+    return found
+
+
 def _elsewhere(store: Store, *, records: list[dict[str, Any]] | None = None) -> dict[str, list[dict[str, Any]]]:
     """``catalog.named_elsewhere``, read once for the systems the user opens one after another."""
 
@@ -1377,6 +1399,8 @@ ROUTES: list[tuple[str, str, Any]] = [
     ("POST", r"/api/learning/run", learning_run),
     ("GET", r"/api/questions", questions),
     ("POST", r"/api/questions/(?P<id>[A-Za-z0-9_-]{1,40})/answer", answer_question),
+    ("GET", r"/api/inventory", inventory_home),
+    ("GET", r"/api/inventory/(?P<id>(?:sys|obs)-[0-9a-f]{12})", inventory_record),
     ("GET", r"/api/knowledge", knowledge),
     ("GET", r"/api/knowledge/(?P<id>sys-[0-9a-f]{12})", knowledge_system),
     ("POST", r"/api/knowledge/(?P<id>sys-[0-9a-f]{12})/tell", knowledge_tell),

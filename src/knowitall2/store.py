@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import platform
+import re
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -17,7 +19,7 @@ from typing import Any, Iterator, Sequence
 from .identity import ProjectIdentity
 from .secrets import find_secrets, redact
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 # The tag of a memory a question is checking (``memory.DISPUTED_TAG``); closing the question takes it off.
 DISPUTED = "disputed"
 
@@ -29,6 +31,24 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
         "ALTER TABLE records ADD COLUMN last_used_at TEXT",
     ),
     3: ("ALTER TABLE records ADD COLUMN source_computer TEXT",),
+    # The Inventory's asset record for each system (docs/inventory-design.md), and the memories it was filled from.
+    4: (
+        "ALTER TABLE systems ADD COLUMN asset TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE systems ADD COLUMN asset_from TEXT",
+        # What linked sources (LibreNMS, vCenter) report, polled without a model (docs/sources-design.md).
+        """CREATE TABLE IF NOT EXISTS observations (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    name TEXT NOT NULL,
+    system_id TEXT,
+    data TEXT NOT NULL,
+    changed_at TEXT NOT NULL,
+    seen_at TEXT,
+    gone_at TEXT
+)""",
+        "CREATE INDEX IF NOT EXISTS observations_by_system ON observations (system_id)",
+    ),
 }
 
 _SCHEMA = """
@@ -154,8 +174,22 @@ CREATE TABLE IF NOT EXISTS systems (
     gaps TEXT NOT NULL DEFAULT '[]',
     profiled TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    asset TEXT NOT NULL DEFAULT '',
+    asset_from TEXT
 );
+CREATE TABLE IF NOT EXISTS observations (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    name TEXT NOT NULL,
+    system_id TEXT,
+    data TEXT NOT NULL,
+    changed_at TEXT NOT NULL,
+    seen_at TEXT,
+    gone_at TEXT
+);
+CREATE INDEX IF NOT EXISTS observations_by_system ON observations (system_id);
 CREATE TABLE IF NOT EXISTS record_notes (
     record_id TEXT PRIMARY KEY,
     headline TEXT NOT NULL,
@@ -316,14 +350,18 @@ def _synced(name: str, key: str, columns: str, *, quiet: str = "", stamp: str, j
 SYNCED_TABLES: dict[str, SyncedTable] = {table.name: table for table in (
     _synced("projects", "id", "id, name, remote, created_at, last_seen_at", quiet="created_at, last_seen_at",
             stamp="last_seen_at"),
-    _synced("systems", "id", "id, name, area, kind, aliases, summary, gaps, profiled, created_at, updated_at",
-            stamp="updated_at", json_columns="aliases, gaps", prose="name, aliases, summary, gaps"),
+    _synced("systems", "id", "id, name, area, kind, aliases, summary, gaps, profiled, created_at, updated_at, "
+            "asset, asset_from",
+            stamp="updated_at", json_columns="aliases, gaps", prose="name, aliases, summary, gaps, asset"),
     _synced("records", "id", "id, kind, text, subjects, tags, scope, project_id, status, verification, "
             "source_kind, source_agent, source_session, content_hash, created_at, updated_at, confirmed_at, "
             "superseded_by, retired_reason, recall_count, last_used_at, source_computer",
             quiet="recall_count, last_used_at",
             stamp="updated_at", json_columns="subjects, tags", content="text, subjects, tags",
             prose="retired_reason", parents="project_id>projects"),
+    # What a linked source reports about one of its devices (``sources``); the time it was last seen is local.
+    _synced("observations", "id", "id, source, origin, name, system_id, data, changed_at, seen_at, gone_at",
+            quiet="seen_at", stamp="changed_at", prose="name, data", parents="system_id>systems"),
     _synced("record_notes", "record_id", "record_id, headline, system_id, facet, written_by, written_at",
             stamp="written_at", prose="headline", parents="record_id>records, system_id>systems"),
     _synced("questions", "id", "id, kind, prompt, record_ids, options, status, created_at, answered_at, answer",
@@ -966,25 +1004,67 @@ class Store:
 
         try:
             if self.path is not None:
-                version = self._connection.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
-                backup_path = self.path.with_name(f"{self.path.stem}.schema{version}-backup{self.path.suffix}")
-                target = sqlite3.connect(str(backup_path))
-                try:
-                    self._connection.backup(target)
-                finally:
-                    target.close()
+                version = int(self._connection.execute(
+                    "SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0])
+                if version < SCHEMA_VERSION:
+                    self._keep_before_upgrade(version)
             with self.transaction():
                 version = int(self._connection.execute(
                     "SELECT value FROM meta WHERE key = 'schema_version'",
                 ).fetchone()["value"])
                 for target in range(version + 1, SCHEMA_VERSION + 1):
                     for statement in _MIGRATIONS.get(target, ()):
+                        # A table this database did not have yet was just created with every current column.
+                        added = re.fullmatch(r"ALTER TABLE (\w+) ADD COLUMN (\w+) .*", statement)
+                        if added and added.group(2) in {row[1] for row in self._connection.execute(
+                                f"PRAGMA table_info({added.group(1)})")}:
+                            continue
                         self._connection.execute(statement)
                 self._connection.execute(
                     "UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(SCHEMA_VERSION),),
                 )
         except sqlite3.Error as exc:
             raise StoreError(f"cannot upgrade the memory store: {exc}", reason=error_reason(exc)) from exc
+
+    def _keep_before_upgrade(self, version: int) -> None:
+        """Copy the database beside itself as ``<name>.schema<version>-backup``, so the upgrade can be undone.
+
+        Several processes may open an older database together, and one may finish upgrading while another
+        copies: the copy is made under its own name and kept only if it still holds ``version``, and a backup
+        of that version already kept is never replaced.
+        """
+
+        assert self.path is not None
+        backup_path = self.path.with_name(f"{self.path.stem}.schema{version}-backup{self.path.suffix}")
+        if backup_path.exists():
+            # An earlier attempt kept one, and the older version may have written since: a fresh copy is kept
+            # beside it, never over it.
+            stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
+            backup_path = backup_path.with_name(f"{self.path.stem}.schema{version}-backup-{stamp}{self.path.suffix}")
+            if backup_path.exists():
+                return
+        temporary = backup_path.with_name(f"{backup_path.name}.{os.getpid()}-{time.monotonic_ns()}.tmp")
+        try:
+            target = sqlite3.connect(str(temporary))
+            try:
+                self._connection.backup(target)
+                copied = target.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
+            finally:
+                target.close()
+            if int(copied) != version:
+                return   # another process upgraded it meanwhile: this is not a copy of the older version
+            try:
+                if os.name == "nt":
+                    os.rename(temporary, backup_path)   # refuses to replace an existing file
+                else:
+                    os.link(temporary, backup_path)     # likewise
+            except FileExistsError:
+                pass
+        finally:
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
@@ -1488,6 +1568,53 @@ class Store:
         self._connection.execute(
             "UPDATE systems SET summary = ?, gaps = ?, profiled = ?, updated_at = ? WHERE id = ?",
             (scrub(summary), json.dumps(scrub(list(gaps))), profiled, now, system_id),
+        )
+
+    def set_system_asset(self, system_id: str, *, asset: str, asset_from: str, now: str) -> None:
+        """Store a system's Inventory record (JSON text, already checked) and the memories it was filled from."""
+
+        self._connection.execute(
+            "UPDATE systems SET asset = ?, asset_from = ?, updated_at = ? WHERE id = ?",
+            (asset, asset_from, now, system_id),
+        )
+
+    def observations(self, *, origin: str | None = None) -> list[dict[str, Any]]:
+        """What linked sources report, each device's latest snapshot, with ``data`` read from its JSON."""
+
+        query = "SELECT * FROM observations" + (" WHERE origin = ?" if origin else "") + " ORDER BY name COLLATE NOCASE"
+        return [_observation_dict(row) for row in self._connection.execute(query, (origin,) if origin else ())]
+
+    def observation(self, observation_id: str) -> dict[str, Any] | None:
+        row = self._connection.execute("SELECT * FROM observations WHERE id = ?", (observation_id,)).fetchone()
+        return _observation_dict(row) if row else None
+
+    def put_observation(self, *, observation_id: str, source: str, origin: str, name: str, system_id: str | None,
+                        data: str, changed_at: str, seen_at: str) -> None:
+        """Add or replace a device's snapshot (the caller writes only when something in it changed)."""
+
+        self._connection.execute(
+            "INSERT INTO observations (id, source, origin, name, system_id, data, changed_at, seen_at, gone_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL) ON CONFLICT (id) DO UPDATE SET source = excluded.source, "
+            "origin = excluded.origin, name = excluded.name, system_id = excluded.system_id, data = excluded.data, "
+            "changed_at = excluded.changed_at, seen_at = excluded.seen_at, gone_at = NULL",
+            (observation_id, source, origin, scrub(name), system_id, data, changed_at, seen_at),
+        )
+
+    def set_observation_seen(self, observation_id: str, *, seen_at: str) -> None:
+        """When a source last reported a device unchanged: kept here only, so polling does not flood sync."""
+
+        self._connection.execute("UPDATE observations SET seen_at = ? WHERE id = ?", (seen_at, observation_id))
+
+    def set_observation_gone(self, observation_id: str, *, gone_at: str) -> None:
+        self._connection.execute(
+            "UPDATE observations SET gone_at = ?, changed_at = ? WHERE id = ? AND gone_at IS NULL",
+            (gone_at, gone_at, observation_id))
+
+    def set_system_asset_from(self, system_id: str, *, asset_from: str, now: str) -> None:
+        """Mark a system's record as current for this state of its memories, leaving the record as it is."""
+
+        self._connection.execute(
+            "UPDATE systems SET asset_from = ?, updated_at = ? WHERE id = ?", (asset_from, now, system_id),
         )
 
     def set_system_profiled(self, system_id: str, *, profiled: str, now: str) -> None:
@@ -2375,8 +2502,24 @@ _BROWSE_ORDERS = {
 }
 
 
+def _observation_dict(row: sqlite3.Row) -> dict[str, Any]:
+    found = dict(row)
+    try:
+        data = json.loads(found["data"])
+    except ValueError:
+        data = {}
+    found["data"] = data if isinstance(data, dict) else {}
+    return found
+
+
 def _system_dict(row: sqlite3.Row) -> dict[str, Any]:
-    return {**dict(row), "aliases": json.loads(row["aliases"]), "gaps": json.loads(row["gaps"])}
+    found = {**dict(row), "aliases": json.loads(row["aliases"]), "gaps": json.loads(row["gaps"])}
+    try:
+        asset = json.loads(found.get("asset") or "null")
+    except ValueError:
+        asset = None
+    found["asset"] = asset if isinstance(asset, dict) else None
+    return found
 
 
 def _record_dict(row: sqlite3.Row) -> dict[str, Any]:

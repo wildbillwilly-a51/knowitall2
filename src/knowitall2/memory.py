@@ -674,6 +674,7 @@ class Memory:
         found = [row.id for row in [*records, *partial, *(row for _, _, row in ways)]]
         self._log_usage("recall", project, cleaned, found)
         text = _format_recall(cleaned, records, project, partial=partial, unknown=unknown, ways=ways)
+        text += self._observed(cleaned)
         if not records:
             if partial:
                 text += "\nRetry with two to four keywords for the specific procedure or capability."
@@ -686,6 +687,21 @@ class Memory:
         # An optional request is offered for what the search itself found, as before the added section.
         offers = self._task_lines(project_id=None, record_ids=[row.id for row in [*records, *partial]])
         return text + ("\n" + "\n".join(offers) if offers else "")
+
+    def _observed(self, query: str) -> str:
+        """What linked sources (LibreNMS) report now about the devices a search names, polled without a model."""
+
+        try:
+            from . import sources
+
+            named = [system["id"] for system in _named_systems(query, self.store.systems_list())]
+            rows = sources.named(self.store, query, named)
+        except Exception:   # a reading of linked sources never stops a recall
+            return ""
+        if not rows:
+            return ""
+        return ("\nWhat linked sources report about it (KnowItAll2 polls them; current as of the date shown):\n"
+                + "\n".join("- " + sources.summary_line(row) for row in rows))
 
     def _ways_in(self, query: str, *, shown: set[str], project_id: str | None, scope: str,
                  now: datetime) -> list[tuple[str, str, RecordRow]]:

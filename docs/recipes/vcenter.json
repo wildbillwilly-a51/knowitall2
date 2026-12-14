@@ -1,0 +1,38 @@
+{
+  "recipe": 1,
+  "label": "vCenter",
+  "interval_minutes": 60,
+  "deadline_minutes": 10,
+  "requests": [
+    {"name": "vms", "path": "/api/vcenter/vm", "format": "json", "items": "$"},
+    {"name": "guest", "for_each": "vms", "single": true, "path": "/api/vcenter/vm/{vm}/guest/identity",
+     "format": "json", "items": "$", "missing_ok": [404, 503]},
+    {"name": "hosts", "path": "/api/vcenter/host", "format": "json", "items": "$"},
+    {"name": "host_vms", "for_each": "hosts", "path": "/api/vcenter/vm", "params": {"hosts": "{host}"},
+     "format": "json", "items": "$"},
+    {"name": "datastores", "path": "/api/vcenter/datastore", "format": "json", "items": "$"},
+    {"name": "networks", "path": "/api/vcenter/network", "format": "json", "items": "$"}
+  ],
+  "records": [
+    {"set": "vms", "from": "vms", "kind": "server", "key": "{vm}", "name": "{name}",
+     "match": {"names": ["{name}", "{guest.host_name}"], "addresses": ["{guest.ip_address}"]},
+     "fields": {"type": "Virtual machine", "hostname": "{guest.host_name}", "ip": "{guest.ip_address}",
+                "os": "{guest.full_name.default_message}", "cpu": "{cpu_count} vCPU",
+                "memory": "{memory_size_MiB} MiB",
+                "status": "{power_state|map:POWERED_ON=Powered on,POWERED_OFF=Powered off,SUSPENDED=Suspended}"},
+     "details": {"vCenter id": "{vm}", "Guest OS family": "{guest.family|lower}"}},
+    {"set": "hosts", "from": "hosts", "kind": "server", "key": "{host}", "name": "{name}",
+     "match": {"names": ["{name}"]},
+     "fields": {"type": "VMware ESXi host", "hostname": "{name}",
+                "status": "{connection_state|map:CONNECTED=Connected,DISCONNECTED=Disconnected,NOT_RESPONDING=Not responding}"},
+     "details": {"Power": "{power_state|map:POWERED_ON=On,POWERED_OFF=Off,STANDBY=Standby}", "Virtual machines": "{#host_vms}"},
+     "tables": [{"title": "Virtual machines", "from": "host_vms",
+                 "columns": {"Name": "{name}",
+                             "Power": "{power_state|map:POWERED_ON=On,POWERED_OFF=Off,SUSPENDED=Suspended}",
+                             "vCPU": "{cpu_count}", "Memory (MiB)": "{memory_size_MiB}"}}]},
+    {"set": "datastores", "from": "datastores", "kind": "other", "key": "{datastore}", "name": "{name}",
+     "fields": {"type": "Datastore ({type})", "storage": "{capacity|bytes}"}},
+    {"set": "networks", "from": "networks", "kind": "network", "key": "{network}", "name": "{name}",
+     "fields": {"type": "{type|map:STANDARD_PORTGROUP=Standard port group,DISTRIBUTED_PORTGROUP=Distributed port group,OPAQUE_NETWORK=Opaque network,*=Network}"}}
+  ]
+}

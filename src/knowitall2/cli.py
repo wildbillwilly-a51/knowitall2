@@ -220,11 +220,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="write a tool rule for each quirk lessons from several chats share, so an agent gets it after the "
              "commands it is about; at most CALLS model calls (default 20), each for six groups of lessons",
     )
+    cataloguing.add_argument(
+        "--inventory", type=int, nargs="?", const=10, metavar="CALLS",
+        help="fill the Inventory's asset records for systems whose memories changed; at most CALLS model calls "
+             "(default 10), one for each record",
+    )
 
     finding = commands.add_parser(
         "find-out", help="have an agent look up a system's missing parts in its project folder now (read-only)",
     )
     finding.add_argument("system", help="the system's id, such as sys-1a2b3c4d5e6f")
+
+    from .sources.command import add_parser as add_source_parser
+
+    add_source_parser(commands)
 
     app = commands.add_parser("app", help="open the KnowItAll2 app in a browser tab (it keeps running in the background)")
     app.add_argument("--no-window", action="store_true", help="only print the address to open in a browser")
@@ -318,6 +327,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_server_command(arguments)
     if arguments.command == "app":
         return _run_app(arguments)
+    if arguments.command == "source":
+        from .sources.command import run as run_source
+
+        return run_source(arguments)
     if arguments.command == "update":
         from . import update
 

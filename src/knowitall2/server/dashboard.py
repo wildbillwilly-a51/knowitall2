@@ -196,6 +196,8 @@ ROUTES: list[tuple[str, Callable[..., Any]]] = [
     (r"/dashboard/api/memories", _app_route(api.memories)),
     (r"/dashboard/api/memories/(?P<id>[A-Za-z0-9_.:-]{1,64})", _app_route(api.memory_detail)),
     (r"/dashboard/api/projects", _app_route(api.projects)),
+    (r"/dashboard/api/inventory", _app_route(api.inventory_home)),
+    (r"/dashboard/api/inventory/(?P<id>(?:sys|obs)-[0-9a-f]{12})", _app_route(api.inventory_record)),
     (r"/dashboard/api/knowledge", _app_route(api.knowledge)),
     (r"/dashboard/api/knowledge/(?P<id>sys-[0-9a-f]{12})", _system),
 ]

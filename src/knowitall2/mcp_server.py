@@ -335,6 +335,60 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "sources",
+        "title": "Linked sources",
+        "description": (
+            "Link an outside system that knows the infrastructure or the work (a monitoring server, vCenter, a "
+            "firewall manager, a configuration backup server, GitLab, NetBox…), so KnowItAll2 polls it on a "
+            "schedule by itself and keeps what it reports as knowledge, shown in the Inventory and in recall. Only "
+            "when the user asks to link or discover such a system. No code is needed: type 'http' reads any HTTP "
+            "API with a recipe you write as data; type 'librenms' has a built-in plan. Steps: action 'add' with "
+            "type, url and, for http, auth (how it signs in; use a read-only account); it pins a self-signed "
+            "certificate, so tell the user its fingerprint. The credential is set outside this tool, in a "
+            "terminal, never in chat: the user types it with `knowitall2 source credential <id>`, or it is read at "
+            "each use from their password manager with `knowitall2 source credential <id> [--username <account>] "
+            "--command <a program that prints it>` (such as `bw get password <item id>` or `op read "
+            "op://Vault/Item/field`) or from `--env <variable>`; with a shell you may run the --command form "
+            "yourself, as it never shows the value. Prefer a dedicated read-only account: an API token that does "
+            "not expire where the system has one; otherwise an account whose password does not expire (with "
+            "--username for basic or vcenter sign-in). Then 'discover' (for "
+            "http, the recipe guide and Inventory fields); 'probe' a path to see its structure (show lists paths "
+            "to sample); write a recipe and 'test' it (nothing is stored); 'link' with the plan or recipe, which "
+            "polls once and saves it only if that poll succeeds. 'list', 'poll' and 'remove' manage links. Every "
+            "read is a GET."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "add", "discover", "probe", "test", "link", "poll",
+                                                      "remove"]},
+                "type": {"type": "string", "description": "For add: 'http' (any HTTP API, with a recipe) or "
+                                                          "'librenms'."},
+                "url": {"type": "string", "description": "For add: its address, such as https://nms.example.net "
+                                                         "(a base path is allowed)."},
+                "name": {"type": "string", "description": "For add: a short name for the link (optional)."},
+                "auth": {"type": "object", "description": (
+                    "For add with type http: how it signs in: {\"type\": \"none\"}, {\"type\": \"header\", "
+                    "\"name\": \"PRIVATE-TOKEN\", \"prefix\": \"\"}, {\"type\": \"bearer\"}, {\"type\": "
+                    "\"basic\"} (credential typed as user:password), {\"type\": \"query\", \"name\": \"key\"}, "
+                    "or {\"type\": \"vcenter\"} (a session from user:password). Adding the same url again changes "
+                    "it.")},
+                "id": {"type": "string", "description": "The link's id (src-...) for the other actions."},
+                "path": {"type": "string", "description": "For probe: a path such as /api/v1/devices."},
+                "params": {"type": "object", "description": "For probe: query parameters."},
+                "format": {"type": "string", "enum": ["json", "xml", "text"], "description": "For probe."},
+                "items": {"type": "string", "description": "For probe: the path of the listed items (for show)."},
+                "show": {"type": "array", "items": {"type": "string"},
+                         "description": "For probe: paths in each item to show up to 5 sample values of."},
+                "plan": {"type": "object", "description": "For test and link: the recipe (http) or plan."},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        # 'remove' unlinks a source and deletes its credential.
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True},
+    },
+    {
         "name": "learn",
         "title": "Learn from this session now",
         "description": (
@@ -626,6 +680,56 @@ def _learn(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
     return request_now(cwd=cwd, agent=memory.agent, reason=reason)
 
 
+def _sources(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
+    from . import sources
+    from .sources.http import SourceError
+
+    action = _required_string(arguments, "action")
+    try:
+        if action == "list":
+            return sources.describe_links(full=False)
+        if action == "add":
+            item = sources.add(_required_string(arguments, "type"), _required_string(arguments, "url"),
+                               _optional_string(arguments, "name") or "", arguments.get("auth"), agent=True)
+            pinned = (f" Its certificate is self-signed and is now pinned: SHA-256 {item['fingerprint']}. Ask the "
+                      "user to confirm this matches the server." if item["fingerprint"] else "")
+            signs_in = sources.connector(item["type"]).needs_credential(item)
+            credential = (f" Next, its read-only credential is set in a terminal: `knowitall2 source credential "
+                          f"{item['id']}` (typed by the user), or with --command or --env to read it from their "
+                          "password manager or an environment variable at each use; you never see the value."
+                          if signs_in and sources.credentials.spec(item) is None else "")
+            return f"Added {item['name']} as {item['id']}.{pinned}{credential} Then use action 'discover'."
+        link_id = _required_string(arguments, "id")
+        if action == "discover":
+            return json.dumps(sources.discover(memory.store, link_id), indent=1, ensure_ascii=False)
+        if action == "probe":
+            params = arguments.get("params") or {}
+            show = arguments.get("show") or []
+            if not isinstance(params, dict) or not isinstance(show, list):
+                raise MemoryInputError("'params' must be an object and 'show' a list of paths.")
+            return json.dumps(sources.probe(link_id, _required_string(arguments, "path"), params=params,
+                                            form=_optional_string(arguments, "format") or "json", show=show,
+                                            items=_optional_string(arguments, "items") or "$"),
+                              indent=1, ensure_ascii=False)
+        if action == "test":
+            return json.dumps(sources.test(link_id, arguments.get("plan")), indent=1, ensure_ascii=False)
+        if action == "link":
+            # A first poll may take longer than a tool call may last, so the app's loop runs it.
+            sources.queue_plan(link_id, arguments.get("plan"))
+            return ("The plan is checked and queued. The KnowItAll2 app polls it within a minute and saves it only "
+                    "if that poll succeeds; use action 'list' to see the result (it names records not matched to "
+                    "known systems in the Inventory).")
+        if action == "poll":
+            sources.request_poll(link_id)
+            return "Queued: the KnowItAll2 app polls it within a minute; action 'list' shows the result."
+        if action == "remove":
+            gone = sources.remove(memory.store, link_id)
+            return f"Unlinked {link_id}; {gone} devices it reported are marked gone, and its credential was deleted."
+    except SourceError as exc:
+        raise MemoryInputError(str(exc)) from None
+    raise MemoryInputError("'action' must be list, add, discover, probe, test, link, poll or remove.")
+
+
 _HANDLERS: dict[str, Callable[[Memory, dict[str, Any], Path], str]] = {
     "briefing": _briefing,
     "recall": _recall,
@@ -636,6 +740,7 @@ _HANDLERS: dict[str, Callable[[Memory, dict[str, Any], Path], str]] = {
     "answer": _answer,
     "settle": _settle,
     "learn": _learn,
+    "sources": _sources,
 }
 
 

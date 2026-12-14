@@ -52,6 +52,8 @@ WINDOW_HEADER = "X-KnowItAll2-Window"
 # While the app runs, a connected computer tells the server what it is doing this often (``device``).
 REPORT_SECONDS = 5 * 60
 REPORT_DELAY_SECONDS = 30
+SOURCES_DELAY_SECONDS = 60
+SOURCES_CHECK_SECONDS = 60
 # What a browser may say about where a request came from: this page itself, or the user typing the address.
 OWN_SITE = {"same-origin", "none"}
 MAX_BODY_BYTES = 64 * 1024
@@ -124,8 +126,39 @@ class AppServer(ThreadingHTTPServer):
         except Exception as exc:  # never let the server's view stop the app
             journal.problem("app", f"the server's live view of this computer stopped: {exc}")
 
+    def _sources_loop(self) -> None:
+        """Poll the outside systems linked on this computer when each is due (docs/sources-design.md)."""
+
+        if self._stopping.wait(SOURCES_DELAY_SECONDS):
+            return
+        failing: set[str] = set()
+        while True:
+            try:
+                from .. import sources
+                from ..paths import database_path
+                from ..store import Store
+
+                if sources.due():
+                    store = Store.open(database_path())
+                    try:
+                        for report in sources.poll_due(store):
+                            # A source that cannot be read is a problem once, not every interval.
+                            if report.error and report.link not in failing:
+                                journal.problem("sources", f"could not read {report.link}: {report.error}")
+                                failing.add(report.link)
+                            elif not report.error:
+                                failing.discard(report.link)
+                    finally:
+                        store.close()
+            except Exception as exc:  # never let polling stop the app
+                journal.problem("sources", f"polling linked sources stopped: {exc.__class__.__name__}: {exc}")
+            if self._stopping.wait(SOURCES_CHECK_SECONDS):
+                return
+
     def serve(self) -> None:
         threading.Thread(target=self._report_loop, daemon=True, name="knowitall2-report").start()
+        if self.relay:   # the app a person runs; a test's server polls nothing
+            threading.Thread(target=self._sources_loop, daemon=True, name="knowitall2-sources").start()
         if self.relay:
             threading.Thread(target=self._relay_loop, daemon=True, name="knowitall2-relay").start()
         try:

@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.17.0 (2026-12-14)
+
+- **An Inventory of your devices, servers, services and products.** A new
+  Inventory page lists every asset in a sortable table (type, IP address, OS,
+  where it runs, last update), with tabs by kind and a search that finds any
+  name, address, OS, serial or installed program and shows which field matched.
+- **A record for each asset, like an RMM's device view.** Panels for identity,
+  network, system, hardware and product, and tables for installed software and
+  ports, access methods (with Copy), recent changes and notes. Each value shows
+  when it was true, the value it replaced, and the memories it came from.
+- **Filled in as agents work.** The learner fills a few records a day
+  (`inventory_calls_per_day`, 6 by default) and refreshes a record when its
+  memories change. `knowitall2 catalog --inventory` fills more on request.
+- **Linked sources: knowledge without a model.** Ask an agent to link any
+  system with an HTTP API: a monitoring server, vCenter, a firewall manager, a
+  configuration backup server, GitLab, NetBox. The agent looks at it, writes a
+  recipe (data, not code) saying what to read and how it becomes records, tests
+  it and links it; from then on KnowItAll2 polls it on its own (every 30
+  minutes by default). Devices, servers, networks, projects and more appear in
+  the Inventory with their site, fields, tables and what changed, and agents'
+  searches mention them. Only GET requests are sent, configuration text is
+  reduced to facts, and anything that looks like a secret is dropped; link with
+  a read-only account. A poll that does not finish changes nothing. LibreNMS
+  has a built-in plan. `knowitall2 source` manages links.
+- **Credentials stay in your password manager.** Each link's read-only
+  credential is typed once (`knowitall2 source credential <id>`, kept in a file
+  only you can read), or read at every poll from any password manager or
+  secret store whose command prints it (`--command bw get password <item id>`,
+  `op read op://…`, `pass show …`, a PowerShell `Get-Secret`…), or from an
+  environment variable (`--env`). Nothing is copied, so a rotated credential
+  is picked up by the next poll. Only you set this, from a terminal; agents see
+  where a credential comes from, never its value, and cannot change how a link
+  with a credential signs in.
+- **An example recipe for vCenter** (`docs/recipes/vcenter.json`): virtual
+  machines with their guest name, address and OS, hosts with their VMs,
+  datastores and networks. A follow-up request may now list the statuses that
+  mean "nothing for this item" (`missing_ok: [404, 503]`), since vCenter
+  answers 503 for a powered-off VM's guest. The linked-sources guide
+  (`docs/sources-design.md`) is now part of the release.
+- The memory database moves to schema 4 (new columns and a new synced table).
+  Update the server before the computers. Computers still on 0.16 keep
+  working with an updated server; once updated, a computer fetches everything
+  from the server again once, so nothing its older version skipped is missed,
+  and an Inventory record that is still empty on one copy never replaces a
+  filled one on another. The copy kept before the upgrade is always of the
+  older version, even when several programs open the database at once.
+- The Inventory shows only what an active memory still supports, and an
+  access command or web address only while a memory gives it word for word.
+
 ## 0.16.2 (2026-12-12)
 
 - **Correct a specific phrase using direct evidence.** Look up the memory by

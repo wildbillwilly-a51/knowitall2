@@ -12,7 +12,7 @@ from knowitall2 import connected, sync
 from knowitall2.remote import HistoryChanged, HistoryLost, RemoteClient, RemoteError
 from knowitall2 import server
 from knowitall2.server import exchange
-from knowitall2.store import Store
+from knowitall2.store import SCHEMA_VERSION, Store
 
 
 class RestoreHistoryTests(fixtures.TwoComputers):
@@ -873,7 +873,7 @@ class HistoryStorageTests(unittest.TestCase):
             sync.set_tracking(store, True)
             store.connection.execute("INSERT INTO changes(tbl,key,op) VALUES('records','old','upsert')")
             # A computer's store: the same schema version as before, and no tokens.
-            self.assertEqual(store.get_meta("schema_version"), "3")
+            self.assertEqual(store.get_meta("schema_version"), str(SCHEMA_VERSION))
             self.assertNotIn("token", {row[1] for row in store.connection.execute("PRAGMA table_info(changes)")})
             self.assertIsNone(sync.history_witness(store))
             store.close()

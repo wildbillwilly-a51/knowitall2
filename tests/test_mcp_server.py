@@ -50,7 +50,7 @@ class McpServerTests(unittest.TestCase):
     def test_lists_the_tools_with_schemas(self) -> None:
         tools = self.request("tools/list")["result"]["tools"]
         self.assertEqual(
-            {"briefing", "recall", "remember", "correct", "forget", "questions", "answer", "settle", "learn"},
+            {"briefing", "recall", "remember", "correct", "forget", "questions", "answer", "settle", "learn", "sources"},
             {tool["name"] for tool in tools},
         )
         self.assertTrue(all(tool["inputSchema"]["type"] == "object" for tool in tools))

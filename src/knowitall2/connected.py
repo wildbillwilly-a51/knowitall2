@@ -541,6 +541,10 @@ def sync_now(store: Store, *, agent: str | None = None, remote: RemoteClient | N
                             sync.send_everything_again(store, forget_before=_days_ago(30))
                             report.resent = True
                         sync.keep_epoch(store, hello)
+                        # Mixed versions: what an older version here skipped is fetched again, and what went to an
+                        # older server without its new columns is sent again.
+                        sync.refetch_after_upgrade(store)
+                        sync.resend_for_new_server_columns(store, columns)
                         for _ in range(ROUNDS):
                             report.received += pull(store, remote)
                             sent, refused = push(store, remote, columns)
@@ -837,6 +841,10 @@ def connect(
         store.connection.execute("DELETE FROM meta WHERE key = ?", (sync.SOURCE_KEY,))
         store.connection.execute("DELETE FROM meta WHERE key = ?", (sync.EPOCH_KEY,))
         store.set_meta(sync.CURSOR_KEY, "0")
+        # Fetched from the start under this version: nothing skipped to fetch again after it.
+        from .store import SCHEMA_VERSION
+        store.set_meta(sync.FETCHED_SCHEMA_KEY, str(SCHEMA_VERSION))
+        store.connection.execute("DELETE FROM meta WHERE key = ?", (sync.SERVER_COLUMNS_KEY,))
         store.connection.execute("DELETE FROM meta WHERE key = ?", (sync.HISTORY_KEY,))
         store.connection.execute("DELETE FROM sync_replay")
         last_use = store.connection.execute("SELECT COALESCE(MAX(seq), 0) FROM usage").fetchone()[0]

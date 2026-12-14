@@ -93,6 +93,11 @@ class MigrationTests(unittest.TestCase):
                 "DROP TRIGGER changes_records_delete; DELETE FROM meta WHERE key = 'changes.triggers';"
                 "ALTER TABLE records DROP COLUMN recall_count; ALTER TABLE records DROP COLUMN last_used_at;"
                 "ALTER TABLE records DROP COLUMN source_computer;"
+                "DROP TRIGGER changes_systems_insert; DROP TRIGGER changes_systems_update; "
+                "DROP TRIGGER changes_systems_delete;"
+                "ALTER TABLE systems DROP COLUMN asset; ALTER TABLE systems DROP COLUMN asset_from;"
+                "DROP TRIGGER changes_observations_insert; DROP TRIGGER changes_observations_update; "
+                "DROP TRIGGER changes_observations_delete; DROP TABLE observations;"
                 "DROP TABLE usage; UPDATE meta SET value = '1' WHERE key = 'schema_version';"
             )
             raw.close()
@@ -111,6 +116,25 @@ class MigrationTests(unittest.TestCase):
                 self.assertEqual(1, store.stats()["active"])
                 store.log_usage(at="2026-09-28T00:00:00Z", operation="recall", agent="cli", project_id=None,
                                 query="kept", record_ids=[])
+            finally:
+                store.close()
+
+    def test_an_upgrade_backup_is_only_ever_a_copy_of_the_older_version(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "knowitall2.db"
+            store = Store.open(path)
+            try:
+                # Another process finished the upgrade first: this copy would be of the new version, so none is
+                # kept under the older version's name.
+                store._keep_before_upgrade(SCHEMA_VERSION - 1)
+                self.assertFalse(path.with_name(f"knowitall2.schema{SCHEMA_VERSION - 1}-backup.db").exists())
+                kept = path.with_name(f"knowitall2.schema{SCHEMA_VERSION}-backup.db")
+                kept.write_bytes(b"an earlier copy")
+                store._keep_before_upgrade(SCHEMA_VERSION)   # never replaced: a fresh copy goes beside it
+                self.assertEqual(b"an earlier copy", kept.read_bytes())
+                [fresh] = Path(temporary).glob(f"knowitall2.schema{SCHEMA_VERSION}-backup-*.db")
+                self.assertGreater(fresh.stat().st_size, len(b"an earlier copy"))
+                self.assertEqual([], list(Path(temporary).glob("*.tmp")))
             finally:
                 store.close()
 

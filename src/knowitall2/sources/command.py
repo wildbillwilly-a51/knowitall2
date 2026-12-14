@@ -1,0 +1,166 @@
+"""``knowitall2 source``: link outside systems and poll them, by hand or for an agent's instructions."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import sys
+from pathlib import Path
+
+from ..paths import database_path
+from ..store import Store, StoreError
+from . import (add, check_credential, connector, describe_links, describe_report, discover, link, links, poll_one,
+               probe, remove, set_credential, set_credential_source, set_plan, test)
+from .http import SourceError
+
+
+def add_parser(commands: argparse._SubParsersAction) -> None:
+    source = commands.add_parser(
+        "source", help="link an outside system (any HTTP API, or LibreNMS), so KnowItAll2 polls it and knows what "
+                       "it reports")
+    actions = source.add_subparsers(dest="source_action", required=True)
+    actions.add_parser("list", help="the linked sources and their last poll")
+    adding = actions.add_parser("add", help="register a source and pin its certificate")
+    adding.add_argument("type", help="http (any HTTP API, read with a recipe) or librenms")
+    adding.add_argument("url", help="its address, such as https://nms.example.net")
+    adding.add_argument("--name", default="", help="a short name for it")
+    adding.add_argument("--auth", default=None,
+                        help='for http, how it signs in, as JSON: {"type": "header", "name": "PRIVATE-TOKEN"}, '
+                             '"bearer", "basic", {"type": "query", "name": "key"}, "vcenter" or "none"')
+    credential_options = actions.add_parser(
+        "credential", help="set the source's read-only credential: typed (not shown), or read at each use from your "
+                           "password manager or an environment variable",
+        description="Without options, type the credential; it is kept in a file only you can read. With --command, "
+                    "KnowItAll2 runs that program at each use and reads the credential from what it prints (one "
+                    "line), so it stays in your password manager: for example --command bw get password <item id>, "
+                    "or --command op read op://Vault/Item/credential. With --env, it reads an environment variable. "
+                    "For basic or vcenter sign-in, add --username before --command or --env.")
+    credential_options.add_argument("id", help="the link's id, such as src-1a2b3c4d")
+    credential_options.add_argument("--username", default=None,
+                                    help="for basic or vcenter sign-in: the account; the command or variable then "
+                                         "gives its password")
+    where = credential_options.add_mutually_exclusive_group()
+    where.add_argument("--command", dest="credential_command", nargs=argparse.REMAINDER, default=None,
+                       metavar="PROGRAM ARGS",
+                       help="a program and its arguments that print the credential (put this option last)")
+    where.add_argument("--env", default=None, metavar="NAME", help="an environment variable holding it")
+    where.add_argument("--check", action="store_true", help="get the credential now, as a poll would, and say "
+                                                           "whether it worked (never the value)")
+    scan = actions.add_parser("discover", help="show what the source offers, or how to write its recipe")
+    scan.add_argument("id")
+    looking = actions.add_parser("probe", help="show what one path of a web API answers (structure and types)")
+    looking.add_argument("id")
+    looking.add_argument("path")
+    looking.add_argument("--format", default="json", choices=("json", "xml", "text"))
+    looking.add_argument("--param", action="append", default=[], help="name=value, repeatable")
+    looking.add_argument("--items", default="$", help="the path of the listed items, for --show")
+    looking.add_argument("--show", action="append", default=[], help="a path to show sample values of, repeatable")
+    trying = actions.add_parser("test", help="run a recipe on a few items without storing anything")
+    trying.add_argument("id")
+    trying.add_argument("--plan", required=True, help="a JSON file with the recipe, or the recipe itself as JSON")
+    linking = actions.add_parser("link", help="save a plan or recipe after polling once with it")
+    linking.add_argument("id")
+    plan = linking.add_mutually_exclusive_group(required=True)
+    plan.add_argument("--plan", help="a JSON file with the plan, or the plan itself as JSON")
+    plan.add_argument("--suggested", action="store_true", help="use the connector's suggested plan")
+    polling = actions.add_parser("poll", help="poll a linked source now (all of them without an id)")
+    polling.add_argument("id", nargs="?")
+    removing = actions.add_parser("remove", help="unlink a source and delete its credential")
+    removing.add_argument("id")
+
+
+def _json(value: str, what: str = "plan") -> object:
+    path = Path(value)
+    try:
+        text = path.read_text(encoding="utf-8") if path.is_file() else value
+        return json.loads(text)
+    except (OSError, ValueError) as exc:
+        raise SourceError(f"The {what} is not readable JSON: {exc.__class__.__name__}.") from None
+
+
+def _auth(value: str | None) -> object:
+    if value is None:
+        return None
+    return _json(value, "auth") if value.lstrip().startswith(("{", '"')) else value
+
+
+def _credential(arguments: argparse.Namespace) -> int:
+    from . import credentials
+
+    item = link(arguments.id)
+    if arguments.check:
+        print(f"Got a credential for {item['name']}; it was not shown. It is {check_credential(arguments.id)}.")
+        return 0
+    if arguments.credential_command is not None or arguments.env is not None:
+        if arguments.credential_command is not None and not arguments.credential_command:
+            raise SourceError("Give the program and its arguments after --command.")
+        command = arguments.credential_command
+        source = ({"from": "command", "argv": command} if command is not None
+                  else {"from": "env", "name": arguments.env})
+        if arguments.username:
+            source["username"] = arguments.username
+        item = set_credential_source(arguments.id, source, check=True)
+        if source["from"] == "env":
+            print(f"The credential for {item['name']} is now {credentials.describe(item)}. The KnowItAll2 app "
+                  "must see this variable: set it where the app starts, then restart the app.")
+        else:
+            print(f"Got a credential for {item['name']} (not shown); it is now {credentials.describe(item)}.")
+        return 0
+    if arguments.username:
+        raise SourceError("--username goes with --command or --env; typed, the credential is user:password.")
+    print(f"Type the read-only credential for {item['name']} (an API token, or user:password for basic "
+          "or vcenter sign-in). It is not shown, and it is kept only in a file on this computer.")
+    secret = getpass.getpass("Credential: ")
+    set_credential(arguments.id, secret)
+    print("Saved.")
+    return 0
+
+
+def run(arguments: argparse.Namespace) -> int:
+    action = arguments.source_action
+    try:
+        if action == "list":
+            print(describe_links())
+            return 0
+        if action == "add":
+            item = add(arguments.type, arguments.url, arguments.name, _auth(arguments.auth))
+            print(f"Added {item['name']} as {item['id']}.")
+            if item["fingerprint"]:
+                print(f"Its certificate is self-signed; it is pinned as SHA-256 {item['fingerprint']}.")
+            if connector(item["type"]).needs_credential(item):
+                print(f"Next: knowitall2 source credential {item['id']}")
+            return 0
+        if action == "credential":
+            return _credential(arguments)
+        if action == "probe":
+            params = dict(part.split("=", 1) for part in arguments.param if "=" in part)
+            print(json.dumps(probe(arguments.id, arguments.path, params=params, form=arguments.format,
+                                   show=arguments.show, items=arguments.items), indent=1, ensure_ascii=False))
+            return 0
+        if action == "test":
+            print(json.dumps(test(arguments.id, _json(arguments.plan)), indent=1, ensure_ascii=False))
+            return 0
+        store = Store.open(database_path())
+        try:
+            if action == "discover":
+                print(json.dumps(discover(store, arguments.id), indent=1, ensure_ascii=False))
+            elif action == "link":
+                item = link(arguments.id)
+                plan = connector(item["type"]).suggested_plan() if arguments.suggested else _json(arguments.plan)
+                print(describe_report(set_plan(store, arguments.id, plan), linked=True))
+            elif action == "poll":
+                targets = [link(arguments.id)] if arguments.id else [item for item in links() if item.get("plan")]
+                if not targets:
+                    print("No linked source has a plan yet.")
+                for item in targets:
+                    print(describe_report(poll_one(store, item)))
+            elif action == "remove":
+                gone = remove(store, arguments.id)
+                print(f"Unlinked {arguments.id}; {gone} records it reported are marked gone.")
+        finally:
+            store.close()
+        return 0
+    except (SourceError, StoreError) as exc:
+        print(f"knowitall2: {exc}", file=sys.stderr)
+        return 1

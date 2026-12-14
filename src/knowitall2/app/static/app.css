@@ -660,3 +660,51 @@ a.computer-card:hover, a.computer-card:focus-visible { border-color: var(--pad-b
 
 /* One computer's app, seen from the server */
 .computer-back { margin: 0 0 6px; font-size: 13px; }
+
+/* Inventory: asset records shown like an RMM's device view (docs/inventory-design.md). */
+.table-wrap { overflow-x: auto; }
+.asset-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.asset-table th { text-align: left; font-weight: 600; color: var(--muted); padding: 6px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+.asset-table th a { color: inherit; }
+.asset-table td { padding: 7px 10px; border-bottom: 1px solid color-mix(in srgb, var(--border) 45%, transparent); vertical-align: top; overflow-wrap: anywhere; }
+.asset-table tbody tr:hover { background: color-mix(in srgb, var(--accent) 6%, transparent); }
+.asset-table td:first-child { min-width: 180px; }
+.asset-table td:first-child > a { font-weight: 600; }
+.asset-table .clamp { -webkit-line-clamp: 1; max-width: 46ch; }
+.asset-table.compact td { padding: 5px 10px; }
+.asset-table .nowrap { white-space: nowrap; width: 1%; }
+.inventory-tabs { display: flex; flex-wrap: wrap; gap: 4px; }
+.inventory-tabs .tab { padding: 5px 12px; border-radius: var(--radius); color: var(--muted); }
+.inventory-tabs .tab[aria-current="page"] { background: var(--accent-soft); color: var(--accent-text); }
+.inventory-site { display: inline-flex; align-items: center; gap: 8px; margin: 8px 0; color: var(--muted); }
+.inventory-site select { max-width: 100%; }
+.asset-page .page-head h1 .chip { font-size: 12px; vertical-align: middle; margin-left: 6px; }
+.asset-page .lede { font-size: 15px; color: var(--muted); max-width: 80ch; margin: 4px 0; }
+.asset-actions { align-self: flex-start; }
+.asset-panels { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 14px; align-items: start; }
+.asset-panel h2, .asset-relations h2 { font-size: 13px; color: var(--muted); margin: 0 0 8px; }
+.asset-panel dl { margin: 0; display: grid; gap: 7px; }
+.asset-panel dl > div { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 10px; }
+.asset-panel dt { color: var(--faint); font-size: 12.5px; }
+.asset-panel dd { margin: 0; overflow-wrap: anywhere; }
+.asset-section .card-head { margin-bottom: 6px; }
+.asset-section h2 { font-size: 15px; margin: 0; }
+.asset-relations { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 14px; }
+.asset-relations:empty { display: none; }
+.asset-command { display: flex; gap: 8px; align-items: flex-start; }
+.asset-command code { flex: 1; white-space: pre-wrap; overflow-wrap: anywhere; }
+.asset-notes { margin: 0; padding-left: 20px; display: grid; gap: 5px; }
+.source-mark { font-size: 10.5px; margin-left: 2px; }
+.source-mark a { color: var(--faint); }
+.asset-sources { border-top: 1px solid var(--border); padding-top: 10px; font-size: 13px; }
+.asset-sources summary { cursor: pointer; color: var(--muted); }
+.asset-sources ol { margin: 10px 0 0; padding-left: 26px; display: grid; gap: 4px; }
+.asset-page .flash { outline: 2px solid var(--accent); outline-offset: 3px; }
+.status-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; vertical-align: 0; }
+.status-dot.up { background: var(--ok); box-shadow: 0 0 6px color-mix(in srgb, var(--ok) 60%, transparent); }
+.status-dot.down { background: var(--bad); box-shadow: 0 0 6px color-mix(in srgb, var(--bad) 60%, transparent); }
+.monitored-facts { margin: 0 0 8px; display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 6px 18px; }
+.monitored-facts > div { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 10px; }
+.monitored-facts dt { color: var(--faint); font-size: 12.5px; }
+.monitored-facts dd { margin: 0; overflow-wrap: anywhere; }
+.monitored-title { font-size: 13px; color: var(--muted); margin: 14px 0 6px; }

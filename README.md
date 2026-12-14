@@ -5,7 +5,7 @@ learn about your projects, systems, and preferences, learns more as you work,
 and gives Codex, Claude Code, and other MCP-capable agents the right context
 when they need it, without you having to manage it.
 
-> **Status:** pre-release, version 0.16.2. Source-available: free to install
+> **Status:** pre-release, version 0.17.0. Source-available: free to install
 > and use on your own computers; see [`NOTICE`](NOTICE). Testers: start with [`docs/testing.md`](docs/testing.md).
 
 ## Installing
@@ -29,7 +29,7 @@ KnowItAll2 keeps working when the server is down.
 ## What works today
 
 - A local memory store with full-text search.
-- An MCP server (`knowitall2 serve`) with eight tools:
+- An MCP server (`knowitall2 serve`) with ten tools:
   - `briefing`: the user's rules, the project's key points, and a table of
     contents: the headlines of everything else known for the project and the
     systems it uses, by system (current-state notes left out);
@@ -37,6 +37,8 @@ KnowItAll2 keeps working when the server is down.
     of the search a memory covers (rare words count more), with partial
     matches marked as such;
   - `remember`: save one durable fact, procedure, decision, lesson, or rule;
+  - `correct`: change the wrong words of a memory, keeping the rest and its
+    history;
   - `forget`: retire a memory that is wrong or no longer true (for something
     the user stated, KnowItAll2 asks the user instead);
   - `questions` and `answer`: the rare questions only the user can settle,
@@ -45,7 +47,9 @@ KnowItAll2 keeps working when the server is down.
     look-only check of which of two memories is right, or something missing
     to find out;
   - `learn`: ask KnowItAll2 to learn from the current session now, such as
-    when a task is finished.
+    when a task is finished;
+  - `sources`: link an outside system so KnowItAll2 polls it (see Linked
+    sources below).
 - A `knowitall2` command with the same operations, plus `stats`, which reports
   memory activity and retrieval counts, and `move`, which files memories
   under the project they are about.
@@ -72,6 +76,11 @@ KnowItAll2 keeps working when the server is down.
     that work with the system later.
     Each memory shows as a plain one-line summary, with the exact wording
     on request; filters by system, confirm, correct, forget, restore.
+  - Inventory: an RMM-style list of every device, server, service and
+    piece of software, with a record for each (identity, network, system,
+    hardware, software and ports, how to reach it, recent changes), filled
+    from the memories and from linked sources, each value with when it was
+    true and where it came from.
   - Questions: only what is still unclear or is the user's to decide, in
     plain words, with a "Not sure" choice.
   - Learning: what it just learned (and what it is learning right now), each
@@ -84,6 +93,15 @@ KnowItAll2 keeps working when the server is down.
   summary and is filed under the system it is about; each system gets a
   plain summary and a list of what is missing. `knowitall2 catalog` runs it
   by hand (`--dry-run` shows what it would do).
+- Linked sources: ask an agent to link a system that already knows your
+  infrastructure or work (a monitoring server, vCenter, a firewall manager, a
+  configuration backup server, GitLab, NetBox). The agent writes a recipe,
+  data rather than code, saying what to read; KnowItAll2 then polls the
+  system on its own, with read-only GET requests and no model, and keeps
+  what it reports in the Inventory and in searches. Each credential is typed
+  once or read at every poll from your password manager or an environment
+  variable, set only by you in a terminal; agents never see it. See
+  `docs/sources-design.md` and the example in `docs/recipes/`.
 - What you say is context, not law. How you want something done, said in
   a chat, is kept as a preference with the work it was about; said again in
   three chats, it is a lasting preference that briefings show. A rule only

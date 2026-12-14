@@ -70,6 +70,8 @@ class LearnerSettings:
     maintenance_reserve_calls_per_week: int = 0
     catalog_calls_per_day: int = 2
     command_calls_per_day: int = 2
+    # Filling the Inventory's asset records (``assets``): one system a call, again only when its memories change.
+    inventory_calls_per_day: int = 6
     # Learning on the engine that did the work (``engines``; plan step 2, 2026-11-13), on by default: no engine may
     # be a requirement, and each learns in its own right (the user, 2026-11-15). ``backend``/``model`` stay the primary
     # engine (upkeep, documents, finding out); either engine takes over when the other cannot run.
@@ -92,12 +94,12 @@ STRICT_SETTINGS = ("route_by_source", "claude_model", "codex_model", "codex_effo
 # background work has its own daily allowance, which no other can use up: the daily limit is background
 # learning's, and work and the user's own calls wait for none (the user, 2026-09-30; upkeep made no call for 13
 # days while work used the limit, and background learning none on busy days, 2026-10-13).
-UPKEEP_ORIGINS = ("maintenance", "catalog", "commands")
+UPKEEP_ORIGINS = ("maintenance", "catalog", "commands", "inventory")
 
 
 def upkeep_allowance(settings: LearnerSettings, origin: str) -> int:
     return {"maintenance": settings.maintenance_calls_per_day, "catalog": settings.catalog_calls_per_day,
-            "commands": settings.command_calls_per_day}[origin]
+            "commands": settings.command_calls_per_day, "inventory": settings.inventory_calls_per_day}[origin]
 
 
 def maintenance_reserve_left(settings: LearnerSettings, state: LearnerState, now: datetime) -> int:

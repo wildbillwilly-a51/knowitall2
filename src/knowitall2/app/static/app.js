@@ -351,7 +351,7 @@ function currentRoute() {
 
 // What a page looks like while its data loads: its frame at once, never the page that was there before.
 function skeleton(view) {
-  const titles = { home: 'Home', knowledge: 'What it knows', memories: 'What it knows', questions: 'Questions', learning: 'Learning', activity: 'Activity', computers: 'Computers' };
+  const titles = { home: 'Home', inventory: 'Inventory', knowledge: 'What it knows', memories: 'What it knows', questions: 'Questions', learning: 'Learning', activity: 'Activity', computers: 'Computers' };
   return html`<div class="page" aria-busy="true">
     <header class="page-head"><div><h1>${titles[view] || ''}</h1><p class="muted">Loading…</p></div></header>
     <div class="skeleton" aria-hidden="true"><i></i><i></i><i class="short"></i><i></i><i class="short"></i></div>
@@ -2728,9 +2728,272 @@ function activityHead(group, run, memory) {
     </nav>`;
 }
 
+/* ---------- Inventory: an asset record for each device, server, service and product ---------- */
+
+// The owner's decision (2026-12-12): the source of truth for the homelab, shown like an RMM or monitoring
+// tool's device view: fixed fields in panels and tables, each value dated and backed by the memories it came
+// from. What it knows still shows the memories themselves.
+
+const INVENTORY_COLUMNS = [
+  ['status', 'Status'], ['name', 'Name'], ['type', 'Type'], ['ip', 'IP address'], ['os', 'OS or version'], ['runs_on', 'Runs on'], ['filled_at', 'Updated'],
+];
+
+function inventoryUrl(id, back) {
+  return '#/inventory/' + encodeURIComponent(id) + (back ? '?' + new URLSearchParams({ back }) : '');
+}
+
+function shortDay(day) {
+  if (!day) return '';
+  const date = new Date(day.length === 10 ? day + 'T00:00:00Z' : day);
+  if (Number.isNaN(date.getTime())) return day;
+  const year = date.getUTCFullYear() === new Date().getFullYear() ? '' : ` ${date.getUTCFullYear()}`;
+  return `${MONTHS[date.getUTCMonth()]} ${date.getUTCDate()}${year}`;
+}
+
+function ipSortKey(value) {
+  const found = /^(\d+)\.(\d+)\.(\d+)\.(\d+)/.exec(value || '');
+  return found ? found.slice(1).map((part) => part.padStart(3, '0')).join('.') : '~' + (value || '');
+}
+
+function sortRows(rows, key, descending) {
+  const value = (row) => key === 'ip' ? ipSortKey(row.ip) : String(row[key] || (key === 'filled_at' ? '' : '~')).toLowerCase();
+  const sorted = [...rows].sort((a, b) => value(a) < value(b) ? -1 : value(a) > value(b) ? 1 : a.name.localeCompare(b.name));
+  return descending ? sorted.reverse() : sorted;
+}
+
+// Names of other assets, as links: longest first, and never inside a path or a longer name.
+function linkAssets(text, links) {
+  if (!links || !links.length || !text) return text;
+  const ordered = [...links].sort((a, b) => b.text.length - a.text.length);
+  const escaped = ordered.map((item) => item.text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const pattern = new RegExp(String.raw`(?<![\w./\\-])(` + escaped.join('|') + String.raw`)(?![\w-]|[./\\]\w)`, 'gi');
+  const byName = new Map(ordered.map((item) => [item.text.toLowerCase(), item]));
+  const pieces = [];
+  let last = 0;
+  for (const found of text.matchAll(pattern)) {
+    const target = byName.get(found[0].toLowerCase());
+    if (!target) continue;
+    pieces.push(text.slice(last, found.index), html`<a href="${inventoryUrl(target.id)}">${found[0]}</a>`);
+    last = found.index + found[0].length;
+  }
+  pieces.push(text.slice(last));
+  return pieces;
+}
+
+function sourceMarks(numbers) {
+  if (!numbers || !numbers.length) return '';
+  return html`<sup class="source-mark">${numbers.map((n, i) => html`${i ? ',' : ''}<a href="#source-${n}" data-source="${n}" aria-label="Source ${n}">${n}</a>`)}</sup>`;
+}
+
+function inventoryTable(rows, params, back, { matched = false } = {}) {
+  // A Site column once a linked source reports sites (a work network has many).
+  const sites = rows.some((row) => row.site);
+  const columns = sites ? [...INVENTORY_COLUMNS.slice(0, 2), ['site', 'Site'], ...INVENTORY_COLUMNS.slice(2)] : INVENTORY_COLUMNS;
+  const sort = params.get('sort') || 'name';
+  const descending = params.get('dir') === 'desc';
+  const sorted = matched && !params.get('sort') ? rows : sortRows(rows, sort, descending);
+  const header = ([key, label]) => {
+    const next = new URLSearchParams(params);
+    next.set('sort', key);
+    if (sort === key && !descending) next.set('dir', 'desc'); else next.delete('dir');
+    const mark = sort === key ? (descending ? ' ↓' : ' ↑') : '';
+    return html`<th scope="col" aria-sort="${sort === key ? (descending ? 'descending' : 'ascending') : 'none'}"><a href="#/inventory?${next}">${label}${mark}</a></th>`;
+  };
+  return html`<div class="table-wrap"><table class="asset-table">
+    <thead><tr>${columns.map(header)}${matched ? html`<th scope="col">Matched</th>` : ''}</tr></thead>
+    <tbody>${sorted.map((row) => html`<tr>
+      <td class="nowrap">${statusDot(row.status)}</td>
+      <td><a href="${inventoryUrl(row.id, back)}">${row.name}</a>${row.summary ? html`<div class="faint small clamp">${row.summary}</div>` : ''}</td>
+      ${sites ? html`<td class="small">${row.site}</td>` : ''}
+      <td>${row.type || html`<span class="faint">${row.kind}</span>`}</td>
+      <td class="mono">${row.ip}</td>
+      <td>${row.os}</td>
+      <td>${row.runs_on}</td>
+      <td class="small nowrap">${row.filled_at ? shortDay(row.filled_at) : html`<span class="faint">not filled yet</span>`}</td>
+      ${matched ? html`<td class="small">${row.matched ? html`<span class="faint">${row.matched.label}:</span> ${row.matched.value}` : html`<span class="faint">Name</span>`}</td>` : ''}
+    </tr>`)}</tbody>
+  </table></div>`;
+}
+
+async function inventoryList(params, token) {
+  const search = params.get('search');
+  const data = search ? await load(token, '/api/inventory?' + new URLSearchParams({ search }))
+    : await load(token, '/api/inventory');
+  const tab = params.get('tab') || 'all';
+  const site = params.get('site') || '';
+  const inSite = (row) => !site || row.site === site;
+  const rows = search ? data.rows : data.rows.filter((row) => (tab === 'all' || row.shelf === tab) && inSite(row));
+  const back = '#/inventory' + (params.toString() ? '?' + params : '');
+  const tabLink = (key, title, count) => {
+    const next = new URLSearchParams();
+    if (key !== 'all') next.set('tab', key);
+    if (site) next.set('site', site);
+    return html`<a class="tab" href="#/inventory${next.toString() ? '?' + next : ''}" ${!search && tab === key ? raw('aria-current="page"') : ''}>${title} <span class="faint">${number(count)}</span></a>`;
+  };
+  const siteCount = (key) => data.rows.filter((row) => (key === 'all' || row.shelf === key) && inSite(row)).length;
+  const sitePicker = !search && data.sites && data.sites.length ? html`<label class="inventory-site small">Site
+      <select id="inventory-site"><option value="">All sites</option>${data.sites.map((item) => html`<option value="${item.name}" ${item.name === site ? raw('selected') : ''}>${item.name} (${number(item.count)})</option>`)}</select></label>` : '';
+  setMain(html`<div class="page inventory">
+    ${pageHead('Inventory', 'Every device, server, service and product your agents have worked with, and what is known about each one.', { status: false })}
+    <form class="search-row" id="inventory-search" role="search">
+      <label class="sr-only" for="inventory-query">Search the Inventory</label>
+      <input class="search" id="inventory-query" type="search" autocomplete="off" value="${search || ''}"
+        placeholder="Search by name, IP, OS, software, serial…">
+      <button class="btn primary" type="submit">Search</button>
+      ${search ? html`<a class="btn" href="#/inventory">Clear</a>` : ''}
+    </form>
+    ${search ? html`<p class="muted">${plural(rows.length, 'asset')} match “${search}”.</p>`
+      : html`<nav class="tabs inventory-tabs" aria-label="Kinds of assets">${tabLink('all', 'All', siteCount('all'))}${data.shelves.map((shelf) => tabLink(shelf.id, shelf.title, site ? siteCount(shelf.id) : shelf.count))}</nav>${sitePicker}`}
+    ${rows.length ? inventoryTable(rows, params, back, { matched: Boolean(search) })
+      : html`<p class="muted">${search ? 'Nothing matches. Try fewer words, or part of a name or address.' : 'Nothing here yet.'}</p>`}
+    ${search ? '' : html`<p class="faint small">${number(data.filled)} of ${plural(data.rows.length, 'record')} filled in. KnowItAll2 fills a few more each day as agents work, and refreshes a record when what it knows about it changes. The memories themselves are in <a href="#/knowledge">What it knows</a>.</p>`}
+  </div>`, token);
+  const picker = document.getElementById('inventory-site');
+  if (picker) {
+    picker.addEventListener('change', () => {
+      const next = new URLSearchParams();
+      if (tab !== 'all') next.set('tab', tab);
+      if (picker.value) next.set('site', picker.value);
+      location.hash = '#/inventory' + (next.toString() ? '?' + next : '');
+    });
+  }
+  document.getElementById('inventory-search').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const text = document.getElementById('inventory-query').value.trim();
+    location.hash = text ? '#/inventory?' + new URLSearchParams({ search: text }) : '#/inventory';
+  });
+}
+
+// Up or down, as a linked source last polled it; nothing when no source monitors it.
+function statusDot(status) {
+  if (!status) return html`<span class="faint" aria-label="Not monitored">–</span>`;
+  const up = /^up\b/i.test(status);
+  return html`<span class="status-dot ${up ? 'up' : 'down'}" title="${status}"></span><span class="small">${up ? 'Up' : 'Down'}</span>`;
+}
+
+function fieldValue(row, links) {
+  if (row.polled) return html`${linkAssets(row.value, links)}<div class="faint small">polled by ${row.polled}</div>`;
+  return html`${linkAssets(row.value, links)}${sourceMarks(row.sources)}
+    ${row.as_of || row.older ? html`<div class="faint small">${row.as_of ? `as of ${shortDay(row.as_of)}` : ''}${row.as_of && row.older ? ' · ' : ''}${row.older ? `was ${row.older}` : ''}</div>` : ''}`;
+}
+
+// What one linked source reports about the asset: its fields, details, tables (ports, neighbors…) and history.
+function monitoredSection(item, links) {
+  const facts = [...item.fields, ...item.details];
+  return html`<section class="card asset-section monitored" aria-labelledby="mon-${item.id}">
+    <div class="card-head"><h2 id="mon-${item.id}">Reported by ${item.source}</h2>
+      <span class="sub">${item.site ? `${item.site} · ` : ''}${item.origin && item.origin !== item.source ? `${item.origin} · ` : ''}${item.gone_at ? `no longer reported since ${shortDay(item.gone_at)}`
+        : html`polled ${item.seen_at ? timeTag(item.seen_at) : 'never'}, last change ${shortDay(item.changed_at)}`}</span></div>
+    ${facts.length ? html`<dl class="monitored-facts">${facts.map((row) => html`<div><dt>${row.label}</dt><dd>${linkAssets(row.value, links)}</dd></div>`)}</dl>` : ''}
+    ${item.tables.map((table) => html`<h3 class="monitored-title">${table.title} <span class="faint small">${number(table.rows.length)}${table.truncated ? '+' : ''}</span></h3>
+      <div class="table-wrap"><table class="asset-table compact">
+        <thead><tr>${table.columns.map((label) => html`<th scope="col">${label}</th>`)}</tr></thead>
+        <tbody>${table.rows.map((line) => html`<tr>${line.map((cell) => html`<td>${linkAssets(String(cell), links)}</td>`)}</tr>`)}</tbody>
+      </table></div>`)}
+    ${item.history.length ? html`<h3 class="monitored-title">What changed</h3><ul class="asset-notes">${item.history.map((line) => html`<li><span class="faint small">${shortDay(line.date)}</span> ${line.text}</li>`)}</ul>` : ''}
+  </section>`;
+}
+
+function assetPanel(panel, links) {
+  return html`<section class="card inner asset-panel" aria-labelledby="panel-${panel.id}">
+    <h2 id="panel-${panel.id}">${panel.title}</h2>
+    <dl>${panel.rows.map((row) => html`<div><dt>${row.label}</dt><dd>${fieldValue(row, links)}</dd></div>`)}</dl>
+  </section>`;
+}
+
+function assetTable(title, id, head, rows, cells) {
+  if (!rows.length) return '';
+  return html`<section class="card asset-section" aria-labelledby="table-${id}">
+    <div class="card-head"><h2 id="table-${id}">${title}</h2><span class="sub">${number(rows.length)}</span></div>
+    <div class="table-wrap"><table class="asset-table compact">
+      <thead><tr>${head.map((label) => html`<th scope="col">${label}</th>`)}</tr></thead>
+      <tbody>${rows.map((row) => html`<tr>${cells(row)}</tr>`)}</tbody>
+    </table></div>
+  </section>`;
+}
+
+function assetRelations(title, items) {
+  if (!items.length) return '';
+  return html`<section class="card inner"><h2>${title}</h2><ul class="plain-list">${items.map((item) => html`<li><a href="${inventoryUrl(item.id)}">${item.name}</a>${item.summary ? html` <span class="faint small">${item.summary}</span>` : ''}</li>`)}</ul></section>`;
+}
+
+async function inventoryRecord(id, params, token) {
+  const data = await load(token, '/api/inventory/' + encodeURIComponent(id));
+  const back = params.get('back');
+  const backLink = back && back.startsWith('#/inventory') ? [back, 'Back to the list'] : ['#/inventory', 'Inventory'];
+  const field = (key) => data.panels.flatMap((panel) => panel.rows).find((row) => row.key === key);
+  const polledIp = (data.monitored || []).flatMap((item) => item.fields).find((row) => row.key === 'ip');
+  const ip = field('ip') || polledIp;
+  const ssh = data.access.find((row) => /ssh/i.test(row.method) && /\bssh\b/i.test(row.detail));
+  const web = field('admin_url') || field('web_address');
+  const webUrl = web && /^https?:\/\/\S+$/.test(web.value) ? web.value : null;
+  setMain(html`<div class="page inventory asset-page">
+    <header class="page-head"><div>
+      <p class="back"><a href="${backLink[0]}">← ${backLink[1]}</a></p>
+      <h1>${data.name} <span class="chip">${field('type')?.value || data.shelf_title}</span>${data.site ? html` <span class="chip">${data.site}</span>` : ''}</h1>
+      ${data.summary ? html`<p class="lede">${data.summary}</p>` : ''}
+      ${data.aliases.length ? html`<p class="faint small">Also called ${listWords(data.aliases, 8)}</p>` : ''}
+    </div>
+    <div class="btn-row asset-actions">
+      ${ip ? html`<button type="button" class="btn small" data-copy="${ip.value.split(/[\s,(]/)[0]}">Copy IP</button>` : ''}
+      ${ssh ? html`<button type="button" class="btn small" data-copy="${ssh.detail}">Copy SSH</button>` : ''}
+      ${webUrl ? html`<a class="btn small" href="${webUrl}" target="_blank" rel="noopener noreferrer">Open web page</a>` : ''}
+    </div></header>
+    ${data.only_monitored ? html`<div class="notice info">Only ${data.source || 'a linked source'} knows this ${data.kind === 'device' || data.kind === 'server' ? `${data.kind} so far. When agents work with it, its record fills in, and it is matched by name or address.` : 'so far; KnowItAll2 polls it, and agents find it when they search.'}</div>`
+      : data.filled ? '' : html`<div class="notice">This record has not been filled in yet. It shows what KnowItAll2 can already tell from its names and memories; the rest is filled in the background.</div>`}
+    ${data.panels.length ? html`<div class="asset-panels">${data.panels.map((panel) => assetPanel(panel, data.links))}</div>` : ''}
+    ${(data.monitored || []).map((item) => monitoredSection(item, data.links))}
+    ${assetTable('Installed software and services', 'software', ['Name', 'Version', 'Ports', 'Notes'], data.software, (row) => html`
+      <td>${linkAssets(row.name, data.links)}${sourceMarks(row.sources)}</td><td>${row.version}</td><td class="mono">${row.port}</td><td class="small">${row.notes}</td>`)}
+    ${assetTable('Access', 'access', ['Method', 'How', 'Notes'], data.access, (row) => html`
+      <td>${row.method}</td><td><div class="asset-command"><code>${row.detail}</code><button type="button" class="btn small" data-copy="${row.detail}">Copy</button></div></td>
+      <td class="small">${row.notes}${sourceMarks(row.sources)}</td>`)}
+    <div class="asset-relations">
+      ${assetRelations('Runs here', data.hosts)}
+      ${assetRelations('Installed on', data.installed_on)}
+    </div>
+    ${assetTable('Recent changes', 'changes', ['Date', 'Change'], data.changes, (row) => html`
+      <td class="small nowrap">${shortDay(row.date)}</td><td>${linkAssets(row.text, data.links)}${sourceMarks(row.sources)}</td>`)}
+    ${data.facts.length ? html`<section class="card asset-section"><div class="card-head"><h2>Good to know</h2></div>
+      <ul class="asset-notes">${data.facts.map((row) => html`<li>${linkAssets(row.text, data.links)}${sourceMarks(row.sources)}</li>`)}</ul></section>` : ''}
+    ${data.sources.length ? html`<details class="asset-sources" id="asset-sources">
+      <summary>Sources (${plural(data.sources.length, 'memory', 'memories')})</summary>
+      <ol>${data.sources.map((note) => html`<li id="source-${note.n}" value="${note.n}">
+        <a href="#/memories/${note.id}">${note.text || note.id}</a>
+        <span class="faint small"> · ${note.date ? readDate(note.date) : ''}${note.verification === 'unverified' ? ' · not checked' : ''}${note.questioned ? ' · in question' : ''}${note.gone ? ' · since replaced' : ''}</span>
+      </li>`)}</ol></details>` : ''}
+    <p class="faint small">${data.filled_at ? `Filled in ${shortDay(data.filled_at)} from ${plural(data.memories, 'memory', 'memories')}.` : `${plural(data.memories, 'memory', 'memories')} so far.`}
+      <a href="#/knowledge/${encodeURIComponent(data.id)}">See them in What it knows</a></p>
+  </div>`, token);
+  wireAssetPage();
+}
+
+function wireAssetPage() {
+  main().querySelectorAll('[data-copy]').forEach((button) => button.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(button.dataset.copy);
+      toast('Copied.');
+    } catch {
+      toast('Copying is not allowed here; select the text instead.', true);
+    }
+  }));
+  // Sources are on the same page: scrolled to here, so the address (and the router) stay as they are.
+  main().querySelectorAll('[data-source]').forEach((link) => link.addEventListener('click', (event) => {
+    event.preventDefault();
+    document.getElementById('asset-sources')?.setAttribute('open', '');
+    const target = document.getElementById('source-' + link.dataset.source);
+    if (!target) return;
+    target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    target.classList.add('flash');
+    setTimeout(() => target.classList.remove('flash'), 1600);
+  }));
+}
+
+VIEWS.inventory = async (args, params, token) => (args[0] ? inventoryRecord(args[0], params, token) : inventoryList(params, token));
+
 /* ---------- The server: every computer, and the shared memory ---------- */
 
-const SERVER_VIEWS = ['home', 'computers', 'knowledge', 'memories'];
+const SERVER_VIEWS = ['home', 'computers', 'inventory', 'knowledge', 'memories'];
 
 function serverNav() {
   const list = document.querySelector('.nav');
@@ -2738,6 +3001,7 @@ function serverNav() {
   list.innerHTML = part(html`
     <li><a href="#/home" data-view="home">${svg('<path d="M3 11 12 4l9 7v9H3z"/>')}Home</a></li>
     <li><a href="#/computers" data-view="computers">${svg('<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>')}Computers</a></li>
+    <li><a href="#/inventory" data-view="inventory">${svg('<rect x="3" y="4" width="18" height="6" rx="1"/><rect x="3" y="14" width="18" height="6" rx="1"/><path d="M7 7h.01M7 17h.01"/>')}Inventory</a></li>
     <li><a href="#/knowledge" data-view="knowledge">${svg('<path d="M4 5h7v14H4zM13 5h7v14h-7z"/>')}What it knows</a></li>
     <li><a href="/">${svg('<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/>')}Server settings</a></li>`);
   document.querySelector('.brand span').textContent = 'KnowItAll2 server';
