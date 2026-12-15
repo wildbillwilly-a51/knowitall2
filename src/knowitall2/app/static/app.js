@@ -2868,11 +2868,14 @@ async function inventoryList(params, token) {
   });
 }
 
-// Up or down, as a linked source last polled it; nothing when no source monitors it.
+// Up or down, as a linked source last polled it; nothing when no source monitors it. A status the source did not
+// give, or one that is neither up nor down (Unknown, Suspended…), is shown as it is, never as Down.
 function statusDot(status) {
   if (!status) return html`<span class="faint" aria-label="Not monitored">–</span>`;
-  const up = /^up\b/i.test(status);
-  return html`<span class="status-dot ${up ? 'up' : 'down'}" title="${status}"></span><span class="small">${up ? 'Up' : 'Down'}</span>`;
+  const state = /^(up|powered on|connected)\b/i.test(status) ? 'up'
+    : /^(down|powered off|disconnected|not responding)\b/i.test(status) ? 'down' : 'unknown';
+  const word = /^up\b/i.test(status) ? 'Up' : /^down\b/i.test(status) ? 'Down' : status;
+  return html`<span class="status-dot ${state}" title="${status}"></span><span class="small">${word}</span>`;
 }
 
 function fieldValue(row, links) {

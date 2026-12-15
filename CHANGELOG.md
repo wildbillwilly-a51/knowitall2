@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.18.1 (2026-12-15)
+
+- **A LibreNMS answer that cannot be trusted no longer empties the
+  Inventory.** A device list that is missing, says something other than
+  "ok", disagrees with its own count, holds an entry that is not a device, or
+  names a device without an id or twice now fails the poll, so nothing
+  changes and the link shows the error. Before, such an answer could mark
+  every LibreNMS device gone.
+- **A missing status is unknown, not Up.** A device whose status LibreNMS
+  does not give, or gives in a form KnowItAll2 does not recognise, is shown
+  as Unknown. The Inventory shows a status that is neither up nor down (such
+  as Unknown or Suspended) as it is, in grey, instead of as Down, and shows
+  vCenter's "Powered on" and "Connected" in green.
+
 ## 0.18.0 (2026-12-14)
 
 - **A record for each project, in the Inventory.** Projects now have a page of

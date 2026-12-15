@@ -703,6 +703,7 @@ a.computer-card:hover, a.computer-card:focus-visible { border-color: var(--pad-b
 .status-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; vertical-align: 0; }
 .status-dot.up { background: var(--ok); box-shadow: 0 0 6px color-mix(in srgb, var(--ok) 60%, transparent); }
 .status-dot.down { background: var(--bad); box-shadow: 0 0 6px color-mix(in srgb, var(--bad) 60%, transparent); }
+.status-dot.unknown { background: var(--faint); }
 .monitored-facts { margin: 0 0 8px; display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 6px 18px; }
 .monitored-facts > div { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 10px; }
 .monitored-facts dt { color: var(--faint); font-size: 12.5px; }

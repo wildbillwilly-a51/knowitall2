@@ -42,6 +42,7 @@ def devices():
 class FakeLibreNMS:
     def __init__(self):
         self.devices = devices()
+        self.devices_answer = None   # a whole /devices answer to give instead, to test answers that cannot be trusted
         self.requests = []
         outer = self
 
@@ -57,7 +58,8 @@ class FakeLibreNMS:
                 path, query = parts.path, parse_qs(parts.query)
                 routes = {
                     "/api/v0/system": {"status": "ok", "system": [{"local_ver": "24.11.0"}]},
-                    "/api/v0/devices": {"status": "ok", "devices": outer.devices, "count": len(outer.devices)},
+                    "/api/v0/devices": outer.devices_answer if outer.devices_answer is not None else {
+                        "status": "ok", "devices": outer.devices, "count": len(outer.devices)},
                     "/api/v0/resources/links": {"status": "ok", "links": [
                         {"local_device_id": 2, "local_port_id": 21, "remote_device_id": 1, "remote_hostname": "vault-node",
                          "remote_port": "ens192", "protocol": "lldp", "remote_platform": "Linux"}]},
@@ -197,6 +199,77 @@ class SourceTests(unittest.TestCase):
         self.assertIn("Operating system: linux 6.8.0 → linux 6.11.0", vault["data"]["history"][0]["text"])
         self.assertIsNotNone(self.store.observation(rows["printer"]["id"])["gone_at"])
         self.assertTrue(all(method == "GET" for method, _ in self.fake.requests))
+
+    def test_a_device_list_it_cannot_trust_fails_the_poll_and_marks_nothing_gone(self):
+        item = self.linked()
+        sources.set_plan(self.store, item["id"], librenms.CONNECTOR.suggested_plan())
+        before = self.changes()
+        good = devices()
+        for answer, words in (
+            ({"status": "ok", "count": 0}, "device list was missing"),
+            ({"status": "ok", "devices": None}, "device list was missing"),
+            ({"status": "ok", "devices": {"1": good[0]}}, "device list was missing"),
+            ([good[0]], "device list was missing"),
+            ({"status": "error", "message": "Database gone", "devices": []}, "status 'error'"),
+            ({"status": None, "devices": []}, "status 'none'"),
+            ({"devices": []}, "status 'none'"),
+            ({"status": "ok", "count": 4, "devices": []}, "sent 4 devices but listed 0"),
+            ({"status": "ok", "count": "3", "devices": good[:3]}, "sent '3' devices"),
+            ({"status": "ok", "devices": [good[0], "core-sw"]}, "not a device"),
+            ({"status": "ok", "devices": [good[0], [good[1]]]}, "not a device"),
+            ({"status": "ok", "devices": [good[0], {k: v for k, v in good[1].items() if k != "device_id"}]},
+             "no device_id"),
+            ({"status": "ok", "devices": [good[0], {**good[1], "device_id": None}]}, "no device_id"),
+            ({"status": "ok", "devices": [good[0], {**good[1], "device_id": ""}]}, "no device_id"),
+            ({"status": "ok", "devices": [good[0], {**good[1], "device_id": True}]}, "no device_id"),
+            ({"status": "ok", "devices": [good[0], {**good[1], "device_id": 1}]}, "device_id 1 twice"),
+            ({"status": "ok", "devices": [good[0], {**good[1], "device_id": "1"}]}, "device_id 1 twice"),
+        ):
+            with self.subTest(answer=answer):
+                self.fake.devices_answer = answer
+                report = sources.poll_one(self.store, sources.link(item["id"]))
+                self.assertIn(words, report.error or "")
+                self.assertFalse(sources.status()[item["id"]]["ok"])
+                self.assertTrue(all(not row["gone_at"] for row in self.store.observations()))
+                self.assertEqual(before, self.changes())
+        # Discovery refuses the same answers.
+        self.fake.devices_answer = {"status": "ok"}
+        with self.assertRaises(SourceError):
+            sources.discover(self.store, item["id"])
+        # A complete answer with no devices is believed: LibreNMS monitors nothing now.
+        self.fake.devices_answer = {"status": "ok", "count": 0, "devices": []}
+        report = sources.poll_one(self.store, sources.link(item["id"]))
+        self.assertEqual((None, 3), (report.error, report.gone))
+
+    def test_a_missing_or_unrecognised_status_is_unknown_never_up(self):
+        cases = ((1, "Up"), ("1", "Up"), (True, "Up"), ("true", "Up"), (0, "Down (icmp)"), ("0", "Down (icmp)"),
+                 (False, "Down (icmp)"), (None, "Unknown"), ("", "Unknown"), (2, "Unknown"), ("up", "Unknown"))
+        for value, expected in cases:
+            with self.subTest(value=value):
+                self.assertEqual(expected, librenms._status({"status": value, "status_reason": "icmp"}))
+        self.assertEqual("Unknown", librenms._status({}))
+        self.assertEqual("Down", librenms._status({"status": 0}))
+        del self.fake.devices[0]["status"]
+        self.fake.devices[1]["status"] = "maintenance"
+        item = self.linked()
+        sources.set_plan(self.store, item["id"], librenms.CONNECTOR.suggested_plan())
+        rows = {row["name"]: row["data"]["fields"]["status"] for row in self.store.observations()}
+        self.assertEqual({"vault-node": "Unknown", "core-sw": "Unknown", "printer": "Down (icmp)"}, rows)
+
+    def test_a_device_keeps_its_record_whatever_its_id_looks_like(self):
+        # The id's text is the record's key as it was stored before: never trimmed, so it never changes.
+        self.assertEqual((" 1 ", "1", "1"), (librenms._key(" 1 "), librenms._key(1), librenms._key("1")))
+        self.assertEqual(sources.observation_id("src-x", "1"), sources.observation_id("src-x", librenms._key(1)))
+
+    def test_device_ids_given_as_text_still_meet_their_neighbors_services_and_alerts(self):
+        for device in self.fake.devices:
+            device["device_id"] = str(device["device_id"])
+        item = self.linked()
+        sources.set_plan(self.store, item["id"], librenms.CONNECTOR.suggested_plan())
+        rows = {row["name"]: row["data"]["tables"] for row in self.store.observations()}
+        self.assertEqual("vault-node", rows["core-sw"]["neighbors"]["rows"][0][1])
+        self.assertEqual([["http", "Vault UI", "OK"]], rows["vault-node"]["services"]["rows"])
+        self.assertEqual("Device Down", rows["printer"]["alerts"]["rows"][0][0])
 
     def test_a_poll_is_due_after_its_interval(self):
         item = self.linked()

@@ -82,6 +82,56 @@ def _list(data: Any, key: str) -> list[dict[str, Any]]:
     return out
 
 
+def _key(value: Any) -> str:
+    """A LibreNMS id as text, so ``5`` and ``"5"`` are the same device. Never trimmed: the text is the record's key,
+    and a key that changed would read as one device gone and another new."""
+
+    return str(value) if value is not None else ""
+
+
+def _devices(data: Any) -> list[dict[str, Any]]:
+    """The device list of a ``/devices`` answer, or an error: a poll marks every device it does not see as gone, so
+    an answer it cannot fully trust (no list, an entry that is not a device, a missing or repeated ``device_id``)
+    must fail the poll rather than read as "no devices"."""
+
+    if not isinstance(data, dict) or not isinstance(data.get("devices"), list):
+        raise SourceError("LibreNMS's device list was missing from its answer, so nothing was changed.")
+    # LibreNMS says "ok" with every answer it means; anything else (an error, null, nothing) is not a device list.
+    status = data.get("status")
+    if not isinstance(status, str) or status.strip().casefold() != "ok":
+        raise SourceError(f"LibreNMS answered with status {_text(status, 40) or 'none'!r} for its device list, so "
+                          "nothing was changed.")
+    # Its count is the length of the list it sent; one that disagrees means the list is not whole.
+    count = data.get("count")
+    if count is not None and (isinstance(count, bool) or not isinstance(count, int) or count != len(data["devices"])):
+        raise SourceError(f"LibreNMS said it sent {repr(count)[:20]} devices but listed {len(data['devices'])}, "
+                          "so nothing was changed.")
+    seen: set[str] = set()
+    for device in data["devices"]:
+        if not isinstance(device, dict):
+            raise SourceError("LibreNMS's device list held an entry that is not a device, so nothing was changed.")
+        identifier = device.get("device_id")
+        if isinstance(identifier, bool) or not isinstance(identifier, (int, str)) or not str(identifier).strip():
+            raise SourceError("A device in LibreNMS's list had no device_id, so nothing was changed.")
+        key = _key(identifier)
+        if key in seen:
+            raise SourceError(f"LibreNMS listed device_id {_text(key, 20)} twice, so nothing was changed.")
+        seen.add(key)
+    return data["devices"]
+
+
+def _status(device: dict[str, Any]) -> str:
+    """Up, Down (with LibreNMS's reason) or Unknown: a missing or unrecognised status is never read as Up."""
+
+    value = str(device.get("status")).strip().casefold() if device.get("status") is not None else ""
+    if value in ("1", "true"):
+        return "Up"
+    if value in ("0", "false"):
+        reason = _text(device.get("status_reason"), 40)
+        return "Down" + (f" ({reason})" if reason else "")
+    return "Unknown"
+
+
 class LibreNMS:
     type = "librenms"
     label = "LibreNMS"
@@ -112,7 +162,7 @@ class LibreNMS:
 
     def discover(self, client: JsonClient) -> dict[str, Any]:
         system = self._get(client, "/system", required=False)
-        devices = _list(self._get(client, "/devices"), "devices")
+        devices = _devices(self._get(client, "/devices"))
         counts: dict[str, dict[str, int]] = {"os": defaultdict(int), "type": defaultdict(int)}
         samples: dict[str, str] = {}
         for device in devices:
@@ -187,9 +237,9 @@ class LibreNMS:
     def collect(self, client: JsonClient, plan: dict[str, Any]) -> list[dict[str, Any]]:
         now = datetime.now(timezone.utc)
         collections = set(plan["collections"])
-        devices = [device for device in _list(self._get(client, "/devices"), "devices")
+        devices = [device for device in _devices(self._get(client, "/devices"))
                    if not (plan.get("skip_disabled", True) and (device.get("disabled") or device.get("ignore")))]
-        by_id = {device.get("device_id"): device for device in devices}
+        by_id = {_key(device["device_id"]): device for device in devices}
         names = {identifier: _text(device.get("sysName") or device.get("hostname"), 80)
                  for identifier, device in by_id.items()}
         neighbors: dict[Any, list[list[str]]] = defaultdict(list)
@@ -206,20 +256,20 @@ class LibreNMS:
                                    for port in ports})
         if "neighbors" in collections:
             for item in _list(self._get(client, "/resources/links", required=False), "links"):
-                remote = names.get(item.get("remote_device_id")) or _text(item.get("remote_hostname"), 80)
-                neighbors[item.get("local_device_id")].append([
+                remote = names.get(_key(item.get("remote_device_id"))) or _text(item.get("remote_hostname"), 80)
+                neighbors[_key(item.get("local_device_id"))].append([
                     port_names.get(item.get("local_port_id"), ""), remote, _text(item.get("remote_port"), 60),
                     _text(item.get("protocol"), 12).upper(), _text(item.get("remote_platform"), 80)])
         if "services" in collections:
             for item in _list(self._get(client, "/services", required=False), "services"):
                 state = {0: "OK", 1: "Warning", 2: "Critical"}.get(item.get("service_status"), "Unknown")
-                services[item.get("device_id")].append([_text(item.get("service_type"), 40),
-                                                        _text(item.get("service_desc"), 80), state])
+                services[_key(item.get("device_id"))].append([_text(item.get("service_type"), 40),
+                                                              _text(item.get("service_desc"), 80), state])
         if "alerts" in collections:
             for item in _list(self._get(client, "/alerts", {"state": 1}, required=False), "alerts"):
-                alerts[item.get("device_id")].append([_text(item.get("name") or f"rule {item.get('rule_id')}", 100),
-                                                      _text(item.get("severity"), 20),
-                                                      _text(item.get("timestamp"), 10)])
+                name = _text(item.get("name") or f"rule {item.get('rule_id')}", 100)
+                alerts[_key(item.get("device_id"))].append([name, _text(item.get("severity"), 20),
+                                                            _text(item.get("timestamp"), 10)])
         found = []
         for identifier, device in by_id.items():
             values = {name: _text(device.get(name), 300) for name in DEVICE_FIELDS if name != "up_since"}
@@ -227,9 +277,7 @@ class LibreNMS:
             fields = {target: " ".join(values[name] for name in sources if values.get(name))
                       for target, sources in plan["fields"].items()}
             fields = {key: value for key, value in fields.items() if value}
-            down = str(device.get("status")) in ("0", "False", "false")
-            fields["status"] = "Down" + (f" ({_text(device.get('status_reason'), 40)})"
-                                         if device.get("status_reason") else "") if down else "Up"
+            fields["status"] = _status(device)
             tables: dict[str, dict[str, Any]] = {}
             addresses: list[str] = []
             if "addresses" in collections:
