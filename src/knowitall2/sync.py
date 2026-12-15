@@ -38,6 +38,9 @@ SERVER_COLUMNS_KEY = "sync.server_columns"
 # older version, which had nowhere to keep them) must not send the empty value over the server's filled one.
 UNSET_LATE_COLUMNS: dict[str, dict[str, Any]] = {"systems": {"asset": "", "asset_from": None}}
 SOURCE_KEY = "sync.source"
+# Written only by the server that polls the linked sources (docs/source-identity-design.md): a computer never sends
+# them, and never sends what those sources report when it sends its whole memory again.
+SERVER_WRITTEN_TABLES = ("source_links", "source_bindings", "identifiers", "relations")
 EPOCH_KEY = "sync.server_epoch"
 
 # The wire contract follows the fields' readers, not SQLite's permissive types.
@@ -52,8 +55,15 @@ _NULLABLE = {
     "questions": {"answered_at", "answer"},
     "question_stages": {"plain", "reason"},
     "agent_tasks": {"question_id", "system_id", "project_id", "facet", "result"},
+    "source_links": {"complete_at", "error"},
+    "source_bindings": {"system_id", "decision", "inactive_at"},
+    "identifiers": {"suspended_at", "gone_at"},
+    "relations": {"ended_at"},
+    "assertions": {"withdrawn_at"},
+    "memory_links": {"removed_at"},
 }
-_INTEGERS = {("records", "recall_count"), ("agent_tasks", "offered"), ("reviews", "failures")}
+_INTEGERS = {("records", "recall_count"), ("agent_tasks", "offered"), ("reviews", "failures"),
+             ("source_links", "interval_minutes"), ("source_links", "poll"), ("source_bindings", "generation")}
 
 
 def _check_json(table: str, column: str, value: str) -> None:
@@ -946,7 +956,8 @@ def send_everything_again(store: Store, *, forget_before: str | None = None) -> 
         # if the server keeps another version or refuses it (independent review of F-11).
         connection.execute("UPDATE change_after SET met = 2 WHERE met = 1")
         for name in SYNCED_TABLES:  # parents first
-            note_all(store, name)
+            if name not in SERVER_WRITTEN_TABLES and name != "observations":
+                note_all(store, name)
         # A refused row stays with the refusals, with what it waits for, until it is resolved: sent again now it
         # would go without its prerequisites.
         for table, key in refused:

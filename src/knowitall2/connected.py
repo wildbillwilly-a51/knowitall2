@@ -856,7 +856,8 @@ def connect(
     # too, so memories saved here under them can follow.
     with store.transaction():
         for name in SYNCED_TABLES if upload else ("projects",):
-            sync.note_all(store, name)
+            if name not in sync.SERVER_WRITTEN_TABLES:
+                sync.note_all(store, name)
     # Last: only a computer that notes its changes counts as connected, so a failure above (such as a database
     # held by another process) leaves it as it was, and running the command again connects it in full.
     write_text_atomic(folder() / "connection.json",

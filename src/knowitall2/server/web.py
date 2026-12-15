@@ -73,6 +73,9 @@ CONNECTION_TIMEOUT_SECONDS = 120
 HOUSEKEEPING_SECONDS = 60 * 60
 # The first backup waits until the server has settled after starting.
 HOUSEKEEPING_DELAY_SECONDS = 2 * 60
+# Linked sources are polled here (docs/source-identity-design.md): checked each minute, from a minute after start.
+SOURCES_DELAY_SECONDS = 60
+SOURCES_CHECK_SECONDS = 60
 VERSION_HEADER = "X-KnowItAll2-Version"
 API_HEADER = "X-KnowItAll2-API"
 COMPUTER_HEADER = "X-KnowItAll2-Computer"
@@ -272,14 +275,42 @@ class KnowItAll2Server(ThreadingHTTPServer):
                 journal.problem("server", f"the daily backup or tidy-up failed: {type(exc).__name__}: {exc}")
             self._stopping.wait(self.housekeeping_seconds)
 
+    def _sources_loop(self) -> None:
+        """Poll the linked sources this server holds, each when it is due (docs/source-identity-design.md, "Where
+        links live"): what they report is written here, as the server's own changes, for every computer."""
+
+        if self._stopping.wait(SOURCES_DELAY_SECONDS):
+            return
+        failing: set[str] = set()
+        while not self._stopping.is_set():
+            try:
+                from .. import sources
+
+                if sources.due():
+                    store = self.open()
+                    try:
+                        for report in sources.poll_due(store):
+                            if report.error and report.link not in failing:
+                                journal.problem("sources", f"could not read {report.link}: {report.error}")
+                                failing.add(report.link)
+                            elif not report.error:
+                                failing.discard(report.link)
+                    finally:
+                        store.close()
+            except Exception as exc:  # never let polling stop the server
+                journal.problem("sources", f"polling linked sources stopped: {exc.__class__.__name__}: {exc}")
+            self._stopping.wait(SOURCES_CHECK_SECONDS)
+
     def handle_error(self, request: Any, client_address: Any) -> None:
         error = sys.exc_info()[1]
         if isinstance(error, (ConnectionError, TimeoutError)):
             return
         journal.problem("server", f"the server failed on a request: {type(error).__name__}: {error}")
 
-    def serve(self) -> None:
+    def serve(self, *, poll_sources: bool = True) -> None:
         threading.Thread(target=self._housekeeping_loop, daemon=True, name="knowitall2-housekeeping").start()
+        if poll_sources:
+            threading.Thread(target=self._sources_loop, daemon=True, name="knowitall2-sources").start()
         try:
             self.serve_forever(poll_interval=0.5)
         finally:

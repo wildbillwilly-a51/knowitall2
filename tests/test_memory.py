@@ -767,6 +767,69 @@ class MemoryTests(unittest.TestCase):
         self.assertIn("Partial matches", text)
         self.assertIn("No memory mentions: administrator, password, location.", text)
 
+    SEVERAL_NEEDS = "Taskboard production release image compose override review backup lock quokka"
+
+    def several_needs_store(self):
+        """A search packing several needs: broad memories hold most of its keywords, the specific one two."""
+
+        broad = [self.remember(f"Taskboard production release {n} ships the image with the compose override "
+                               "after review and a backup.", scope="project") for n in range(4)]
+        specific = self.remember("Check the deploy lock before a release on the host.", scope="project")
+        unrelated = self.remember("Release notes live in the wiki.", scope="project")
+        return broad, specific, unrelated
+
+    def test_a_search_of_several_needs_shows_more_that_shares_keywords_below_the_answer(self) -> None:
+        # 2026-12-15: answers to multi-need searches left most places empty while the memory that held the
+        # missing step shared only two of the words (docs/research/2026-12-15-learning-identity).
+        broad, specific, unrelated = self.several_needs_store()
+        text = self.recall(self.SEVERAL_NEEDS)
+        answer, _, leads = text.partition("Other memories that share some of these keywords")
+        for saved in broad:
+            self.assertRegex(answer, rf"\d+\. \[{saved.record.id}\]")
+        self.assertIn(f"- [{specific.record.id}] fact | this project |", leads)
+        self.assertNotIn(specific.record.id, answer)
+        self.assertNotIn(unrelated.record.id, text)   # one shared word ("release") is no lead
+        logged = json.loads(self.store.connection.execute(
+            "SELECT result_ids FROM usage WHERE operation = 'recall' ORDER BY seq DESC LIMIT 1").fetchone()[0])
+        numbered = re.findall(r"(?m)^\d+\. \[(k-[0-9a-f]{10})\]", text)
+        self.assertEqual(logged, [*numbered, specific.record.id])   # logged in the order shown
+
+    def test_leads_take_only_places_the_answer_leaves_empty(self) -> None:
+        _, specific, _ = self.several_needs_store()
+        self.assertNotIn(specific.record.id, self.recall(self.SEVERAL_NEEDS, limit=4))
+        self.assertIn(specific.record.id, self.recall(self.SEVERAL_NEEDS, limit=5))
+        Memory.sharing_some_keywords = False
+        try:
+            before = self.recall(self.SEVERAL_NEEDS)
+        finally:
+            Memory.sharing_some_keywords = True
+        self.assertNotIn("Other memories that share", before)
+        # Leads are only added: without their lines, the answer is the same as before.
+        after = self.recall(self.SEVERAL_NEEDS)
+        without = "\n".join(line for line in after.split("\n")
+                            if not line.startswith(("Other memories that share", "- [k-")))
+        self.assertEqual(before, without)
+
+    def test_at_most_three_leads_and_none_below_an_empty_answer(self) -> None:
+        self.several_needs_store()
+        for n in range(4):
+            self.remember(f"Check the deploy lock {n} before a release on the host.", scope="project")
+        leads = re.findall(r"(?m)^- \[k-", self.recall(self.SEVERAL_NEEDS, limit=12))
+        self.assertEqual(len(leads), 3)
+        # Two shared words, but nothing the answer itself shows: no leads (they were mostly off the point).
+        empty = self.recall("lock release zebra quagga okapi narwhal axolotl")
+        self.assertNotRegex(empty, r"(?m)^\d+\. \[k-")
+        self.assertNotIn("Other memories that share", empty)
+
+    def test_a_provisional_or_disputed_lead_says_so(self) -> None:
+        _, specific, _ = self.several_needs_store()
+        self.store.set_tags(specific.record.id, [*specific.record.tags, "provisional", "disputed"],
+                            now=self.clock())
+        line = next(line for line in self.recall(self.SEVERAL_NEEDS).splitlines()
+                    if line.startswith(f"- [{specific.record.id}]"))
+        self.assertIn("from a chat still in progress; may change", line)
+        self.assertIn("another memory disagrees; not settled yet", line)
+
     def test_word_endings_do_not_matter(self) -> None:
         saved = self.remember("Release steps: bump the version, then tag it.")
         for query in ("releases", "released tags", "bumping versions"):

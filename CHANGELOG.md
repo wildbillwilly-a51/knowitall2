@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.19.0 (2026-12-15)
+
+- **Recall points to more when a search asks for several things.** Agents often
+  search with a long list of keywords that covers several needs. Memories that
+  hold the broad words filled the answer, and the memory with the specific step
+  was not shown, although the answer had room left. Recall now adds up to three
+  one-line leads below the answer: an ID and the start of the text of other
+  memories that share at least two of the keywords. The answer above them is
+  unchanged. Leads are added only below an answer that shows something; below an
+  empty one they were mostly off the point. A provisional or disputed lead says
+  so. Leads are not numbered, so the news added to the same reply still includes
+  them. On 89 December searches, rebuilt with each call's own query, scope and
+  limit, leads appeared under 47 answers. Reviewers, judging each lead against the
+  agent's context, found that a lead pointed to something the agent needed in 23
+  of them, and that none misled (judged without the limit of three; the three
+  shown are the first three judged). About half the leads are off the point, so
+  the heading says they are not checked to fit.
+  (docs/research/2026-12-15-learning-identity)
+- **Linked sources keep evidence of what each record is, and the server can
+  poll them (source identity, phase 1; nothing changes on screen yet).**
+  LibreNMS and vCenter records now keep typed identifiers: serial numbers,
+  SMBIOS and instance UUIDs, network-card MAC addresses and which address
+  each card carries, host names and where a VM runs. Placeholders, error
+  text, addresses read as serials, virtual and shared MACs, and any value two
+  records of one source both hold are refused as evidence. A poll keeps each
+  record's latest state and when each field last changed: an unchanged
+  record is not written again, a status flip is not history, and a list
+  (addresses, ports) changes only after two polls in a row agree. A part the
+  source could not read keeps its old value and proves nothing. A machine
+  replaced under the same name keeps its own record and history.
+  `knowitall2 source shadow` prints, without changing anything, which records
+  of two sources would be one machine and why, which are only suggested, and
+  which conflict. Polling can move to the server: a computer connected to a
+  server no longer polls, and `source export`/`import`, `scope`, `review`,
+  `handover`, `enable` and `disable` move a link with the same id. The
+  server polls in its own thread and refuses computers' writes to its
+  evidence. (docs/source-identity-design.md)
+- Database schema 5 adds the synced tables `source_links`,
+  `source_bindings`, `identifiers`, `relations`, `assertions` and
+  `memory_links`. Computers on 0.18 keep working beside 0.19 and ignore
+  them; going back to 0.18 needs the backup taken before the update.
+
 ## 0.18.1 (2026-12-15)
 
 - **A LibreNMS answer that cannot be trusted no longer empties the

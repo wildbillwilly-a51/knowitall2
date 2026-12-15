@@ -275,15 +275,32 @@ def _table_text(row: dict[str, Any]) -> list[tuple[str, str]]:
             for name, table in (row["data"].get("tables") or {}).items() for line in table.get("rows", [])]
 
 
-def monitored(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def monitored(rows: list[dict[str, Any]], store: Store | None = None) -> list[dict[str, Any]]:
     """What each linked source reports about one asset, for its page: fields, details, tables and history."""
 
     shown = []
+    from ..sources import identity
+
+    # When each link last completed a poll: an unchanged record is not written again. That time applies only to the
+    # records the poll covered, and only when this computer holds exactly what it covered (its coverage digest).
+    polled: dict[str, str] = {}
+    unseen: set[str] = set()
+    # A heartbeat that lists only part of what it did not see (more than its list holds) vouches for no record.
+    # Callers read the rows in the same snapshot (``store.snapshot``), so a poll committing meanwhile cannot lend
+    # its time to the record as it was before.
+    for beat in identity.heartbeats(store) if store is not None else []:
+        covered = identity.coverage(beat)
+        listed = set(covered.get("unseen") or [])
+        if int(covered.get("unseen_count") or 0) > len(listed):
+            continue
+        if beat.get("complete_at") and beat.get("coverage_digest") == identity.coverage_digest(store, beat["id"]):
+            polled[beat["id"]] = beat["complete_at"]
+            unseen |= listed
     for row in rows:
         data = row["data"]
         shown.append({
             "id": row["id"], "source": data.get("source_label") or row["source"], "origin": data.get("origin_name", ""),
-            "name": row["name"], "kind": data.get("kind") or "device", "site": data.get("site", ""), "changed_at": row["changed_at"], "seen_at": row["seen_at"], "gone_at": row["gone_at"],
+            "name": row["name"], "kind": data.get("kind") or "device", "site": data.get("site", ""), "changed_at": row["changed_at"], "seen_at": max(filter(None, (row["seen_at"], None if row["id"] in unseen or row["gone_at"] else polled.get(row["origin"]))), default=None), "gone_at": row["gone_at"],
             "fields": [{"key": key, "label": FIELDS.get(key, ("", key.replace("_", " ").capitalize()))[1],
                         "value": str(value)} for key, value in (data.get("fields") or {}).items() if value],
             "details": [{"label": label, "value": str(value)} for label, value in (data.get("details") or {}).items()],
@@ -356,6 +373,11 @@ def _fallback(store: Store, system: dict[str, Any], elsewhere: dict[str, list[di
 def device(store: Store, observation_id: str) -> dict[str, Any] | None:
     """The page of a record only a linked source knows."""
 
+    with store.snapshot():
+        return _device(store, observation_id)
+
+
+def _device(store: Store, observation_id: str) -> dict[str, Any] | None:
     row = store.observation(observation_id)
     if row is None:
         return None
@@ -366,13 +388,18 @@ def device(store: Store, observation_id: str) -> dict[str, Any] | None:
         "shelf_title": next(title for key, title, _ in SHELVES if key == shown["shelf"]), "aliases": [],
         "summary": shown["summary"], "filled": False, "filled_at": None, "memories": 0, "only_monitored": True,
         "panels": [], "software": [], "access": [], "changes": [], "facts": [], "hosts": [], "installed_on": [],
-        "links": [], "sources": [], "monitored": monitored([row]),
+        "links": [], "sources": [], "monitored": monitored([row], store),
     }
 
 
 def record(store: Store, system_id: str, elsewhere: dict[str, list[dict[str, Any]]]) -> dict[str, Any] | None:
-    """One asset's page: panels of fields, tables, related assets and numbered sources."""
+    """One asset's page: panels of fields, tables, related assets and numbered sources, read as one snapshot."""
 
+    with store.snapshot():
+        return _record(store, system_id, elsewhere)
+
+
+def _record(store: Store, system_id: str, elsewhere: dict[str, list[dict[str, Any]]]) -> dict[str, Any] | None:
     if system_id.startswith("obs-"):
         return device(store, system_id)
     system = store.system(system_id)
@@ -431,7 +458,7 @@ def record(store: Store, system_id: str, elsewhere: dict[str, list[dict[str, Any
         "memories": asset.get("memories") or len(store.system_records(system_id)),
         "panels": panels, **tables, "hosts": hosts, "installed_on": installed,
         "links": _names_in(text, systems, system_id), "sources": notes.sources(store),
-        "monitored": monitored(observed),
+        "monitored": monitored(observed, store),
     }
 
 

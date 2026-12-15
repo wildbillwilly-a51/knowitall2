@@ -19,7 +19,7 @@ from typing import Any, Iterator, Sequence
 from .identity import ProjectIdentity
 from .secrets import find_secrets, redact
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 # The tag of a memory a question is checking (``memory.DISPUTED_TAG``); closing the question takes it off.
 DISPUTED = "disputed"
 
@@ -49,6 +49,100 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
 )""",
         "CREATE INDEX IF NOT EXISTS observations_by_system ON observations (system_id)",
     ),
+    # Identity of what sources report (docs/source-identity-design.md, phase 1): each link's heartbeat, each
+    # record's binding to its source, typed identifiers, relations, assertions and memory links; and, kept on
+    # the polling computer only, the list values waiting for a second poll.
+    5: tuple(statement.strip() for statement in """CREATE TABLE IF NOT EXISTS source_links (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT '',
+    interval_minutes INTEGER NOT NULL,
+    revision TEXT NOT NULL,
+    reviewed TEXT NOT NULL DEFAULT '',
+    poll INTEGER NOT NULL DEFAULT 0,
+    complete_at TEXT,
+    coverage TEXT NOT NULL DEFAULT '{}',
+    coverage_digest TEXT NOT NULL DEFAULT '',
+    failing TEXT NOT NULL DEFAULT '[]',
+    error TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS source_bindings (
+    id TEXT PRIMARY KEY,
+    link_id TEXT NOT NULL,
+    record_set TEXT NOT NULL,
+    native_key TEXT NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 1,
+    revision TEXT NOT NULL DEFAULT '',
+    observation_id TEXT NOT NULL,
+    system_id TEXT,
+    decision TEXT,
+    reason TEXT NOT NULL DEFAULT '',
+    first_seen_at TEXT NOT NULL,
+    inactive_at TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS source_bindings_by_observation ON source_bindings (observation_id);
+CREATE INDEX IF NOT EXISTS source_bindings_by_link ON source_bindings (link_id, record_set, native_key);
+CREATE TABLE IF NOT EXISTS identifiers (
+    id TEXT PRIMARY KEY,
+    binding_id TEXT NOT NULL,
+    type TEXT NOT NULL,
+    value TEXT NOT NULL,
+    carried TEXT NOT NULL DEFAULT '',
+    part TEXT NOT NULL DEFAULT '',
+    first_seen_at TEXT NOT NULL,
+    suspended_at TEXT,
+    gone_at TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS identifiers_by_value ON identifiers (type, value);
+CREATE INDEX IF NOT EXISTS identifiers_by_binding ON identifiers (binding_id);
+CREATE TABLE IF NOT EXISTS relations (
+    id TEXT PRIMARY KEY,
+    subject TEXT NOT NULL,
+    type TEXT NOT NULL,
+    object TEXT NOT NULL,
+    provenance TEXT NOT NULL,
+    first_seen_at TEXT NOT NULL,
+    ended_at TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS relations_by_subject ON relations (subject);
+CREATE INDEX IF NOT EXISTS relations_by_object ON relations (object);
+CREATE TABLE IF NOT EXISTS assertions (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    object TEXT NOT NULL,
+    by_whom TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    evidence TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    withdrawn_at TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memory_links (
+    id TEXT PRIMARY KEY,
+    record_id TEXT NOT NULL,
+    system_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    by_whom TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    removed_at TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS memory_links_by_system ON memory_links (system_id);
+CREATE TABLE IF NOT EXISTS source_pending (
+    observation_id TEXT NOT NULL,
+    field TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    value TEXT NOT NULL,
+    poll INTEGER NOT NULL,
+    seen_at TEXT NOT NULL,
+    PRIMARY KEY (observation_id, field)
+);""".split(";") if statement.strip()),
 }
 
 _SCHEMA = """
@@ -190,6 +284,97 @@ CREATE TABLE IF NOT EXISTS observations (
     gone_at TEXT
 );
 CREATE INDEX IF NOT EXISTS observations_by_system ON observations (system_id);
+CREATE TABLE IF NOT EXISTS source_links (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT '',
+    interval_minutes INTEGER NOT NULL,
+    revision TEXT NOT NULL,
+    reviewed TEXT NOT NULL DEFAULT '',
+    poll INTEGER NOT NULL DEFAULT 0,
+    complete_at TEXT,
+    coverage TEXT NOT NULL DEFAULT '{}',
+    coverage_digest TEXT NOT NULL DEFAULT '',
+    failing TEXT NOT NULL DEFAULT '[]',
+    error TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS source_bindings (
+    id TEXT PRIMARY KEY,
+    link_id TEXT NOT NULL,
+    record_set TEXT NOT NULL,
+    native_key TEXT NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 1,
+    revision TEXT NOT NULL DEFAULT '',
+    observation_id TEXT NOT NULL,
+    system_id TEXT,
+    decision TEXT,
+    reason TEXT NOT NULL DEFAULT '',
+    first_seen_at TEXT NOT NULL,
+    inactive_at TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS source_bindings_by_observation ON source_bindings (observation_id);
+CREATE INDEX IF NOT EXISTS source_bindings_by_link ON source_bindings (link_id, record_set, native_key);
+CREATE TABLE IF NOT EXISTS identifiers (
+    id TEXT PRIMARY KEY,
+    binding_id TEXT NOT NULL,
+    type TEXT NOT NULL,
+    value TEXT NOT NULL,
+    carried TEXT NOT NULL DEFAULT '',
+    part TEXT NOT NULL DEFAULT '',
+    first_seen_at TEXT NOT NULL,
+    suspended_at TEXT,
+    gone_at TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS identifiers_by_value ON identifiers (type, value);
+CREATE INDEX IF NOT EXISTS identifiers_by_binding ON identifiers (binding_id);
+CREATE TABLE IF NOT EXISTS relations (
+    id TEXT PRIMARY KEY,
+    subject TEXT NOT NULL,
+    type TEXT NOT NULL,
+    object TEXT NOT NULL,
+    provenance TEXT NOT NULL,
+    first_seen_at TEXT NOT NULL,
+    ended_at TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS relations_by_subject ON relations (subject);
+CREATE INDEX IF NOT EXISTS relations_by_object ON relations (object);
+CREATE TABLE IF NOT EXISTS assertions (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    object TEXT NOT NULL,
+    by_whom TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    evidence TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    withdrawn_at TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memory_links (
+    id TEXT PRIMARY KEY,
+    record_id TEXT NOT NULL,
+    system_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    by_whom TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    removed_at TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS memory_links_by_system ON memory_links (system_id);
+CREATE TABLE IF NOT EXISTS source_pending (
+    observation_id TEXT NOT NULL,
+    field TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    value TEXT NOT NULL,
+    poll INTEGER NOT NULL,
+    seen_at TEXT NOT NULL,
+    PRIMARY KEY (observation_id, field)
+);
 CREATE TABLE IF NOT EXISTS record_notes (
     record_id TEXT PRIMARY KEY,
     headline TEXT NOT NULL,
@@ -362,6 +547,22 @@ SYNCED_TABLES: dict[str, SyncedTable] = {table.name: table for table in (
     # What a linked source reports about one of its devices (``sources``); the time it was last seen is local.
     _synced("observations", "id", "id, source, origin, name, system_id, data, changed_at, seen_at, gone_at",
             quiet="seen_at", stamp="changed_at", prose="name, data", parents="system_id>systems"),
+    # Identity (docs/source-identity-design.md): written by the server that polls the links, except assertions and
+    # memory links, which any computer writes.
+    _synced("source_links", "id", "id, label, kind, scope, interval_minutes, revision, reviewed, poll, complete_at, coverage, coverage_digest, "
+            "failing, error, updated_at", stamp="updated_at", prose="label, error, coverage, failing"),
+    _synced("source_bindings", "id", "id, link_id, record_set, native_key, generation, revision, observation_id, system_id, "
+            "decision, reason, first_seen_at, inactive_at, updated_at", stamp="updated_at",
+            prose="reason", parents="observation_id>observations, system_id>systems"),
+    _synced("identifiers", "id", "id, binding_id, type, value, carried, part, first_seen_at, suspended_at, gone_at, "
+            "updated_at",
+            stamp="updated_at", parents="binding_id>source_bindings"),
+    _synced("relations", "id", "id, subject, type, object, provenance, first_seen_at, ended_at, updated_at",
+            stamp="updated_at"),
+    _synced("assertions", "id", "id, kind, subject, object, by_whom, reason, evidence, created_at, withdrawn_at, "
+            "updated_at", stamp="updated_at", json_columns="evidence", prose="reason, evidence"),
+    _synced("memory_links", "id", "id, record_id, system_id, role, by_whom, created_at, removed_at, updated_at",
+            stamp="updated_at", parents="record_id>records, system_id>systems"),
     _synced("record_notes", "record_id", "record_id, headline, system_id, facet, written_by, written_at",
             stamp="written_at", prose="headline", parents="record_id>records, system_id>systems"),
     _synced("questions", "id", "id, kind, prompt, record_ids, options, status, created_at, answered_at, answer",
@@ -1089,6 +1290,21 @@ class Store:
             if self._connection.in_transaction:  # some errors end the transaction themselves
                 self._connection.execute("ROLLBACK")
             raise
+
+    @contextmanager
+    def snapshot(self) -> Iterator[None]:
+        """Read a block as one consistent view: a write committing meanwhile is seen whole or not at all. A block
+        inside a transaction already has one."""
+
+        if self._connection.in_transaction:
+            yield
+            return
+        self._connection.execute("BEGIN")
+        try:
+            yield
+        finally:
+            if self._connection.in_transaction:
+                self._connection.execute("COMMIT")
 
     def ensure_project(self, identity: ProjectIdentity, now: str) -> None:
         """Record a project known only by its remote, leaving any existing entry as it is."""

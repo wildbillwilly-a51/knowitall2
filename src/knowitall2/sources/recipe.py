@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import quote
 
+from . import evidence
 from .http import HttpClient, SourceError, auth_spec
 
 RECIPE_VERSION = 1
@@ -65,6 +66,15 @@ _ACTION_VALUES = _ACTIONS | {"set", "move", "create", "update", "add", "run", "s
                              "load", "save", "post", "put", "patch", "lock", "user-id", "userid"}
 _NESTED_QUANTIFIER = re.compile(r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)(?:[+*]|\{\d*,\})")
 FILTERS = ("day", "lower", "upper", "first", "count", "speed", "mac", "bytes", "since", "trim", "map")
+# How a field changes: a spec field (an OS version) keeps a dated history line for each change; a state field
+# (up or down, power) keeps only its latest value and since when; a list (other addresses) counts a change only
+# once two polls in a row agree. Identity is never a field's class: it is evidence (``identifiers``).
+CLASSES = ("spec", "state", "list")
+MAX_IDENTIFIER_TEMPLATES = 4
+MAX_PAIRS = 2
+# How records relate, read only from a typed source relation (a host's list of its VMs, by their own ids), never
+# from a name or an address coinciding.
+RELATIONS = ("runs_on", "part_of", "managed_by", "connected_to")
 
 
 # --- checking a recipe ---
@@ -178,6 +188,11 @@ def check(plan: Any) -> dict[str, Any]:
             raise _error(f"records[{index}].set", f"{checked['set']!r} is used twice.")
         sets.add(checked["set"])
         checked_records.append(checked)
+    for index, record in enumerate(checked_records):
+        for relation in record["relations"]:
+            if relation["set"] not in sets:
+                raise _error(f"records[{index}].relations", f"names the set {relation['set']!r}, which no record "
+                                                            "of this recipe makes.")
     return {"recipe": RECIPE_VERSION, "label": label, "deadline_minutes": deadline,
             "requests": checked_requests, "records": checked_records}
 
@@ -186,7 +201,7 @@ def _check_request(request: Any, where: str, earlier: dict[str, dict[str, Any]])
     if not isinstance(request, dict):
         raise _error(where, "must be an object.")
     known = {"name", "path", "params", "format", "items", "values", "for_each", "single", "pages", "where",
-             "where_not", "expect", "max_items", "missing_ok", "null_ok"}
+             "where_not", "expect", "max_items", "missing_ok", "null_ok", "unknown_on"}
     if set(request) - known:
         raise _error(where, f"has unknown keys {sorted(set(request) - known)}; allowed: {sorted(known)}.")
     name = _string(request.get("name"), f"{where}.name", limit=40)
@@ -236,9 +251,25 @@ def _check_request(request: Any, where: str, earlier: dict[str, dict[str, Any]])
         raise _error(f"{where}.missing_ok", "must be true, false, or a list of statuses.")
     else:
         missing = missing is True
+    unknown = request.get("unknown_on") or None   # a checked recipe carries [] for none
+    if unknown is not None:
+        # Statuses that mean "cannot be read now" (a guest without its tools running): the record keeps what this
+        # follow-up said before, marked as not seen now, instead of losing it. Only for a follow-up.
+        if not parent:
+            raise _error(f"{where}.unknown_on", "applies only to a follow-up request (for_each).")
+        if (not isinstance(unknown, list) or not 1 <= len(unknown) <= 5
+                or not all(isinstance(code, int) and not isinstance(code, bool) and 400 <= code <= 599
+                           for code in unknown)):
+            raise _error(f"{where}.unknown_on", "must be a list of up to 5 statuses from 400 to 599.")
+        if {401, 403, 407, 429} & set(unknown):
+            raise _error(f"{where}.unknown_on", "cannot include 401, 403, 407 or 429.")
+        if isinstance(missing, list) and set(missing) & set(unknown):
+            raise _error(f"{where}.unknown_on", "a status cannot mean both nothing (missing_ok) and unknown.")
+        unknown = sorted(set(unknown))
     checked: dict[str, Any] = {"name": name, "path": path, "params": dict(params), "format": form,
                                "for_each": parent, "single": request.get("single") is True,
-                               "missing_ok": missing, "null_ok": request.get("null_ok") is True}
+                               "missing_ok": missing, "null_ok": request.get("null_ok") is True,
+                               "unknown_on": unknown or []}
     if checked["single"] and not parent:
         raise _error(f"{where}.single", "applies only to a follow-up request (for_each).")
     items = request.get("items")
@@ -313,7 +344,7 @@ def _check_record(record: Any, where: str, requests: dict[str, dict[str, Any]]) 
     if not isinstance(record, dict):
         raise _error(where, "must be an object.")
     known = {"set", "from", "kind", "key", "name", "site", "match", "fields", "details", "tables", "where",
-             "where_not"}
+             "where_not", "identifiers", "classes", "relations"}
     if set(record) - known:
         raise _error(where, f"has unknown keys {sorted(set(record) - known)}; allowed: {sorted(known)}.")
     name = _string(record.get("set"), f"{where}.set", limit=40)
@@ -373,7 +404,96 @@ def _check_record(record: Any, where: str, requests: dict[str, dict[str, Any]]) 
             "max_rows": rows})
     checked["where"] = _check_conditions(record.get("where"), f"{where}.where")
     checked["where_not"] = _check_conditions(record.get("where_not"), f"{where}.where_not")
+    checked["identifiers"] = _check_identifiers(record.get("identifiers"), f"{where}.identifiers", requests, source)
+    classes = record.get("classes") or {}
+    if not isinstance(classes, dict) or not all(key in checked["fields"] and value in CLASSES
+                                                for key, value in classes.items()):
+        raise _error(f"{where}.classes", f"must map this record's fields to one of {', '.join(CLASSES)}.")
+    checked["classes"] = dict(classes)
+    relations = record.get("relations") or []
+    if not isinstance(relations, list) or len(relations) > 4:
+        raise _error(f"{where}.relations", "must be a list of up to 4 relations.")
+    checked["relations"] = []
+    for index, relation in enumerate(relations):
+        place = f"{where}.relations[{index}]"
+        if not isinstance(relation, dict) or set(relation) != {"type", "from", "set", "key", "direction"}:
+            raise _error(place, "must be {\"type\", \"from\": a follow-up listing the related records, \"set\": "
+                                "their record set, \"key\": their key template, \"direction\": in or out}.")
+        if relation["type"] not in RELATIONS:
+            raise _error(f"{place}.type", f"must be one of {', '.join(RELATIONS)}.")
+        if relation["direction"] not in ("in", "out"):
+            raise _error(f"{place}.direction", "must be in (each listed record is the subject: a VM runs on this "
+                                               "host) or out (this record is the subject).")
+        child = requests.get(relation["from"])
+        if child is None or child.get("for_each") != source or child["single"]:
+            raise _error(f"{place}.from", f"must name a follow-up request of {source!r} (for_each) that is not single.")
+        if not _NAME.match(str(relation["set"])):
+            raise _error(f"{place}.set", "must name a record set of this recipe.")
+        checked["relations"].append({"type": relation["type"], "from": relation["from"], "set": relation["set"],
+                                     "key": _templates(relation["key"], f"{place}.key"),
+                                     "direction": relation["direction"]})
     return checked
+
+
+def _single_expression(template: Any, where: str) -> str:
+    """An identifier template is one value path, with filters, and nothing around it: "{serial}", not
+    "SN {serial}", so each value it reads is one identifier."""
+
+    _templates(template, where)
+    found = _TEMPLATE.findall(template) if isinstance(template, str) else []
+    if len(found) != 1 or template != "{" + found[0] + "}":
+        raise _error(where, "must be one value such as \"{serial}\" or \"{detail.nics.*.mac_address|mac}\".")
+    if found[0].split("|")[0].strip().startswith(("#", "parent")):
+        raise _error(where, "must read a value of the item or of one of its follow-ups.")
+    return found[0]
+
+
+def _check_identifiers(value: Any, where: str, requests: dict[str, dict[str, Any]], source: str) -> dict[str, Any]:
+    """What a recipe says its values are (docs/source-identity-design.md). The engine sets how strong each type
+    is; a recipe can only say which value is which."""
+
+    if value is None:
+        return {"types": {}, "pairs": []}
+    if isinstance(value, dict) and "types" in value and set(value) <= {"types", "pairs"}:
+        # A recipe as it was checked before (a link exported from another computer): its templates again.
+        types = value.get("types") if isinstance(value.get("types"), dict) else {}
+        value = {**{kind: ["{" + str(expression) + "}" for expression in (expressions or [])]
+                    for kind, expressions in types.items() if isinstance(expressions, list)},
+                 "pairs": [{key: ("{" + str(item) + "}" if key in ("mac", "ip") else item)
+                            for key, item in pair.items()} if isinstance(pair, dict) else pair
+                           for pair in (value.get("pairs") or [])]}
+    if not isinstance(value, dict) or set(value) - {*evidence.RECIPE_TYPES, "pairs"}:
+        raise _error(where, f"may name only {', '.join(evidence.RECIPE_TYPES)} and pairs.")
+    types: dict[str, list[str]] = {}
+    for kind in evidence.RECIPE_TYPES:
+        if kind not in value:
+            continue
+        found = value[kind] if isinstance(value[kind], list) else [value[kind]]
+        if not 1 <= len(found) <= MAX_IDENTIFIER_TEMPLATES:
+            raise _error(f"{where}.{kind}", f"must be 1 to {MAX_IDENTIFIER_TEMPLATES} values.")
+        types[kind] = [_single_expression(template, f"{where}.{kind}") for template in found]
+        for expression in types[kind]:
+            head = expression.split("|")[0].strip().split(".")[0]
+            follow_up = requests.get(head)
+            if follow_up is not None and (follow_up.get("for_each") != source or not follow_up["single"]):
+                raise _error(f"{where}.{kind}", f"reads {head!r}, which is not a single follow-up of {source!r}; "
+                                                "read interfaces of a list with pairs.")
+    pairs = value.get("pairs") or []
+    if not isinstance(pairs, list) or len(pairs) > MAX_PAIRS:
+        raise _error(f"{where}.pairs", f"must be a list of up to {MAX_PAIRS} pairs.")
+    checked_pairs = []
+    for index, pair in enumerate(pairs):
+        place = f"{where}.pairs[{index}]"
+        if not isinstance(pair, dict) or set(pair) != {"from", "mac", "ip"}:
+            raise _error(place, "must be {\"from\": a follow-up of the record's items, \"mac\", \"ip\"}: the "
+                                "MAC of one interface and the addresses that same interface carries.")
+        child = requests.get(pair["from"])
+        if child is None or child.get("for_each") != source or child["single"]:
+            raise _error(f"{place}.from", f"must name a follow-up request of {source!r} (for_each) that is not "
+                                          "single: each of its items is one interface.")
+        checked_pairs.append({"from": pair["from"], "mac": _single_expression(pair["mac"], f"{place}.mac"),
+                              "ip": _single_expression(pair["ip"], f"{place}.ip")})
+    return {"types": types, "pairs": checked_pairs}
 
 
 # --- items: one thing an answer lists, whatever its format ---
@@ -382,12 +502,13 @@ def _check_record(record: Any, where: str, requests: dict[str, dict[str, Any]]) 
 class Item:
     """One element of an answer. ``resolve`` reads a path in it as a list of text values."""
 
-    __slots__ = ("form", "value", "values", "parent", "children")
+    __slots__ = ("form", "value", "values", "parent", "children", "unknown")
 
     def __init__(self, form: str, value: Any, *, values: dict[str, str] | None = None,
                  parent: "Item | None" = None) -> None:
         self.form, self.value, self.values, self.parent = form, value, values or {}, parent
         self.children: dict[str, list[Item]] = {}
+        self.unknown: set[str] = set()   # follow-ups that answered "cannot be read now" (unknown_on)
 
     def resolve(self, path: str) -> list[str]:
         if self.form == "text":
@@ -780,6 +901,19 @@ class Renderer:
             return _map(value, argument)
         return value
 
+    def each(self, item: Item, expression: str) -> list[str]:
+        """Every value of one expression, filtered, kept apart (identifiers are never joined into one text)."""
+
+        path, *filters = [part.strip() for part in expression.split("|")]
+        found = self.values(item, path)
+        for spec in filters:
+            name, _, argument = spec.partition(":")
+            if name == "first":
+                found = found[:1]
+            elif name != "count":
+                found = [self._filter(name, argument, value) for value in found]
+        return list(dict.fromkeys(value for value in found if value))
+
     def render(self, item: Item, templates: list[str] | str) -> str:
         for template in templates if isinstance(templates, list) else [templates]:
             expressions = _TEMPLATE.findall(template)
@@ -864,6 +998,9 @@ class Run:
             if self.bytes > MAX_TOTAL_BYTES:
                 raise SourceError("The recipe reads more than 300 MB in one poll.")
             if response.status in _none_statuses(request["missing_ok"]):
+                break
+            if response.status in request.get("unknown_on", []) and context is not None:
+                context.unknown.add(request["name"])
                 break
             if not 200 <= response.status < 300:
                 raise SourceError(f"{request['name']}: the server answered {response.status} for {shown}.")
@@ -967,7 +1104,55 @@ class Run:
         site = render(item, spec["site"]) if spec["site"] else ""
         if site:
             record["site"] = site
+        record["evidence"] = self._evidence(spec, item, record)
+        if spec.get("classes"):
+            record["classes"] = dict(spec["classes"])
+        unavailable = {}
+        for request in sorted(item.unknown):
+            uses = re.compile(r"\{\s*#?" + re.escape(request) + r"\b")
+            unavailable[request] = {
+                "fields": sorted(field for field, templates in spec["fields"].items()
+                                 if any(uses.search(template) for template in templates)),
+                "tables": [f"t{index}" for index, table in enumerate(spec["tables"]) if table["from"] == request]}
+        if unavailable:
+            record["unavailable"] = unavailable
+        relations = []
+        for relation in spec.get("relations") or []:
+            if relation["from"] in item.unknown:
+                continue
+            for child in item.children.get(relation["from"], []):
+                other = self.render.complete(child, relation["key"])
+                if other:
+                    relations.append({"type": relation["type"], "set": relation["set"], "key": other,
+                                      "direction": relation["direction"]})
+        if relations:
+            record["relations"] = sorted(relations, key=lambda entry: (entry["type"], entry["set"], entry["key"]))
         return record
+
+    def _evidence(self, spec: dict[str, Any], item: Item, record: dict[str, Any]) -> list[dict[str, str]]:
+        """The record's typed evidence: its match names and addresses (weak), what its recipe says each value is,
+        and MAC-address pairs read from one interface item each."""
+
+        found: list[dict[str, str] | None] = []
+        for name in record["identifiers"]["names"]:
+            found.append(evidence.item("name", name))
+        for address in record["identifiers"]["addresses"]:
+            found.append(evidence.item("ip", address))
+        identifiers = spec.get("identifiers") or {"types": {}, "pairs": []}
+        for kind, expressions in identifiers["types"].items():
+            for expression in expressions:
+                head = expression.split("|")[0].strip().split(".")[0]
+                part = head if head in item.children or head in item.unknown else ""
+                for value in self.render.each(item, expression):
+                    found.append(evidence.item(kind, value, part=part))
+        for pair in identifiers["pairs"]:
+            for child in item.children.get(pair["from"], []):
+                macs = self.render.each(child, pair["mac"])
+                if len(macs) != 1:
+                    continue   # one interface has one MAC; anything else is not a pair
+                for address in self.render.each(child, pair["ip"]):
+                    found.append(evidence.item("mac", macs[0], carried=address, part=pair["from"]))
+        return evidence.clean([entry for entry in found if entry])
 
 
 def _static_only(template: str) -> str:
@@ -1074,9 +1259,17 @@ class HttpConnector:
     def deadline_minutes(self, plan: dict[str, Any]) -> int:
         return int(plan.get("deadline_minutes") or DEFAULT_DEADLINE)
 
-    def collect(self, client: HttpClient, plan: dict[str, Any]) -> list[dict[str, Any]]:
+    def collect(self, client: HttpClient, plan: dict[str, Any]) -> dict[str, Any]:
+        """The records, and the record sets this poll could not read whole (a follow-up that lists them answered
+        "cannot be read now" for some item): nothing of such a set is marked gone."""
+
         run = Run(client, plan)
-        return run.records(run.run())
+        top = run.run()
+        records = run.records(top)
+        parents = {request["name"]: request.get("for_each") for request in plan["requests"]}
+        incomplete = sorted({spec["set"] for spec in plan["records"] if parents.get(spec["from"]) and any(
+            spec["from"] in item.unknown for item in top.get(parents[spec["from"]], []))})
+        return {"records": records, "incomplete": incomplete}
 
     def test(self, client: HttpClient, plan: dict[str, Any]) -> dict[str, Any]:
         run = Run(client, plan, test=True)

@@ -50,6 +50,9 @@ STORED_CHARACTERS = 19_500
 HISTORY_KEPT = 12
 HISTORY_LINE = 240
 MAX_FIELD = 300
+# How each field changes when a source does not say (docs/source-identity-design.md, "Changing state"): state keeps
+# its latest value and since when, a list changes once two polls agree, and everything else is spec.
+FIELD_CLASSES = {"status": "state", "other_addresses": "list"}
 _ADDRESS_VALUE = re.compile(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}|(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?"
                             r"|[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){2,7}(?:/\d{1,3})?")
 # Kinds of known systems a device may be matched to: a service shares its host's address.
@@ -104,6 +107,22 @@ def _save_links(items: list[dict[str, Any]]) -> None:
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps({"links": items}, indent=1), encoding="utf-8")
     os.replace(temporary, path)
+
+
+def polls_here() -> bool:
+    """Whether this KnowItAll2 polls linked sources: the server does, and a computer without a server does; a
+    computer connected to a server never does (the owner, 2026-12-15: linked sources run on the server only)."""
+
+    from .. import connected
+
+    return not connected.is_connected()
+
+
+def _must_poll_here() -> None:
+    if not polls_here():
+        raise SourceError("This computer shares its memory through a KnowItAll2 server, which polls linked sources "
+                          "for every computer. Link the system on the server: `knowitall2 source ...` in the "
+                          "server's container.")
 
 
 def link(link_id: str) -> dict[str, Any]:
@@ -230,6 +249,7 @@ def add(kind: str, url: str, name: str = "", auth: Any = None, *, agent: bool = 
     may change that (``agent`` calls cannot), so a credential is never sent in a way the user did not set up."""
 
     found = connector(kind)
+    _must_poll_here()
     url = url.strip().rstrip("/")
     checked = auth_spec(auth) if kind == "http" else None
     for item in links():
@@ -400,6 +420,9 @@ def set_plan(store: Store, link_id: str, plan: Any) -> "PollReport":
     fails leaves the link as it was."""
 
     item = link(link_id)
+    _must_poll_here()
+    if item.get("enabled") is False:
+        raise SourceError(f"{link_id} is disabled (staged); enable it once no other computer polls it.")
     checked = _checked(item, plan)
     with _Lock() as lock:
         if not lock.held:
@@ -416,16 +439,141 @@ def queue_plan(link_id: str, plan: Any) -> dict[str, Any]:
     minutes; a first poll may take longer). The plan becomes the link's plan only if that poll succeeds."""
 
     item = link(link_id)
+    _must_poll_here()
     checked = _checked(item, plan)
     _has_credential(item)
     return _update(link_id, pending_plan=checked, pending_id=_secrets.token_hex(6), pending_at=_now(),
                    pending_error=None)
 
 
+def set_scope(link_id: str, scope: str) -> dict[str, Any]:
+    """The network a link's addresses belong to: two sources mapped to one scope may corroborate each other's
+    MAC and address pairs (docs/source-identity-design.md). Only the user sets it, from the command line."""
+
+    value = " ".join(str(scope or "").split())[:60]
+    if value and not re.fullmatch(r"[\w .-]+", value):
+        raise SourceError("A scope is a short name such as home or office-lan.")
+    return _update(link_id, scope=value)
+
+
+def review_identifiers(link_id: str, *, accept: bool = False) -> str:
+    """What a recipe reads as identifiers, in plain words; with ``accept``, the owner's review of it, for the
+    current plan only (a changed plan needs a new review). Built-in connectors are reviewed with their code."""
+
+    from . import identity
+
+    item = link(link_id)
+    plan = item.get("plan")
+    if not plan:
+        raise SourceError(f"{link_id} has no plan yet; link it first.")
+    if item["type"] != "http":
+        return f"{item['name']} uses the built-in {label(item)} connector; its identifiers are reviewed with its code."
+    lines = [f"{item['name']} reads these as identifiers:"]
+    for record in plan.get("records") or []:
+        types = (record.get("identifiers") or {}).get("types") or {}
+        pairs = (record.get("identifiers") or {}).get("pairs") or []
+        said = [f"{kind} from {', '.join('{' + expression + '}' for expression in expressions)}"
+                for kind, expressions in sorted(types.items())]
+        said += [f"MAC {{{pair['mac']}}} with addresses {{{pair['ip']}}} of each {pair['from']} item"
+                 for pair in pairs]
+        lines.append(f"- {record['set']}: " + ("; ".join(said) if said else "names and addresses only (weak)"))
+    revision = identity.revision(plan)
+    if accept:
+        _update(link_id, identifiers_reviewed=revision)
+        lines.append(f"Recorded as reviewed for this plan ({revision}); it shows from the next poll.")
+    elif item.get("identifiers_reviewed") == revision:
+        lines.append("You reviewed this plan's identifiers.")
+    else:
+        lines.append(f"Not reviewed yet: run `knowitall2 source review {link_id} --accept` if each is what it says.")
+    return "\n".join(lines)
+
+
+# --- moving links to the server (docs/source-identity-design.md, "Where links live") ---
+
+_EXPORTED = ("id", "type", "name", "url", "fingerprint", "certificate", "plan", "auth", "added_at", "linked_at",
+             "scope", "identifiers_reviewed")
+
+
+def export_link(link_id: str) -> dict[str, Any]:
+    """A link as the server needs it, without its credential: the same id, so what it reported keeps its ids."""
+
+    item = link(link_id)
+    return {key: item[key] for key in _EXPORTED if key in item}
+
+
+def import_link(data: Any) -> dict[str, Any]:
+    """Stage a link exported from another computer: disabled, without a credential, not polled. It is enabled
+    (``set_enabled``) only once the computer that polled it has stopped, so the two never both poll it."""
+
+    _must_poll_here()
+    if not isinstance(data, dict) or not isinstance(data.get("id"), str) or not re.fullmatch(r"src-[0-9a-f]{8}",
+                                                                                              data["id"]):
+        raise SourceError("That is not an exported link (knowitall2 source export <id>).")
+    kind = data.get("type")
+    connector(kind)
+    url = str(data.get("url") or "").strip().rstrip("/")
+    if not re.match(r"^https?://", url):
+        raise SourceError("The exported link has no address.")
+    plan = _checked(data, data["plan"]) if data.get("plan") else None
+    item = {key: data[key] for key in _EXPORTED if key in data}
+    item.update(url=url, plan=plan, enabled=False, credential_set=None, imported_at=_now())
+    if kind == "http":
+        item["auth"] = auth_spec(data.get("auth"))
+    with _links_lock() as lock:
+        if not lock.held:
+            raise SourceError("The list of links is busy; try again.")
+        for existing in links():
+            if existing["id"] == item["id"]:
+                raise SourceError(f"{item['id']} is already linked here.")
+            if existing["type"] == kind and existing["url"].casefold() == url.casefold():
+                raise SourceError(f"{url} is already linked here as {existing['id']}; one link per system.")
+        _save_links([*links(), item])
+    return item
+
+
+def set_enabled(link_id: str, enabled: bool) -> dict[str, Any]:
+    item = link(link_id)
+    if enabled:
+        _must_poll_here()
+        if not item.get("plan"):
+            raise SourceError(f"{link_id} has no plan yet.")
+        _has_credential(item)
+    return _update(link_id, enabled=bool(enabled))
+
+
+def handover(store: Store, link_id: str) -> str:
+    """Stop polling a link on this computer once the server has it: the link and its typed credential go, and what
+    it reported stays as it is (unlike ``remove``, nothing is marked gone: the server polls it now)."""
+
+    from .. import sync
+
+    item = link(link_id)
+    if polls_here():
+        raise SourceError("This computer has no KnowItAll2 server, so it keeps polling its links; handover is for "
+                          "a computer whose links move to its server.")
+    with _Lock() as lock:
+        if not lock.held:
+            raise SourceError("A poll is running; try again in a minute.")
+        with _links_lock() as links_held:
+            if not links_held.held:
+                raise SourceError("The list of links is busy; try again.")
+            _save_links([entry for entry in links() if entry["id"] != link_id])
+        try:
+            _secret_path(link_id).unlink()
+        except OSError:
+            pass
+        _write_status(link_id, None)
+    unsent = sum(1 for table, _ in sync.unsent_keys(store) if table == "observations")
+    return (f"{item['name']} is no longer polled here; the server polls it. "
+            + (f"{unsent} of its changes are still to be sent: let this computer sync before the server starts "
+               "polling it." if unsent else "Nothing of it is waiting to be sent."))
+
+
 def request_poll(link_id: str) -> dict[str, Any]:
     """Ask the app's loop to poll a source at its next check, whatever its interval."""
 
     item = link(link_id)
+    _must_poll_here()
     if not item.get("plan") and not item.get("pending_plan"):
         raise SourceError(f"{link_id} has no plan yet; link it first.")
     return _update(link_id, poll_requested=_now())
@@ -480,9 +628,13 @@ def due(now: float | None = None) -> list[dict[str, Any]]:
     """The linked sources whose interval has passed since their last poll (a failed one waits the interval too)."""
 
     moment = time.time() if now is None else now
+    if not polls_here():
+        return []
     states = status()
     found = []
     for item in links():
+        if item.get("enabled") is False:
+            continue
         if item.get("pending_plan") or (item.get("poll_requested") and item.get("plan")):
             found.append(item)
             continue
@@ -589,6 +741,11 @@ def poll_due(store: Store, *, now: float | None = None) -> list[PollReport]:
 def poll_one(store: Store, item: dict[str, Any]) -> PollReport:
     """Poll one source now (a queued plan's first poll, if it has one)."""
 
+    if not polls_here():
+        return PollReport(item["name"], error="this computer shares its memory through a KnowItAll2 server, which "
+                                              "polls linked sources")
+    if item.get("enabled") is False:
+        return PollReport(item["name"], error="it is disabled; `knowitall2 source enable` starts polling it")
     with _Lock() as lock:
         if not lock.held:
             return PollReport(item["name"], error="another poll is running; try again in a minute")
@@ -609,7 +766,9 @@ def _poll(store: Store, item: dict[str, Any], *, plan: dict[str, Any] | None = N
     same = (lambda current: current.get("pending_id") == pending) if pending else None
     try:
         seconds = connector(item["type"]).deadline_minutes(active) * 60
-        records = run_in_worker({**item, "plan": active}, "collect", seconds, plan=active)
+        collected = run_in_worker({**item, "plan": active}, "collect", seconds, plan=active)
+        records = collected.get("records") or [] if isinstance(collected, dict) else collected
+        incomplete = collected.get("incomplete") or [] if isinstance(collected, dict) else []
         if not link_exists(item["id"]):
             raise SourceError("it was unlinked while it was read")
         previous = (link(item["id"]).get("plan"), link(item["id"]).get("linked_at"))
@@ -620,8 +779,12 @@ def _poll(store: Store, item: dict[str, Any], *, plan: dict[str, Any] | None = N
                 _update(item["id"], plan=plan, linked_at=_now())
             except OSError:
                 raise SourceError("the plan could not be saved, so nothing was changed") from None
+        state = status().get(item["id"]) or {}
+        poll = int(state.get("poll") or 0) + 1
+        attempt = int(state.get("attempt") or 0) + 1
         try:
-            _persist(store, {**item, "plan": active}, records, report, started)
+            _persist(store, {**item, "plan": active}, records, report, started, poll=poll, attempt=attempt,
+                     incomplete=incomplete)
         except BaseException:
             if plan is not None:
                 _update(item["id"], plan=previous[0], linked_at=previous[1])
@@ -640,10 +803,34 @@ def _poll(store: Store, item: dict[str, Any], *, plan: dict[str, Any] | None = N
         if same:
             _update(item["id"], when=same, pending_plan=None, pending_id=None, pending_at=None,
                     pending_error={"at": started, "message": report.describe()})
+        entry = dict(status().get(item["id"]) or {})
+        entry["attempt"] = int(entry.get("attempt") or 0) + 1   # a failed attempt breaks "two polls in a row"
+        _write_status(item["id"], entry)
         return report
+    # Complete polls, and every attempt: two polls "in a row" are two attempts in a row (a failure between them
+    # starts the count again).
+    previous = status().get(item["id"]) or {}
+    polls = int(previous.get("poll") or 0) + (report.error is None)
+    attempts = int(previous.get("attempt") or 0) + 1
     _write_status(item["id"], {"at": started, "ok": report.error is None, "message": report.describe(),
-                               "devices": report.devices, "error": report.error})
+                               "devices": report.devices, "error": report.error, "poll": polls,
+                               "attempt": attempts})
+    if report.error is not None:
+        _heartbeat_error(store, item, report.error, started)
     return report
+
+
+def _heartbeat_error(store: Store, item: dict[str, Any], error: str, now: str) -> None:
+    """A failed poll shows on the link's heartbeat (only when its error changes), never as a fresh poll."""
+
+    from . import identity
+
+    try:
+        with store.transaction():
+            identity.record_heartbeat(store, item, label=label(item), plan=identity.revision(item.get("plan")),
+                                      poll=0, now=now, coverage={}, failing=[], error=error)
+    except Exception:  # the heartbeat never hides the poll's own error
+        pass
 
 
 def link_exists(link_id: str) -> bool:
@@ -695,14 +882,19 @@ def _fit(data: dict[str, Any], limit: int = SNAPSHOT_CHARACTERS) -> dict[str, An
     return data
 
 
-def _changes(before: dict[str, Any], after: dict[str, Any], day: str) -> list[dict[str, str]]:
-    """Dated lines for the fields that changed, such as "Operating system: linux 6.8 → linux 6.11"."""
+def _changes(before: dict[str, Any], after: dict[str, Any], day: str, *,
+             classes: dict[str, str] | None = None) -> list[dict[str, str]]:
+    """Dated lines for the spec fields that changed, such as "Operating system: linux 6.8 → linux 6.11". State
+    (up or down) and lists (other addresses) keep their latest value only: an outage is not history."""
 
     from ..learning.assets import FIELDS
 
+    classes = FIELD_CLASSES if classes is None else classes
     found = []
     old, new = before.get("fields") or {}, after.get("fields") or {}
     for key in sorted(set(old) | set(new)):
+        if classes.get(key, "spec") != "spec":
+            continue
         if old.get(key) != new.get(key):
             label = FIELDS.get(key, ("", key.replace("_", " ").capitalize()))[1]
             text = f"{label}: {old.get(key) or 'none'} → {new.get(key) or 'none'}"
@@ -748,15 +940,27 @@ def match(identifiers: dict[str, list[str]], systems: list[dict[str, Any]], *, s
     return None
 
 
-def _persist(store: Store, item: dict[str, Any], records: list[dict[str, Any]], report: PollReport, now: str) -> None:
-    """Store a complete poll: what changed is written with a dated history line, what is unchanged only marks when
-    it was seen (which is not synced), and what is missing is marked gone. Called only after the whole source
-    was read."""
+def _persist(store: Store, item: dict[str, Any], records: list[dict[str, Any]], report: PollReport, now: str,
+             *, poll: int = 1, attempt: int | None = None, incomplete: list[str] | None = None) -> None:
+    """Store a complete poll: what changed is written, what is unchanged only marks when it was seen (which is not
+    synced), and what is missing is marked gone. Called only after the whole source was read.
+
+    A state field (status) keeps its latest value and since when; only spec fields write history lines. A list
+    field (other addresses) changes only once two polls in a row agree. A part of a record the source could not
+    read keeps what it said before. Beside each snapshot, its binding, identifiers and relations are kept
+    (``identity``), and the link's heartbeat is written last, in the same transaction."""
+
+    from . import identity
 
     systems = store.systems_list()
     seen = set()
     origin = item["id"]
     source_label = label(item)
+    plan_revision = identity.revision(item.get("plan"))
+    attempt = poll if attempt is None else attempt
+    interval = int((item.get("plan") or {}).get("interval_minutes") or DEFAULT_INTERVAL)
+    gap = max(identity.MAX_GAP_SECONDS, 3 * interval * 60)
+    unfinished = set(incomplete or [])
     # A known system two records would both match (the same switch name at two sites) is matched to neither.
     matches = [match(record.get("identifiers") or {}, systems, site=_clean(str(record.get("site") or "")))
                if (record.get("kind") or "device") in MATCHED_RECORDS else None for record in records]
@@ -764,6 +968,9 @@ def _persist(store: Store, item: dict[str, Any], records: list[dict[str, Any]], 
     for found in matches:
         if found:
             counts[found] = counts.get(found, 0) + 1
+    coverage: dict[str, int] = {}
+    failing: set[str] = set()
+    binding_of: dict[tuple[str, str], str] = {}
     with store.transaction():
         existing = {row["id"]: row for row in store.observations(origin=origin)}
         for index, record in enumerate(records):
@@ -776,41 +983,154 @@ def _persist(store: Store, item: dict[str, Any], records: list[dict[str, Any]], 
             report.devices += 1
             kind = record.get("kind") or "device"
             report.kinds[kind] = report.kinds.get(kind, 0) + 1
+            record_set = str(record.get("set") or "devices")
+            coverage[record_set] = coverage.get(record_set, 0) + 1
             site = _clean(str(record.get("site") or ""))
             system_id = matches[index] if matches[index] and counts[matches[index]] == 1 else None
             name = _clean(str(record["name"]))[:200]
             report.matched += system_id is not None
             if system_id is None and kind in MATCHED_RECORDS:
                 report.unmatched.append(name)
-            snapshot = {"fields": record.get("fields") or {}, "details": record.get("details") or {},
-                        "tables": record.get("tables") or {}, "source_label": source_label,
-                        "origin_name": item["name"]}
+            before = existing.get(observation)
+            unread = record.get("unavailable") if isinstance(record.get("unavailable"), dict) else {}
+            available = [entry for entry in record.get("evidence") or []
+                         if isinstance(entry, dict) and entry.get("part", "") not in unread]
+            # Which machine this is comes first: a replacement (a new generation) inherits nothing of the machine
+            # it replaces, neither its fields, history and state times nor the values waiting for a second poll.
+            binding = identity.record_binding(store, origin, record, observation, now, available=available,
+                                              plan=plan_revision)
+            replaced = bool(binding.get("replaced"))
+            if replaced and before is not None:
+                # The machine it replaces keeps its record and history, as a record of its own that is no longer
+                # reported, bound to its own (now inactive) generation.
+                old = binding["replaced"]
+                kept = observation_id(origin, f"{observation}#gen{old['generation']}")
+                store.put_observation(observation_id=kept, source=before["source"], origin=origin,
+                                      name=before["name"], system_id=before["system_id"],
+                                      data=_canonical(before["data"]), changed_at=before["changed_at"],
+                                      seen_at=before["seen_at"] or now)
+                store.set_observation_gone(kept, gone_at=now)
+                identity._upsert(store, "source_bindings", {**old, "observation_id": kept, "updated_at": now})
+            previous = dict(before["data"]) if before and not replaced else {}
+            history = list(previous.pop("history", []) or [])
+            known = before is not None and not before["gone_at"] and not replaced
+            fields = dict(record.get("fields") or {})
+            tables = dict(record.get("tables") or {})
+            failing |= set(unread)
+            kept_fields = _clean(previous.get("fields") or {}) if known else {}
+            kept_tables = previous.get("tables") or {} if known else {}
+            carried: set[str] = set()
+            for part in unread.values():
+                for field_name in (part or {}).get("fields", []):
+                    carried.add(field_name)
+                    if field_name in kept_fields:
+                        fields[field_name] = kept_fields[field_name]
+                    else:
+                        fields.pop(field_name, None)
+                for table in (part or {}).get("tables", []):
+                    if table in kept_tables:
+                        tables[table] = kept_tables[table]
+                    else:
+                        tables.pop(table, None)
+            classes = {**FIELD_CLASSES, **{key: value for key, value in (record.get("classes") or {}).items()
+                                           if value in ("spec", "state", "list")}}
+            waiting = identity.pending(store, observation) if known else {}
+            for field_name, field_class in sorted(classes.items()):
+                if field_class != "list" or not known or field_name in carried:
+                    continue
+                if field_name.startswith("table:"):
+                    # A table that lists what comes and goes (a device's addresses) waits for two polls too.
+                    table = field_name[len("table:"):]
+                    pending_key = "list:" + field_name
+                    new_table = _canonical(_clean(tables.get(table) or {}))
+                    if new_table == _canonical(kept_tables.get(table) or {}):
+                        if pending_key in waiting:
+                            identity.drop_pending(store, observation, pending_key)
+                    elif identity.confirmed(waiting.get(pending_key), new_table, poll=attempt, plan=plan_revision,
+                                            now=now, gap=gap):
+                        identity.drop_pending(store, observation, pending_key)
+                    else:
+                        identity.set_pending(store, observation, pending_key, value=new_table, poll=attempt,
+                                             plan=plan_revision, now=now)
+                        if table in kept_tables:
+                            tables[table] = kept_tables[table]
+                        else:
+                            tables.pop(table, None)
+                    continue
+                pending_key = "list:" + field_name
+                new, old = str(fields.get(field_name) or ""), str(kept_fields.get(field_name) or "")
+                if _clean(new) == old:
+                    if pending_key in waiting:
+                        identity.drop_pending(store, observation, pending_key)
+                    continue
+                if identity.confirmed(waiting.get(pending_key), new, poll=attempt, plan=plan_revision, now=now,
+                                      gap=gap):
+                    identity.drop_pending(store, observation, pending_key)
+                    continue
+                identity.set_pending(store, observation, pending_key, value=new, poll=attempt, plan=plan_revision,
+                                     now=now)
+                if old:
+                    fields[field_name] = old
+                else:
+                    fields.pop(field_name, None)
+            since = dict(previous.get("since") or {}) if known else {}
+            for field_name, field_class in classes.items():
+                if field_class == "state" and field_name in fields and (
+                        field_name not in since or kept_fields.get(field_name) != _clean(str(fields[field_name]))):
+                    since[field_name] = now
+            since = {key: value for key, value in since.items() if key in fields and classes.get(key) == "state"}
+            snapshot = {"fields": fields, "details": record.get("details") or {}, "tables": tables,
+                        "source_label": source_label, "origin_name": item["name"]}
+            if since:
+                snapshot["since"] = dict(sorted(since.items()))
+            if unread:
+                # What this poll could not read, so what came from it is known to be from an earlier poll.
+                snapshot["unread"] = sorted(unread)
             if record.get("kind"):
                 snapshot["kind"] = kind
             if site:
                 snapshot["site"] = site
             snapshot = _fit(_clean(snapshot))
-            before = existing.get(observation)
-            previous = dict(before["data"]) if before else {}
-            history = list(previous.pop("history", []) or [])
-            if (before and not before["gone_at"] and _canonical(previous) == _canonical(snapshot)
-                    and before["system_id"] == system_id and before["name"] == scrub(name)):
-                store.set_observation_seen(observation, seen_at=now)
-                continue
-            if before:
-                history = (_changes(previous, snapshot, now[:10]) + history)[:HISTORY_KEPT]
-                report.changed += 1
-            else:
-                report.added += 1
-            stored = {**snapshot, "history": history}
-            while len(_canonical(stored)) > STORED_CHARACTERS and stored["history"]:
-                stored["history"] = stored["history"][:-1]
-            store.put_observation(observation_id=observation, source=item["type"], origin=origin, name=name,
-                                  system_id=system_id, data=_canonical(stored), changed_at=now, seen_at=now)
+            unchanged = (known and _canonical(previous) == _canonical(snapshot)
+                         and before["system_id"] == system_id and before["name"] == scrub(name))
+            if not unchanged:
+                if before and not replaced:
+                    history = (_changes(previous, snapshot, now[:10], classes=classes) + history)[:HISTORY_KEPT]
+                    report.changed += 1
+                else:
+                    report.added += 1
+                stored = {**snapshot, "history": history}
+                while len(_canonical(stored)) > STORED_CHARACTERS and stored["history"]:
+                    stored["history"] = stored["history"][:-1]
+                store.put_observation(observation_id=observation, source=item["type"], origin=origin, name=name,
+                                      system_id=system_id, data=_canonical(stored), changed_at=now, seen_at=now)
+            identity.record_identifiers(store, binding, record, now, poll=attempt, plan=plan_revision, gap=gap,
+                                        new_generation=replaced)
+            binding_of[(str(record.get("set") or ""), str(record["key"]))] = binding["id"]
+        identity.record_relations(store, origin, records, binding_of, now)
+        # Gone only when a complete poll of a set this plan still reads no longer reports a record last seen under
+        # this same plan: a changed filter, a dropped set, or a set not read whole proves nothing. What is kept but
+        # not seen is listed in the heartbeat, so it is never joined on.
+        plan_sets = {str(spec.get("set") or "devices") for spec in (item.get("plan") or {}).get("records") or []} \
+            or {"devices"}
+        current = {row["observation_id"]: row for row in identity.bindings(store, origin) if row["inactive_at"] is None}
+        unseen = []
         for observation, row in existing.items():
-            if observation not in seen and not row["gone_at"]:
-                store.set_observation_gone(observation, gone_at=now)
-                report.gone += 1
+            if observation in seen or row["gone_at"]:
+                continue
+            binding_row = current.get(observation)
+            record_set = (binding_row or {}).get("record_set") or "devices"
+            if (binding_row is None or binding_row.get("revision") != plan_revision or record_set in unfinished
+                    or record_set not in plan_sets):
+                unseen.append(observation)
+                continue
+            store.set_observation_gone(observation, gone_at=now)
+            report.gone += 1
+        for record_set in unfinished:
+            failing.add(f"set:{record_set}")
+        identity.record_heartbeat(store, item, label=source_label, plan=plan_revision, poll=poll, now=now,
+                                  coverage={"sets": dict(sorted(coverage.items())), "unseen": sorted(unseen)[:500],
+                                            "unseen_count": len(unseen)}, failing=sorted(failing))
 
 
 def describe_report(report: PollReport, *, linked: bool = False) -> str:

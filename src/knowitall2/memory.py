@@ -671,9 +671,15 @@ class Memory:
             records = self.store.substring_search(cleaned, project_id=project_id, scope=scope, limit=count)
         ways = self._ways_in(cleaned, shown={row.id for row in records + partial}, project_id=project_id,
                              scope=scope, now=now)
-        found = [row.id for row in [*records, *partial, *(row for _, _, row in ways)]]
+        # Leads only below an answer: below none they were mostly off the point (4 of 9 such answers worse).
+        also = self._sharing_some_keywords(
+            candidates, list(weights), shown={row.id for row in [*records, *partial, *(row for _, _, row in ways)]},
+            room=min(count - len(records) - len(partial), SHARING_SOME_KEYWORDS_SHOWN),
+            project_id=project_id, now=now) if records or partial else []
+        found = [row.id for row in [*records, *partial, *(row for _, _, row in ways), *also]]
         self._log_usage("recall", project, cleaned, found)
         text = _format_recall(cleaned, records, project, partial=partial, unknown=unknown, ways=ways)
+        text += _format_sharing_some_keywords(also, project)
         text += self._observed(cleaned)
         if not records:
             if partial:
@@ -681,12 +687,37 @@ class Memory:
             if scope == "all" and project is not None:
                 text += ("\nThis searched this project and global memories. For a related project's procedures, "
                          "use its project_path or scope 'everywhere'.")
-        text += self._recall_rechecks([*records, *partial, *(row for _, _, row in ways)])
+        text += self._recall_rechecks([*records, *partial, *(row for _, _, row in ways), *also])
         if scope == "all" and project is not None and records:
             text += self._related_recall_pointers(cleaned, records, project.id)
         # An optional request is offered for what the search itself found, as before the added section.
         offers = self._task_lines(project_id=None, record_ids=[row.id for row in [*records, *partial]])
         return text + ("\n" + "\n".join(offers) if offers else "")
+
+    # Off for a comparison with the answer as it was before (research and tests); on otherwise.
+    sharing_some_keywords = True
+
+    def _sharing_some_keywords(self, candidates: list[tuple[RecordRow, float]], terms: list[_Term], *,
+                               shown: set[str], room: int, project_id: str | None,
+                               now: datetime) -> list[RecordRow]:
+        """Up to ``room`` more of the full-text search's own candidates, best first, for the places the answer
+        leaves empty.
+
+        Agents' searches are often several needs in one ("Taskboard production updates local repository snapshot
+        deploy Saltbox override"): every keyword counts toward a memory's share, so the memories that hold the
+        broad words fill the answer and the specific one is not shown. Of 48 memories that held what weak answers
+        lacked, the answers showed 4; full-text order over the same query reached 16, without hiding anything
+        shown (docs/research/2026-12-15-learning-identity). They are shown as one-line leads below the answer,
+        never in its place: about as many are off the point as fit it. Each shares at least two of the keywords:
+        one shared word is no lead, as in the answer itself (that kept 87 of 95 useful leads and dropped 27 of
+        124 off the point)."""
+
+        if room <= 0 or not self.sharing_some_keywords:
+            return []
+        ordered = sorted(((row, rank) for row, rank in candidates if row.id not in shown
+                          and sum(_covers(_row_tokens(row), term) for term in terms) >= 2),
+                         key=lambda item: _score(item[0], item[1], project_id, now), reverse=True)
+        return [row for row, _ in ordered[:room]]
 
     def _observed(self, query: str) -> str:
         """What linked sources (LibreNMS) report now about the devices a search names, polled without a model."""
@@ -2154,6 +2185,26 @@ def _format_recall(
             lines.append(f"   Correction version: {correction_version(row)}")
     if missing:
         lines.append(missing)
+    return "\n".join(lines)
+
+
+# A lead below a recall answer: its ID and about two lines of its text.
+SHARING_SOME_KEYWORDS_CHARACTERS = 160
+# At most this many leads: on 48 real answers, three kept 23 of the 26 that a lead helped, and showed a fifth fewer
+# leads that were off the point than no limit did (2026-12-15).
+SHARING_SOME_KEYWORDS_SHOWN = 3
+
+
+def _format_sharing_some_keywords(rows: Sequence[RecordRow], project: ProjectIdentity | None) -> str:
+    """The leads below a recall answer, one line each. Not numbered: they are not part of the answer itself, and
+    an agent told what is new is not told a lead was shown (``mcp_server._with_news`` reads numbered results)."""
+
+    if not rows:
+        return ""
+    lines = ["\nOther memories that share some of these keywords (not checked to fit; look one up by its ID):"]
+    # A provisional or disputed lead says so, as a result would (review, 2026-12-15).
+    lines.extend(f"- [{row.id}] {row.kind} | {_scope_label(row, project)} | {row.created_at[:10]}{_provisional(row)}: "
+                 f"{_shorten(row.text, SHARING_SOME_KEYWORDS_CHARACTERS)}" for row in rows)
     return "\n".join(lines)
 
 

@@ -198,6 +198,23 @@ class McpServerTests(unittest.TestCase):
         self.assertTrue(rows)
         self.assertTrue(all(json.loads(row[0]) == [site.id] for row in rows))
 
+    def test_a_lead_below_the_answer_is_not_counted_as_shown_for_that_replys_news(self) -> None:
+        # Leads are previews: news added to the same reply still tells the agent about such a memory in full.
+        memory = Memory(self.store, agent="codex", clock=Clock())
+        broad = [memory.remember(f"Taskboard production release {n} ships the image with the compose override "
+                                 "after review and a backup.", scope="project", project_path=self.project).record
+                 for n in range(4)]
+        lead = memory.remember("Check the deploy lock before a release on the host.", scope="project",
+                               project_path=self.project).record
+        self.initialize("claude-code")
+        with mock.patch("knowitall2.hooks.tool_news", return_value="") as news:
+            text = self.call("recall", query="Taskboard production release image compose override review "
+                                             "backup lock quokka")["content"][0]["text"]
+        self.assertIn(f"- [{lead.id}]", text)
+        shown = news.call_args.kwargs["shown"]
+        self.assertNotIn(lead.id, shown)
+        self.assertTrue({record.id for record in broad} <= set(shown))
+
     def test_explicit_evidence_replaces_only_the_identified_old_fact(self) -> None:
         memory = Memory(self.store, clock=Clock())
         old = memory.remember("CedarRunner uses a 240-second Codex peer timeout.", source="observed",

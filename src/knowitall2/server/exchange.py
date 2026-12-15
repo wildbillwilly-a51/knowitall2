@@ -33,7 +33,7 @@ from typing import Any, Sequence
 
 from ..quotes import same_statement_text
 from ..store import BY_KEY, SYNCED_TABLES, Store, SyncedTable
-from ..sync import (SyncError, check_key, check_row, delete_row, parent_links, read_row, screen_row, stamp,
+from ..sync import (SERVER_WRITTEN_TABLES, SyncError, check_key, check_row, delete_row, parent_links, read_row, screen_row, stamp,
                     table_for, write_row, history_witness, valid_lineage)
 from . import HISTORY_TRIGGER, later
 
@@ -229,6 +229,31 @@ def _apply_one(store: Store, connection_id: str, operation: object, now: str, *,
     return {"op_id": op_id, **answer}
 
 
+# What only the server writes once it polls the links (docs/source-identity-design.md, "Who decides").
+SERVER_WRITTEN = SERVER_WRITTEN_TABLES
+
+
+def _server_owned(connection: sqlite3.Connection, name: str, existing: dict[str, Any] | None,
+                  incoming: object) -> bool:
+    if name in SERVER_WRITTEN:
+        return True
+    if name != "observations":
+        return False
+    origins = {row.get("origin") for row in (existing, incoming if isinstance(incoming, dict) else None) if row}
+    origins.discard(None)
+    if not origins:
+        return False
+    # The server's own list of links lives beside its database, so a database put back from a backup taken before a
+    # link moved here still knows the link is polled here.
+    from .. import sources
+
+    if origins & {item["id"] for item in sources.links() if item.get("enabled") is not False}:
+        return True
+    marks = ",".join("?" * len(origins))
+    return connection.execute(f"SELECT 1 FROM source_links WHERE id IN ({marks}) AND poll > 0 LIMIT 1",
+                              tuple(origins)).fetchone() is not None
+
+
 def _latest_seq(connection: sqlite3.Connection, name: str, key: str) -> int:
     return int(connection.execute("SELECT COALESCE(MAX(seq), 0) FROM changes WHERE tbl = ? AND key = ?",
                                   (name, key)).fetchone()[0])
@@ -288,6 +313,17 @@ def _apply_change(store: Store, connection_id: str, operation: dict[str, Any], n
     existing = read_row(connection, table, key)
     if base is not None and (base < 0 or base > _latest_seq(connection, table.name, key)):
         raise InvalidBase("base must be a nonnegative revision no later than this row's server revision")
+    if _server_owned(connection, table.name, existing, operation.get("row")):
+        # Linked sources are polled here, and only here writes what they report and what identifies it: a computer
+        # that polled a link before it moved, or sends its whole memory again, never overwrites it.
+        connection.execute(
+            "INSERT INTO server_conflicts (at, tbl, key, connection_id, outcome, incoming, kept) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (now, table.name, key, connection_id, "existing", json.dumps(operation.get("row"), ensure_ascii=False),
+             json.dumps(existing, ensure_ascii=False)))
+        if existing is not None:
+            return {"result": "kept_newer", "row": existing, "seq": _latest_seq(connection, table.name, key)}
+        raise SyncError(f"{table.name} are written only by the server that polls the linked sources")
     if operation.get("op") == "delete":
         if not table.deletable:
             raise SyncError(f"{table.name} are never deleted")
@@ -779,7 +815,7 @@ def make_copy(source: Path, target: Path) -> int:
         copy.execute("DELETE FROM sync_seen")
         copy.execute("INSERT INTO sync_seen (tbl, key, seq) SELECT tbl, key, MAX(seq) FROM changes GROUP BY tbl, key")
         # The uses are the server's bookkeeping: older ones live on as totals (``Store.roll_up_usage``).
-        for name in ("changes", "events", "usage", "usage_totals", "project_paths"):
+        for name in ("changes", "events", "usage", "usage_totals", "project_paths", "source_pending"):
             copy.execute(f"DELETE FROM {name}")
         copy.execute("DELETE FROM meta WHERE key LIKE 'changes.%' OR key LIKE 'sync.%' OR key LIKE 'server.%'")
         # History tokens are the server's own (``server.ensure_history_tokens``): a computer never makes them.

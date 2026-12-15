@@ -11,7 +11,8 @@ from pathlib import Path
 from ..paths import database_path
 from ..store import Store, StoreError
 from . import (add, check_credential, connector, describe_links, describe_report, discover, link, links, poll_one,
-               probe, remove, set_credential, set_credential_source, set_plan, test)
+               probe, remove, review_identifiers, set_credential, set_credential_source, set_plan, set_scope, test,
+               export_link, handover, import_link, set_enabled)
 from .http import SourceError
 
 
@@ -68,6 +69,27 @@ def add_parser(commands: argparse._SubParsersAction) -> None:
     polling.add_argument("id", nargs="?")
     removing = actions.add_parser("remove", help="unlink a source and delete its credential")
     removing.add_argument("id")
+    shadow = actions.add_parser("shadow", help="show what identity resolution would join, suggest and keep apart, "
+                                               "changing nothing")
+    shadow.add_argument("--json", action="store_true", help="print it as JSON")
+    scoping = actions.add_parser("scope", help="say which network a source's addresses belong to (sources mapped "
+                                               "to one scope may corroborate each other's MAC addresses)")
+    scoping.add_argument("id")
+    scoping.add_argument("scope", help="a short name for the network, such as home; an empty text removes it")
+    reviewing = actions.add_parser("review", help="show what a recipe reads as identifiers and, with --accept, "
+                                                  "record that you reviewed it")
+    reviewing.add_argument("id")
+    reviewing.add_argument("--accept", action="store_true", help="record the review for the link's current plan")
+    exporting = actions.add_parser("export", help="print a link without its credential, to move it to the server")
+    exporting.add_argument("id")
+    importing = actions.add_parser("import", help="stage an exported link here, disabled and not polled")
+    importing.add_argument("file", help="a JSON file from `source export`, or the JSON itself")
+    for name, words in (("enable", "start polling a staged link"), ("disable", "stop polling a link, keeping it")):
+        toggle = actions.add_parser(name, help=words)
+        toggle.add_argument("id")
+    handing = actions.add_parser("handover", help="stop polling a link on this computer because its server polls "
+                                                  "it now (nothing it reported is marked gone)")
+    handing.add_argument("id")
 
 
 def _json(value: str, what: str = "plan") -> object:
@@ -141,6 +163,20 @@ def run(arguments: argparse.Namespace) -> int:
         if action == "test":
             print(json.dumps(test(arguments.id, _json(arguments.plan)), indent=1, ensure_ascii=False))
             return 0
+        if action == "export":
+            print(json.dumps(export_link(arguments.id), indent=1, ensure_ascii=False))
+            return 0
+        if action == "import":
+            item = import_link(_json(arguments.file, "exported link"))
+            print(f"Staged {item['name']} as {item['id']}, disabled. Next: set its credential "
+                  f"(knowitall2 source credential {item['id']} ...), stop it on the computer that polls it now "
+                  f"(knowitall2 source handover {item['id']}), then knowitall2 source enable {item['id']}.")
+            return 0
+        if action in ("enable", "disable"):
+            item = set_enabled(arguments.id, action == "enable")
+            state = "enabled: it is polled from the next check" if action == "enable" else "disabled"
+            print(f"{item['name']} is {state}.")
+            return 0
         store = Store.open(database_path())
         try:
             if action == "discover":
@@ -158,6 +194,22 @@ def run(arguments: argparse.Namespace) -> int:
             elif action == "remove":
                 gone = remove(store, arguments.id)
                 print(f"Unlinked {arguments.id}; {gone} records it reported are marked gone.")
+            elif action == "shadow":
+                from . import polls_here, resolve
+
+                if not polls_here():
+                    raise SourceError("Run this where the links are polled (on the server): what is waiting for a "
+                                      "second poll is known only there.")
+                found = resolve.resolve(store)
+                print(resolve.as_json(found) if arguments.json else resolve.describe(found))
+            elif action == "scope":
+                item = set_scope(arguments.id, arguments.scope)
+                print(f"{item['name']} is now in network scope {item.get('scope') or '(none)'}; it shows from its "
+                      "next poll.")
+            elif action == "review":
+                print(review_identifiers(arguments.id, accept=arguments.accept))
+            elif action == "handover":
+                print(handover(store, arguments.id))
         finally:
             store.close()
         return 0
