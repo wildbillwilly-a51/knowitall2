@@ -60,14 +60,18 @@ def _patch(text: str, edits: tuple[Edit, ...]) -> str:
             if (not phrase or phrase != phrase.strip() or len(phrase) > MAX_PHRASE
                     or len(phrase.split()) > MAX_PHRASE_WORDS or _STATEMENT_BREAK.search(phrase)
                     or not any(letter.isalnum() for letter in phrase)):
-                raise MemoryInputError(f"Edit {index} needs two short phrases from a single statement.")
+                raise MemoryInputError(
+                    f"Edit {index} needs two short phrases from a single statement (at most {MAX_PHRASE_WORDS} "
+                    "words each, without a full stop or semicolon). For a longer correction, use remember with "
+                    "replaces, the whole corrected text, and wrong set to the exact words that are wrong.")
         if edit.old == edit.new:
             raise MemoryInputError(f"Edit {index} repeats the same phrase.")
         old, new = (_TOKEN.findall(phrase.casefold()) for phrase in (edit.old, edit.new))
         if _subsequence(old, new) or _subsequence(new, old):
             raise MemoryInputError(
                 f"Edit {index} only adds or removes words or punctuation. This tool replaces a verified phrase. "
-                "For an independent new fact use remember, distinct=true."
+                "To remove a wrong claim, use remember with replaces and wrong; for an independent new fact use "
+                "remember, distinct=true."
             )
         evidence = edit.evidence.strip()
         if (len(evidence) > MAX_EVIDENCE or evidence == edit.new

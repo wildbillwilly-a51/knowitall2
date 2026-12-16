@@ -344,6 +344,22 @@ class ValidationTests(LearningTestCase):
         self.assertEqual((None, "work state"), self.check(text="Hold the release, since it is not yet tested on Linux.",
                                                           kind="preference"))
 
+    def test_a_preference_stays_with_the_project_it_was_said_in(self) -> None:
+        # The user, 2026-12-15: "no, I dont want to use php for this" must not become a blanket ban on php anywhere.
+        self.assertIsNotNone(self.dossier.project)
+        said = "No, I dont want to use PHP for this."
+        self.dossier.user_texts.append(said)
+        self.dossier.text += f"[user] {said}\n\n"
+        checked, reason = self.check(text=said, kind="preference", evidence=said.rstrip("."), scope="global")
+        self.assertIsNotNone(checked, reason)
+        self.assertEqual(("note", "project", "user"), (checked["kind"], checked["scope"], checked["source"]))
+        made = "From now on, never use PHP in any project."
+        self.dossier.user_texts.append(made)
+        self.dossier.text += f"[user] {made}\n\n"
+        checked, reason = self.check(text=made, kind="rule", evidence=made.rstrip("."), scope="global")
+        self.assertIsNotNone(checked, reason)
+        self.assertEqual(("rule", "global"), (checked["kind"], checked["scope"]))
+
     def test_a_near_quote_allows_a_few_retyped_words_but_not_paraphrase_or_stitching(self) -> None:
         from knowitall2.learning.learner import _nearly_quoted_in
 
@@ -1516,7 +1532,7 @@ class KnownMemoryTests(LearningTestCase):
         ))
         self.assertEqual({"saved": 1}, dict(report.outcomes))
         self.assertEqual(0, self.store.count_open_questions())
-        [saved] = [row for row in self.store.list_active(project_id=None, scope="all", limit=10)
+        [saved] = [row for row in self.store.list_active(project_id=None, scope="everywhere", limit=10)
                    if row.text.startswith("Always keep router backups")]
         self.assertEqual(("note", "unverified", ("preference",)), (saved.kind, saved.verification, tuple(saved.tags)))
 
@@ -1529,7 +1545,7 @@ class KnownMemoryTests(LearningTestCase):
         said = {"text": "Please fix DNS on the router.", "kind": "preference", "subjects": ["router", "DNS"],
                 "scope": "global", "evidence": "Please fix DNS on the router", "relation": "new", "known_id": ""}
         self.assertEqual("saved", publish(self.memory, said, replace(dossier, session_id="chat-1", known=[])))
-        [first] = [row for row in self.store.list_active(project_id=None, scope="all", limit=10)
+        [first] = [row for row in self.store.list_active(project_id=None, scope="everywhere", limit=10)
                    if PREFERENCE_TAG in row.tags]
         again = {**said, "relation": "repeats", "known_id": first.id}
         self.assertEqual("said again", publish(self.memory, again, replace(dossier, session_id="chat-2", known=[first])))
@@ -1601,7 +1617,7 @@ class KnownMemoryTests(LearningTestCase):
                                self.said(said, known=[known]))
         self.assertEqual("saved", outcome)
         self.assertEqual(("active", 1), (self.store.get(known.id).status, self.store.times_said(known.id)))
-        [kept] = [row for row in self.store.list_active(project_id=None, scope="all", limit=20) if row.text == said]
+        [kept] = [row for row in self.store.list_active(project_id=None, scope="everywhere", limit=20) if row.text == said]
         self.assertEqual(("user_stated", ("preference",)), (kept.verification, kept.tags))
 
     def test_older_words_never_replace_what_the_user_said_since(self) -> None:
@@ -1611,17 +1627,17 @@ class KnownMemoryTests(LearningTestCase):
             .write(self.log_path)
         october = Memory(self.store, agent="codex", clock=Clock("2026-10-05T08:00:00Z"))
         stated = october.remember("Ship homelab releases every Monday morning.", kind="note", tags=["preference"],
-                                  source="user", session="chat-0").record
+                                  source="user", session="chat-0", project_path=self.project).record
         report, _ = self.learn_from(self.preference(said, relation="updates", known_id=stated.id))
         self.assertEqual({"already known": 1}, dict(report.outcomes))
         self.assertEqual("active", self.store.get(stated.id).status)
-        self.assertFalse(any(row.text == said for row in self.store.list_active(project_id=None, scope="all", limit=20)))
+        self.assertFalse(any(row.text == said for row in self.store.list_active(project_id=None, scope="everywhere", limit=20)))
         self.assertEqual(0, self.store.count_open_questions())
         # Against an agent's guess made since, the user's older words are kept too, and the user is asked.
         self.fresh_store()
         self.state = LearnerState(self.root / "state-2.json")
         october = Memory(self.store, agent="codex", clock=Clock("2026-10-05T08:00:00Z"))
-        guess = october.remember("Ship homelab releases on Monday mornings.", kind="note", tags=["preference"]).record
+        guess = october.remember("Ship homelab releases on Monday mornings.", kind="note", tags=["preference"], project_path=self.project).record
         report, _ = self.learn_from(self.preference(said, relation="updates", known_id=guess.id))
         self.assertEqual({"saved with a question": 1}, dict(report.outcomes))
         self.assertEqual("active", self.store.get(guess.id).status)
@@ -1637,7 +1653,7 @@ class KnownMemoryTests(LearningTestCase):
         learned_late = Memory(self.store, agent="learner", clock=Clock("2026-10-05T12:00:00Z"))
         dossier = replace(self.said(first, session="chat-0"), user_times=["2026-10-05T08:00:00Z"])
         self.assertEqual("saved", publish(learned_late, self.preference(first), dossier))
-        [stated] = [row for row in self.store.list_active(project_id=None, scope="all", limit=20) if row.text == first]
+        [stated] = [row for row in self.store.list_active(project_id=None, scope="everywhere", limit=20) if row.text == first]
         said = "Ship homelab releases every Friday afternoon."
         LogBuilder(self.project).user(said, timestamp="2026-10-05T10:00:00Z").assistant(text("Noted.")) \
             .write(self.log_path)
@@ -1661,8 +1677,8 @@ class KnownMemoryTests(LearningTestCase):
                 if agent == "learner":   # its journal entry, as learning kept it before 0.10.6: no "said at"
                     self.assertEqual("saved", publish(saved_late, self.preference(first), self.said(first)))
                 else:
-                    saved_late.remember(first, kind="note", tags=["preference"], source="user")
-                [stated] = [row for row in self.store.list_active(project_id=None, scope="all", limit=20)
+                    saved_late.remember(first, kind="note", tags=["preference"], source="user", project_path=self.project)
+                [stated] = [row for row in self.store.list_active(project_id=None, scope="everywhere", limit=20)
                             if row.text == first]
                 LogBuilder(self.project).user(said, timestamp="2026-10-05T10:00:00Z").assistant(text("Noted.")) \
                     .write(self.log_path)
@@ -1778,7 +1794,7 @@ class KnownMemoryTests(LearningTestCase):
                                        self.said(words, known=[rule] if named else []))
                 self.assertEqual("saved with a question", outcome)
                 self.assertEqual("active", self.store.get(rule.id).status)
-                [kept] = [row for row in self.store.list_active(project_id=None, scope="all", limit=20)
+                [kept] = [row for row in self.store.list_active(project_id=None, scope="everywhere", limit=20)
                           if row.text == words]
                 self.assertEqual(("note", "user_stated"), (kept.kind, kept.verification))
                 [question] = self.store.open_questions(limit=5)
@@ -2094,7 +2110,7 @@ class TwoPassTests(LearningTestCase):
         log = (LogBuilder(self.project).user(said).assistant(text("Noted."))
                .user(changed).assistant(text("Noted again.")))
         log.write(self.log_path, idle=False)
-        known = self.memory.remember(said, kind="note", tags=["preference"], source="user").record
+        known = self.memory.remember(said, kind="note", tags=["preference"], source="user", project_path=self.project).record
         candidate = {"text": changed, "kind": "preference", "subjects": ["git"], "scope": "global", "project": "",
                      "evidence": changed.rstrip("."), "relation": "new", "known_id": ""}
         self.learn(FakeEngine([[candidate]]), quick=True)
@@ -2110,7 +2126,7 @@ class TwoPassTests(LearningTestCase):
         # Said again in another chat: counted on the preference that holds it, not kept twice.
         said = "Always squash commits before merging."
         LogBuilder(self.project).user(said).assistant(text("Noted.")).write(self.log_path, idle=False)
-        holder = self.memory.remember(said, kind="note", tags=["preference"], source="user", session="chat-0").record
+        holder = self.memory.remember(said, kind="note", tags=["preference"], source="user", session="chat-0", project_path=self.project).record
         candidate = {"text": said, "kind": "preference", "subjects": ["git"], "scope": "global", "project": "",
                      "evidence": said.rstrip("."), "relation": "new", "known_id": ""}
         self.learn(FakeEngine([[candidate]]), quick=True)
@@ -2237,7 +2253,7 @@ class TwoPassTests(LearningTestCase):
         # Second candidate review, D-M4: a regression of the quick pass.
         said = "Always squash commits before merging."
         LogBuilder(self.project).user(said).assistant(text("Noted.")).write(self.log_path, idle=False)
-        holder = self.memory.remember(said, kind="note", tags=["preference"], source="user", session="chat-0").record
+        holder = self.memory.remember(said, kind="note", tags=["preference"], source="user", session="chat-0", project_path=self.project).record
         candidate = {"text": said, "kind": "preference", "subjects": ["git"], "scope": "global", "project": "",
                      "evidence": said.rstrip("."), "relation": "new", "known_id": ""}
         self.learn(FakeEngine([[candidate]]), quick=True)
@@ -2648,7 +2664,7 @@ class TwoPassTests(LearningTestCase):
         said = "Always squash commits before merging."
         (LogBuilder(self.project).user("Squash the commits before you merge them, please.")
          .assistant(text("Will do."))).write(self.log_path, idle=False)
-        holder = self.memory.remember(said, kind="note", tags=["preference"], source="user", session="chat-0").record
+        holder = self.memory.remember(said, kind="note", tags=["preference"], source="user", session="chat-0", project_path=self.project).record
         before = self.store.times_said(holder.id)
         candidate = {"text": said, "kind": "preference", "subjects": ["git"], "scope": "global", "project": "",
                      "evidence": "Squash the commits before you merge, please", "relation": "new", "known_id": ""}
@@ -2656,7 +2672,7 @@ class TwoPassTests(LearningTestCase):
         report = self.learn(FakeEngine(finals=[{"reviews": [], "memories": [candidate]}]))
         self.assertEqual({"already known": 1}, dict(report.outcomes))
         self.assertEqual(before, self.store.times_said(holder.id))
-        self.assertEqual([holder.id], [row.id for row in self.store.list_active(project_id=None, scope="global",
+        self.assertEqual([holder.id], [row.id for row in self.store.list_active(project_id=None, scope="everywhere",
                                                                                 limit=10)])
 
 

@@ -67,16 +67,21 @@ class FreshnessTests(unittest.TestCase):
         self.store.close()
         self.temporary.cleanup()
 
-    def test_recent_memories_outrank_stale_ones_but_the_users_words_do_not_decay(self) -> None:
+    def test_recent_memories_outrank_stale_ones_and_only_the_users_rules_do_not_decay(self) -> None:
         stale = self.memory.remember("The backup target is nas01.", project_path=self.project)
         stated = self.memory.remember("The backup schedule is nightly.", source="user", project_path=self.project)
+        rule = self.memory.remember("Never delete the last backup.", kind="rule", source="user",
+                                    project_path=self.project)
         self.clock.value = "2026-09-28T00:00:00Z"
         fresh = self.memory.remember("The backup target is nas02.", project_path=self.project)
         ranked = self.memory.recall("backup target", project_path=self.project)
         self.assertLess(ranked.index(fresh.record.id), ranked.index(stale.record.id))
         from knowitall2.memory import _freshness, _parse_time
         now = _parse_time(self.clock.value)
-        self.assertEqual(1.0, _freshness(self.store.get(stated.record.id), now))
+        self.assertEqual(1.0, _freshness(self.store.get(rule.record.id), now))
+        # What the user said once is context, not law: it ages like any memory unless said again (the user,
+        # 2026-12-15).
+        self.assertLess(_freshness(self.store.get(stated.record.id), now), 0.8)
         self.assertLess(_freshness(self.store.get(stale.record.id), now), 0.8)
 
 

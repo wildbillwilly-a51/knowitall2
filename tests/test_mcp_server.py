@@ -282,7 +282,8 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual("global", self.store.get(self.saved_id(shared)).scope)
         liked = self.call("remember", text="The user prefers short answers.", kind="note", tags=["preference"],
                           source="user")
-        self.assertEqual("global", self.store.get(self.saved_id(liked)).scope)
+        # Said in one project's work, a preference stays with it (the user, 2026-12-15).
+        self.assertEqual("project", self.store.get(self.saved_id(liked)).scope)
 
     def test_a_rule_only_from_the_users_words_that_make_it_one(self) -> None:
         self.initialize("claude-code")

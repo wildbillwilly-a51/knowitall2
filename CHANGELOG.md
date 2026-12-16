@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.19.1 (2026-12-15)
+
+- **What you say stays with the work it was about.** A preference said in one
+  project's chat is now saved for that project, not for every project, by the
+  learner and by agents alike, unless you plainly make it a rule. A preference
+  said once is no longer a briefing key point; said in enough chats, it still
+  leads the briefing as one of your preferences. Everything you said, except
+  your rules, now ages like any other memory unless you say it again, since
+  your decisions and methods change after discussion. Existing memories keep
+  where they were saved.
+- **A correction takes the wrong memory's place.** `remember` (and
+  `knowitall2 remember --wrong`) takes `wrong`: the exact words of the replaced
+  memory that are wrong, from a phrase up to all of it. Those may change, and
+  everything outside them must stay. Before, a correction could change only one
+  detail, so a memory built on a wrong premise could not be corrected; agents
+  saved the correction beside it, and the wrong memory kept coming first (a
+  real chat, 2026-12-15). The refusal now explains this and no longer
+  points to `distinct=true`, and the replaced memory records what was wrong.
+
 ## 0.19.0 (2026-12-15)
 
 - **Recall points to more when a search asks for several things.** Agents often

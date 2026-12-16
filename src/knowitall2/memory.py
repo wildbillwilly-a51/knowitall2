@@ -143,14 +143,17 @@ class CorrectionDropsDetails(MemoryInputError):
     """A correction (``remember`` with ``replaces``) that would drop details of the memory it replaces besides the
     one it corrects. Nothing was saved; the message tells the agent how to correct it instead."""
 
-    def __init__(self, older: RecordRow, dropped: Sequence[str]) -> None:
+    def __init__(self, older: RecordRow, dropped: Sequence[str], *, quoted: bool = False) -> None:
         self.older, self.dropped = older, list(dropped)
+        where = "outside the words quoted in 'wrong'" if quoted else "besides one corrected detail"
         super().__init__(
-            f"Not saved: this would replace [{older.id}] but leaves out more of it than one corrected detail "
+            f"Not saved: this would replace [{older.id}] but also drops or changes words of it {where} "
             f"({', '.join(dropped)}). [{older.id}] says: \"{_shorten(older.text, 300)}\" A correction keeps what "
-            "it does not correct. For verified changes, look up this ID with recall and use correct with exact "
-            "phrases and what you saw for each. Save independent new facts separately with remember, distinct=true. "
-            f"For a full replacement with remember, use replaces={older.id} and preserve the other details."
+            f"it does not correct. To correct it, use remember with replaces={older.id}, the whole corrected "
+            f"memory as text, and wrong set to the exact words of [{older.id}] that are wrong (a phrase, a "
+            "sentence, or all of it): those may change, and everything else must stay. Do not save the correction "
+            "beside it with distinct=true: the wrong memory would stay active. distinct=true is only for a "
+            "separate fact."
         )
 
 
@@ -385,6 +388,7 @@ class Memory:
         scope: str | None = None,
         source: str = "inferred",
         replaces: str | None = None,
+        wrong: str | None = None,
         project_path: str | Path | None = None,
         session: str | None = None,
         project: ProjectIdentity | None = None,
@@ -410,12 +414,21 @@ class Memory:
         words; otherwise both are kept and a question asks which is right.
         ``touch_existing`` off leaves a memory already holding the same words as
         it is, for a save that may still be taken back (the quick pass).
+
+        ``wrong`` goes with ``replaces``: the exact words of the replaced memory that are wrong (a phrase, a
+        sentence, or all of it). Inside them anything may change; outside them the correction keeps every
+        detail, as any correction must. Without it, a correction may change only one detail, so a wrong claim
+        longer than that could not be corrected at all, and agents saved the correction beside the wrong
+        memory, which stayed active and kept coming first (a real chat, 2026-12-15).
         """
 
         _require_choice(kind, KINDS, "kind")
         _require_choice(source, SOURCES, "source")
         if scope is not None:
             _require_choice(scope, SCOPES, "scope")
+        wrong = " ".join((wrong or "").split()) or None
+        if wrong is not None and not (replaces or "").strip():
+            raise MemoryInputError("Not saved: 'wrong' quotes the memory this one corrects; name it in replaces.")
         body = _checked_body(text)
         subject_list = _clean_labels(subjects, "subjects")
         # "provisional" and "disputed" are set by the learner and the questions alone, and the tool rule's tag by the
@@ -436,7 +449,12 @@ class Memory:
             project = self.project_for(project_path) if detect_project else None
         else:
             self.store.ensure_project(project, self._clock())
-        effective_scope = scope or ("project" if kind == "decision" and project is not None else "global")
+        # What the user decided, or how they want something done, belongs to the project it was said in: said in
+        # one project's work, it must not become a rule for every project (the user, 2026-12-15: "if at one I say
+        # something like 'no, I dont want to use php for this', that all of a sudden becomes a blanket ban on php
+        # anywhere"). Only a rule, which the user's own words make one, is for everywhere by default.
+        in_its_project = kind == "decision" or any(tag.casefold() == PREFERENCE_TAG for tag in tag_list)
+        effective_scope = scope or ("project" if in_its_project and project is not None else "global")
         if effective_scope == "project" and project is None:
             raise MemoryInputError(
                 "Not saved: no project was found for this folder. Use scope 'global', "
@@ -458,7 +476,7 @@ class Memory:
                 # Replacing another memory with what is already known: the known memory takes its place, judged
                 # by the evidence it now has, not the caller's alone (review 2026-10-24, F-03).
                 replaced, kept = self._to_replace(replaces, stronger, keeping=existing.id)
-                self._refuse_dropping(replaced, existing, verification=stronger, source=source)
+                self._refuse_dropping(replaced, existing, verification=stronger, source=source, wrong=wrong)
                 promoted = kind == "rule" and source == "user" and existing.kind != "rule"
                 if promoted:
                     # The user's rule, dated when the user said it, or unknown when undated (F3).
@@ -480,7 +498,7 @@ class Memory:
                     self.store.set_tags(existing.id, [*existing.tags, *added], now=now)
                 if replaced is not None and self.supersede_checked(
                         replaced.id, existing.id, actor="user" if source == "user" else "agent",
-                        operation="replace") != self.ALLOWED:
+                        operation="replace", disputed=wrong, reason=_wrong_reason(wrong)) != self.ALLOWED:
                     replaced, kept = None, replaced
                 known = RememberResult("promoted" if promoted else "already_known",
                                        self.store.get(existing.id) or existing, replaced, kept)
@@ -501,7 +519,7 @@ class Memory:
             replaced, kept = self._to_replace(replaces, verification)
             if replaced is not None:
                 self._refuse_dropping(replaced, _replace_fields(replaced, kind=kind, text=body),
-                                      verification=verification, source=source)
+                                      verification=verification, source=source, wrong=wrong)
             record_id = self._new_id()
             self.store.insert_record(
                 record_id=record_id,
@@ -523,12 +541,13 @@ class Memory:
             )
             if replaced is not None and self.supersede_checked(
                     replaced.id, record_id, actor="user" if source == "user" else "agent",
-                    operation="replace") != self.ALLOWED:
+                    operation="replace", disputed=wrong, reason=_wrong_reason(wrong)) != self.ALLOWED:
                 replaced, kept = None, replaced   # a rule gives way only to a rule: kept, and asked
             self.record_event(
                 "remember", body, outcome="updated" if replaced else "saved", project_id=project.id if project else None,
                 session=session, record_ids=[record_id, replaced.id if replaced else ""],
-                details={"kind": kind, "scope": effective_scope, "source": source},
+                details={"kind": kind, "scope": effective_scope, "source": source,
+                         **({"wrong": wrong} if wrong and replaced else {})},
             )
             record = self.store.get(record_id)
             assert record is not None
@@ -539,18 +558,27 @@ class Memory:
         return RememberResult("saved", record, replaced, kept)
 
     def _refuse_dropping(self, replaced: RecordRow | None, newer: RecordRow, *, verification: str,
-                         source: str) -> None:
+                         source: str, wrong: str | None = None) -> None:
         """Refuse, before anything is written, an agent's correction the gate would refuse for dropping details of
         ``replaced`` besides the one it corrects (``may_supersede_checked``). The agent can say the whole memory
         again; saving the part beside it would leave the two disagreeing.
-        Refused for other reasons (the user's own words), it goes on: both are kept and the user is asked."""
+        Refused for other reasons (the user's own words), it goes on: both are kept and the user is asked.
+        ``wrong``, the agent's quote of what is wrong, must be words of ``replaced``: a quote not found there
+        would not say which part is wrong."""
 
-        if replaced is None or source == "user":
+        if replaced is None:
+            return
+        if wrong is not None and " ".join(wrong.casefold().split()) not in " ".join(replaced.text.casefold().split()):
+            raise MemoryInputError(
+                f"Not saved: 'wrong' must quote words of [{replaced.id}] exactly; these are not in it. "
+                f"[{replaced.id}] says: \"{_shorten(replaced.text, 300)}\"")
+        if source == "user":
             return
         _, why = self.may_supersede_checked(replaced, newer, actor="agent", operation="replace",
-                                            verification=verification)
+                                            verification=verification, disputed=wrong)
         if why == self.DROPS_DETAILS:
-            raise CorrectionDropsDetails(replaced, self.correction_drops(replaced, newer.text))
+            raise CorrectionDropsDetails(replaced, self.correction_drops(replaced, newer.text, disputed=wrong),
+                                         quoted=wrong is not None)
 
     def _to_replace(
         self, replaces: str | None, verification: str, *, keeping: str | None = None,
@@ -1798,8 +1826,13 @@ def _add_contents(
     returns the ids shown. ``now`` sets what counts as latest; without it there is no latest part."""
 
     shown: list[str] = []
-    key = [entry for entry in entries if entry.record.scope == "project"][:KEY_POINTS]
-    latest = _latest(entries, key, now) if now else []
+    # A preference said once is not a key point to put before every chat of the project: said in enough chats, it
+    # leads the briefing as one of the user's preferences (``_lasting_preferences``); otherwise recall finds it
+    # when the work at hand is about it (the user, 2026-12-15: an extra check asked for once must not become one
+    # done at every turn).
+    pointed = [entry for entry in entries if PREFERENCE_TAG not in entry.record.tags]
+    key = [entry for entry in pointed if entry.record.scope == "project"][:KEY_POINTS]
+    latest = _latest(pointed, key, now) if now else []
     for title, part in (("Key points for this project:", key), ("Latest for this project:", latest)):
         if not part:
             continue
@@ -2010,6 +2043,12 @@ def _score(row: RecordRow, rank: float, project_id: str | None, now: datetime | 
     return score * (_freshness(row, now) if now is not None else 1.0)
 
 
+def _wrong_reason(wrong: str | None) -> str | None:
+    """The replaced memory's reason, when the correction quoted what was wrong in it."""
+
+    return f"Corrected; wrong: \"{_shorten(wrong, 200)}\"" if wrong else None
+
+
 # How much less a disputed memory counts in recall's order.
 DISPUTED_WEIGHT = 0.8
 
@@ -2017,10 +2056,12 @@ DISPUTED_WEIGHT = 0.8
 def _freshness(row: RecordRow, now: datetime) -> float:
     """1.0 for memories confirmed in the last 90 days, easing to 0.6 over the following year.
 
-    The user's own statements do not decay.
+    The user's rules do not decay. Everything else the user said does, like any memory, unless they say it again:
+    what the user said once is context, not law (the user, 2026-12-15: "My words and decisions are not often
+    correct, and at times we discuss and change the method or the decision").
     """
 
-    if row.verification == "user_stated":
+    if row.verification == "user_stated" and row.kind == "rule":
         return 1.0
     confirmed = _stored_moment(row.confirmed_at or row.created_at)   # an edit is no confirmation (F3)
     if confirmed is None:

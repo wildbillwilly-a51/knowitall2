@@ -1301,11 +1301,17 @@ def validate(candidate: dict[str, Any], dossier: Dossier) -> tuple[dict[str, Any
         if kind == "rule" and in_their_words and _made_a_rule(evidence, dossier.user_texts):
             source = "user"   # the user plainly made it a rule
         elif quoted or _nearly_quoted_in(evidence, dossier.user_texts):
-            # How the user wants things done, said once: a preference, never a rule and never a question.
+            # How the user wants things done, said once: a preference, never a rule and never a question. It
+            # stays with the project it was said in, not every project (the user, 2026-12-15: "no, I dont want
+            # to use php for this" must not become a blanket ban on php anywhere).
             kind, tags = "note", [PREFERENCE_TAG]
             source = "user" if in_their_words else "inferred"
+            if dossier.project is not None:
+                scope = "project"
         else:
             kind = "note"   # an instruction an agent wrote, not the user's
+            if dossier.project is not None:
+                scope = "project"
         if work_state and source != "user":
             return None, "work state"
     elif _quoted_in(evidence, dossier.user_texts) and _authorized_statement(text, dossier.user_texts):

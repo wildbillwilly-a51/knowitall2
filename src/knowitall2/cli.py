@@ -57,6 +57,9 @@ def build_parser() -> argparse.ArgumentParser:
     remember.add_argument("--source", choices=SOURCES, default="inferred",
                           help="user only for the user's own words (default inferred; agents run this command too)")
     remember.add_argument("--replaces", metavar="ID")
+    remember.add_argument("--wrong", metavar="WORDS",
+                          help="with --replaces: the exact words of that memory that are wrong; they may change, "
+                               "the rest must stay")
     remember.add_argument("--project-path")
 
     recall = commands.add_parser("recall", help="search memories by keywords")
@@ -425,6 +428,7 @@ def _run(memory: Memory, store: Store, arguments: argparse.Namespace) -> str:
             scope=arguments.scope,
             source=arguments.source,
             replaces=arguments.replaces,
+            wrong=arguments.wrong,
             project_path=arguments.project_path,
         ).describe()
     if arguments.command == "recall":

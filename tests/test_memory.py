@@ -646,6 +646,70 @@ class MemoryTests(unittest.TestCase):
         self.assertIn("asks the user", self.memory.forget(decided.id, reason="looks outdated"))
         self.assertEqual("active", self.store.get(decided.id).status)
 
+    def test_a_preference_stays_with_the_project_it_was_said_in(self) -> None:
+        # The user, 2026-12-15: "no, I dont want to use php for this" must not become a blanket ban on php anywhere.
+        liked = self.remember("No, I dont want to use PHP for this.", kind="note", tags=["preference"],
+                              source="user").record
+        self.assertEqual("project", liked.scope)
+        self.assertIn(liked.id, self.recall("PHP"))
+        self.assertNotIn(liked.id, self.memory.recall("PHP", project_path=self.other))
+        # A rule, which the user's own words make one, is still for everywhere.
+        rule = self.remember("Never use PHP in any project.", kind="rule", source="user").record
+        self.assertEqual("global", rule.scope)
+        # Saying where it belongs still decides.
+        everywhere = self.remember("The user prefers short answers.", kind="note", tags=["preference"],
+                                   source="user", scope="global").record
+        self.assertEqual("global", everywhere.scope)
+
+    def test_a_correction_quotes_what_is_wrong_and_takes_the_memorys_place(self) -> None:
+        # A real chat, 2026-12-15: a memory resting on a wrong premise could not be corrected, since a correction
+        # may change only one detail; the correction was saved beside it, and the wrong memory kept coming first.
+        old = self.remember(
+            "The reports connector must not be enabled in the separate worker accounts that write chapters; "
+            "ChatGPT tried to use it in a test run and the run failed.").record
+        corrected = ("The reports connector stays installed, since the workers use the owner's own account; "
+                     "ChatGPT tried to use it in a test run and the run failed.")
+        with self.assertRaises(CorrectionDropsDetails) as refused:
+            self.remember(corrected, source="observed", replaces=old.id)
+        message = str(refused.exception)
+        self.assertIn("wrong set to the exact words", message)
+        self.assertIn("Do not save the correction beside it with distinct=true", message)
+        wrong = "must not be enabled in the separate worker accounts that write chapters"
+        fixed = self.remember(corrected, source="observed", replaces=old.id, wrong=wrong)
+        self.assertEqual(old.id, fixed.replaced.id)
+        gone = self.store.get(old.id)
+        self.assertEqual(("superseded", fixed.record.id), (gone.status, gone.superseded_by))
+        self.assertIn(wrong, gone.retired_reason)
+        found = self.recall("reports connector worker accounts")
+        self.assertIn(fixed.record.id, found)
+        self.assertNotIn(old.id, found)
+
+    def test_a_quote_of_what_is_wrong_must_be_in_the_memory_and_keeps_everything_outside_it(self) -> None:
+        old = self.remember("The NAS SMB service listens on port 1445 and its recovery page is /status.",
+                            source="observed").record
+        # Outside the quote, the recovery page is still a claim of the memory: dropping it is refused.
+        with self.assertRaises(CorrectionDropsDetails):
+            self.remember("The NAS SMB service listens on port 445.", source="observed", replaces=old.id,
+                          wrong="port 1445")
+        with self.assertRaises(MemoryInputError) as refused:
+            self.remember("The NAS SMB service listens on port 445 and its recovery page is /status.",
+                          source="observed", replaces=old.id, wrong="port 8080")
+        self.assertIn("must quote words of", str(refused.exception))
+        with self.assertRaises(MemoryInputError):
+            self.remember("The NAS SMB service listens on port 445.", source="observed", wrong="port 1445")
+        self.assertEqual(("active", 1), (self.store.get(old.id).status, self.store.stats()["active"]))
+        # The whole memory may be wrong; the quote then says so.
+        fixed = self.remember("The NAS serves files over NFS only.", source="observed", replaces=old.id,
+                              wrong=old.text)
+        self.assertEqual(old.id, fixed.replaced.id)
+
+    def test_a_quote_of_what_is_wrong_does_not_let_an_agent_replace_the_users_words(self) -> None:
+        said = self.remember("The release goes out on Fridays.", kind="decision", source="user").record
+        result = self.remember("The release goes out on Mondays.", kind="decision", source="observed",
+                               replaces=said.id, wrong="on Fridays")
+        self.assertIsNone(result.replaced)
+        self.assertEqual("active", self.store.get(said.id).status)
+
     def test_project_memories_stay_in_their_project_unless_asked(self) -> None:
         decision = self.remember("We chose SQLite for storage.", kind="decision")
         self.assertEqual("project", decision.record.scope)

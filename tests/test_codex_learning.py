@@ -245,7 +245,7 @@ class CodexLearningTests(CodexTestCase):
                 dry_run=False,
             )
             self.assertEqual({"saved": 3}, dict(report.outcomes))
-            kinds = {row.text: (row.kind, row.verification) for row in store.list_active(project_id=None, scope="global", limit=10)}
+            kinds = {row.text: (row.kind, row.verification) for row in store.list_active(project_id=None, scope="everywhere", limit=10)}
             self.assertEqual(("fact", "observed"), kinds["The homelab router at 10.20.30.1 runs OpenWrt 23.05.3."])
             # Said once, without making it a rule: the user's preference (the user, 2026-10-11).
             self.assertEqual(("note", "user_stated"), kinds["Always keep router backups in /srv/backups."])

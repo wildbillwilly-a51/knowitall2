@@ -534,10 +534,11 @@ class GateTests(MaintenanceTestCase):
     def test_a_status_the_user_mentioned_goes_but_what_they_want_stays(self) -> None:
         # What the user said once is context, not law (the user, 2026-10-11): a passing status goes like any other,
         # with no question; what the user wants is not a status.
-        stated = self.save("I am rebuilding the NAS this week.", source="user")
+        # All four in the project's work, where a preference said there is kept (the user, 2026-12-15).
+        stated = self.save("I am rebuilding the NAS this week.", source="user", scope="project")
         wanted = self.save("Rebuild the NAS only on weekends.", kind="note", source="user", tags=["preference"])
-        status = self.save("The VPN is currently disconnected.")
-        lesson = self.save("Restarting dnsmasq fixed DHCP.", kind="lesson")
+        status = self.save("The VPN is currently disconnected.", scope="project")
+        lesson = self.save("Restarting dnsmasq fixed DHCP.", kind="lesson", scope="project")
         report = self.run_maintenance(FakeReviewer([[
             {"kind": "snapshot", "keep_id": "", "ids": [stated.id, wanted.id, status.id, lesson.id],
              "reason": "Temporary."},
@@ -646,9 +647,11 @@ class GateTests(MaintenanceTestCase):
         self.assertEqual(["active"] * 7, [self.status(item.id) for item in (force, main, early, late, squash, never,
                                                                               sign)])
         self.assertEqual("superseded", self.status(sign_again.id))
-        self.assertEqual([f"duplicate [{main.id}] of [{force.id}]", f"duplicate [{late.id}] of [{early.id}]",
-                          f"duplicate [{never.id}] of [{squash.id}]"],
-                         [item.split(" left alone")[0] for item in report.left_alone])
+        # The preferences are reviewed with their project's memories, apart from the global ones, so the order of
+        # what was left alone depends on the order of those groups.
+        self.assertCountEqual([f"duplicate [{main.id}] of [{force.id}]", f"duplicate [{late.id}] of [{early.id}]",
+                               f"duplicate [{never.id}] of [{squash.id}]"],
+                              [item.split(" left alone")[0] for item in report.left_alone])
 
     def test_learned_copies_in_other_words_merge_unless_a_number_or_a_not_differs(self) -> None:
         # One quirk was learned 66 times in different words (2026-10-11): learned copies merge on the model's word,

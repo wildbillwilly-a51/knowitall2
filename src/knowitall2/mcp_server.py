@@ -150,8 +150,9 @@ TOOLS: list[dict[str, Any]] = [
             "user made. Keep it to one self-contained statement. Never include secrets; record where a credential "
             "is kept instead. Set source to 'user' only for the user's own words, 'observed' for something "
             "confirmed by tool output in this session, and otherwise 'inferred'. When it is close to a memory "
-            "already known, the reply names that memory. Use correct for verified phrase changes and "
-            "distinct=true for a separate fact."
+            "already known, the reply names that memory. To correct a memory, use replaces with the whole "
+            "corrected text, and wrong with its exact words that are wrong; use correct for a short verified "
+            "phrase change and distinct=true only for a separate fact."
         ),
         "inputSchema": {
             "type": "object",
@@ -183,8 +184,8 @@ TOOLS: list[dict[str, Any]] = [
                     "description": (
                         "'project' (default) for what belongs to this project's work, including the hosts, "
                         "services, and deployments it runs. 'global' only for what several projects use: shared "
-                        "infrastructure and how to reach it, general tool quirks. Rules and preferences default "
-                        "to 'global'."
+                        "infrastructure and how to reach it, general tool quirks. Rules default to 'global'; a "
+                        "preference stays with the project it was said in."
                     ),
                 },
                 "source": {"type": "string", "enum": list(SOURCES), "description": "Default 'inferred'."},
@@ -198,10 +199,19 @@ TOOLS: list[dict[str, Any]] = [
                         "kept and the user is asked which is right."
                     ),
                 },
+                "wrong": {
+                    "type": "string", "maxLength": 2000,
+                    "description": (
+                        "With replaces: the exact words of the replaced memory that are wrong (a phrase, a "
+                        "sentence, or all of it). Those may change; everything else in it must stay. Use it when "
+                        "more than one detail is wrong, instead of saving the correction beside the wrong memory."
+                    ),
+                },
                 "distinct": {
                     "type": "boolean",
                     "description": "True to save it although it is close to a memory already known, when it says "
-                                   "something different.",
+                                   "something different. Never for a correction: the wrong memory would stay "
+                                   "active; use replaces with wrong.",
                 },
                 "project_path": _PROJECT_PATH,
             },
@@ -585,8 +595,9 @@ def _remember(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
                     "(rule_words), such as 'make that a rule' or 'from now on, ...'.")
     scope = _optional_string(arguments, "scope")
     project = memory.project_for(project_path)
-    if scope is None and kind != "rule" and PREFERENCE_TAG not in tags and project is not None:
-        # Knowledge belongs to the project whose work it is; global only for what several projects use.
+    if scope is None and kind != "rule" and project is not None:
+        # Knowledge belongs to the project whose work it is; global only for what several projects use. A
+        # preference too: said in one project's work, it is not a rule for every project (the user, 2026-12-15).
         scope = "project"
     if not replaces and not distinct and source != "user":
         close = memory.nearest(text, project_id=project.id if project else None, scope="all", limit=1)
@@ -595,11 +606,11 @@ def _remember(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
             where = f"project {known.project_name}" if known.scope == "project" and known.project_name else "global"
             return (f"Not saved: this is close to [{known.id}] ({known.kind}, {where}): \"{_short(known.text)}\" "
                     f"If it adds context to the same fact, use remember with replaces={known.id} and the whole "
-                    "combined text. For an independent fact use distinct: true. For a verified correction, "
-                    "look up that ID with recall and use correct.")
+                    "combined text. If it corrects that memory, use replaces with the whole corrected text and "
+                    "wrong set to its exact words that are wrong. For an independent fact use distinct: true.")
     result = memory.remember(
         text, kind=kind, subjects=_string_list(arguments, "subjects"), tags=tags, scope=scope, source=source,
-        replaces=replaces, project_path=project_path,
+        replaces=replaces, wrong=_optional_string(arguments, "wrong"), project_path=project_path,
     )
     from .learning.maintenance import record_review_dispositions
 
