@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.20.0 (2026-12-16)
+
+- **The Inventory shows each machine once, whichever sources report it, and
+  nobody has to sort records by hand (source identity, phase 2).** On one
+  install's live data, 70 LibreNMS and vCenter records become 47 machines instead of
+  62: 8 are joined on proof (the same MAC carrying the same address in both
+  sources), 15 are put on one row because their names fit only each other and
+  nothing disagrees (marked "matched by name, not proven"), and 11 are attached
+  to the systems agents already know. The list, search, each record and recall
+  all read this one answer, so they never disagree, and a record's own address
+  opens its machine's page. What stays unsure (there, two hypervisors one of which
+  reports the other's name, and one VM known to the other source only by address)
+  stays as separate rows, and agents are asked, a few at a time, to check: they
+  answer with `settle` (same_machine or different_machines, and what they saw),
+  and the answer is kept as an assertion every computer reads. Nothing waits on
+  the owner; the record page has "Same machine", "Not the same" and "Not this
+  machine" buttons for when the owner wants them, and `knowitall2 source same` and
+  `source apart` do the same from a terminal. Product names in the catalog
+  ("Synology", "Dell iDRAC") are no longer attached to whichever machine matches
+  first. Up or down is shown with since when, and as Unknown once its source has
+  not finished a poll for twice its interval.
+- **Any source can help prove two records are one machine, from its recipe
+  alone.** A recipe may declare `sightings` (MACs its system saw at addresses: a
+  router's ARP table, DHCP leases, a wireless controller's clients) and a
+  record's `form` (vm, host, appliance, network or management). A MAC one source
+  holds, seen at the address another source's record holds, joins them even when
+  their names differ. Tested with three made-up products the code has never
+  seen. The values a source last read still count when a part cannot be read now
+  (a VM that is off).
+
 ## 0.19.1 (2026-12-15)
 
 - **What you say stays with the work it was about.** A preference said in one

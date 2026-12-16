@@ -315,8 +315,8 @@ TOOLS: list[dict[str, Any]] = [
         "title": "Report on a KnowItAll2 request",
         "description": (
             "Report the result of an optional KnowItAll2 request shown in a briefing or recall result (a task id "
-            "such as t-1a2b3c4d): which of two disagreeing memories is right, or information KnowItAll2 asked to "
-            "find out. Answer only from what this session showed or one quick look-only check, and set certain to "
+            "such as t-1a2b3c4d): which of two disagreeing memories is right, information KnowItAll2 asked to "
+            "find out, or whether two records of linked sources are one machine. Answer only from what this session showed or one quick look-only check, and set certain to "
             "false when it is not settled. Use correct with its conflict information when applying edits. "
             "Never report a secret; say where it is kept instead."
         ),
@@ -325,10 +325,12 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "task": {"type": "string", "description": "The task id, for example t-1a2b3c4d."},
                 "choice": {
-                    "type": "string", "enum": ["use_new", "keep_mine", "keep_both", "found"],
+                    "type": "string",
+                    "enum": ["use_new", "keep_mine", "keep_both", "found", "same_machine", "different_machines"],
                     "description": (
                         "For two disagreeing memories: use_new (the second is right), keep_mine (the first is "
-                        "right), or keep_both (both hold). For a request to find something out: found."
+                        "right), or keep_both (both hold). For a request to find something out: found. For a "
+                        "machine check: same_machine or different_machines."
                     ),
                 },
                 "what_you_saw": {

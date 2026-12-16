@@ -4,6 +4,11 @@ What it knows (``library``) shows the memories themselves. The Inventory shows t
 for each system (``learning/assets``): fixed fields in panels and tables, as an RMM or monitoring tool shows a
 device, each value with the date it was true and the memories it came from. A system whose record is not filled
 yet shows what its names and the deterministic server inventory already tell.
+
+What linked sources report is shown one row per machine (docs/source-identity-design.md, phase 2): the resolver
+(``sources.resolve``) says which records are one machine and which known system it is, and the list, search, each
+record and recall all read that one answer, so they never disagree. Up or down is shown with its age, and as
+unknown once its source has not completed a poll for twice its interval.
 """
 
 from __future__ import annotations
@@ -15,6 +20,8 @@ from ..learning.assets import (FIELDS, KINDS, PANELS, PROJECT_COLUMNS, PROJECT_F
                                PROJECT_PANELS, PROJECT_TABLES, command_in, matches, supported)
 from ..store import Store
 from . import library
+
+_DOWN_WORDS = ("down", "off", "poweredoff", "powered off", "disconnected", "notresponding", "not responding")
 
 # The Inventory's tabs, by what a thing is, in the order shown.
 SHELVES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
@@ -67,8 +74,38 @@ def _polled(observed: list[dict[str, Any]], key: str) -> str:
                  if row["data"].get("fields", {}).get(key)), "")
 
 
+def _state(observed: list[dict[str, Any]], beats: dict[str, dict[str, Any]] | None) -> dict[str, str]:
+    """Up or down as the freshest source reports it, since when, and, when no source that reports it has completed
+    a poll for twice its interval, unknown with the time its last poll finished."""
+
+    from ..sources import resolve
+
+    beats = beats or {}
+    moment = _now()
+    stale_since = ""
+    for row in observed:
+        status = str((row["data"].get("fields") or {}).get("status") or "")
+        if not status:
+            continue
+        beat = beats.get(row["origin"])
+        if beat is not None and not resolve.fresh(beat, moment):
+            stale_since = max(stale_since, str(beat.get("complete_at") or ""))
+            continue
+        return {"status": status, "status_since": str((row["data"].get("since") or {}).get("status") or ""),
+                "status_source": row["data"].get("source_label") or row["source"], "status_stale_since": ""}
+    if stale_since or any((row["data"].get("fields") or {}).get("status") for row in observed):
+        return {"status": "Unknown", "status_since": "", "status_source": "", "status_stale_since": stale_since}
+    return {"status": "", "status_since": "", "status_source": "", "status_stale_since": ""}
+
+
+def _now():
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc)
+
+
 def _row(system: dict[str, Any], usage: dict[str, tuple[int, int]],
-         observed: list[dict[str, Any]] = ()) -> dict[str, Any]:
+         observed: list[dict[str, Any]] = (), beats: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
     asset = _record_of(system)
     names = _from_names(system)
     count, used = usage.get(system["id"], (0, 0))
@@ -90,10 +127,14 @@ def _row(system: dict[str, Any], usage: dict[str, tuple[int, int]],
         "hostname": _value(asset, "hostname", names) or _polled(observed, "hostname"),
         "os": _polled(observed, "os") or _value(asset, "os", {}) or _value(asset, "version", {}),
         "runs_on": _value(asset, "runs_on", {}) or _value(asset, "location", {}) or _polled(observed, "location"),
-        "status": _polled(observed, "status"), "monitored": [row["data"].get("source_label") for row in observed],
+        **_state(observed, beats), "monitored": _labels(observed),
         "site": next((row["data"]["site"] for row in observed if row["data"].get("site")), ""),
         "filled": bool(asset), "filled_at": (asset or {}).get("filled_at"), "memories": count, "used": used,
     }
+
+
+def _labels(observed: list[dict[str, Any]]) -> list[str]:
+    return list(dict.fromkeys(row["data"].get("source_label") or row["source"] for row in observed))
 
 
 def _device_shelf(row: dict[str, Any]) -> str:
@@ -103,6 +144,26 @@ def _device_shelf(row: dict[str, Any]) -> str:
     # A connector that does not say what each record is (LibreNMS): its device type decides.
     kind = str(row["data"].get("fields", {}).get("type", "")).casefold()
     return "servers" if any(word in kind for word in ("server", "workstation", "laptop", "desktop", "vm")) else "devices"
+
+
+def _machine_row(machine: Any, observed: list[dict[str, Any]], beats: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """A machine only linked sources know, as one row however many of them report it."""
+
+    first = observed[0]
+    labels = _labels(observed)
+    shelves = [_device_shelf(row) for row in observed]
+    names = sorted({row["name"] for row in observed}, key=lambda name: (name.count("."), len(name), name.casefold()))
+    return {
+        "id": machine.provisional, "name": names[0], "kind": first["data"].get("kind") or "device",
+        "shelf": "servers" if "servers" in shelves else shelves[0],
+        "summary": f"Reported by {' and '.join(labels)}; not yet known from agents' work",
+        "type": _polled(observed, "type"), "ip": _polled(observed, "ip"), "hostname": _polled(observed, "hostname"),
+        "os": _polled(observed, "os") or _polled(observed, "version"),
+        "runs_on": _polled(observed, "runs_on") or _polled(observed, "location"), **_state(observed, beats),
+        "site": next((row["data"]["site"] for row in observed if row["data"].get("site")), ""),
+        "monitored": labels, "filled": False, "filled_at": max(row["changed_at"] for row in observed),
+        "memories": 0, "used": 0, "matched_by": machine.how if len(observed) > 1 else "",
+    }
 
 
 def _device_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -122,17 +183,49 @@ def _device_row(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _observed_by_system(store: Store) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
-    by_system: dict[str, list[dict[str, Any]]] = {}
-    alone = []
-    for row in store.observations():
-        if row["gone_at"]:
-            continue
-        if row["system_id"]:
-            by_system.setdefault(row["system_id"], []).append(row)
-        else:
-            alone.append(row)
-    return by_system, alone
+class _Observed:
+    """What linked sources report, arranged as the resolver says: per known system, per machine only sources know,
+    and the records that are not machines (services, networks, projects), which keep their own matching."""
+
+    def __init__(self, store: Store) -> None:
+        from ..sources import resolve
+
+        self.resolution = resolve.view(store)
+        self.beats = self.resolution.beats
+        self.by_system: dict[str, list[dict[str, Any]]] = {}
+        self.machines: list[tuple[Any, list[dict[str, Any]]]] = []
+        self.alone: list[dict[str, Any]] = []
+        current = {row["id"]: row for row in store.observations() if not row["gone_at"]}
+        placed: set[str] = set()
+        for machine in self.resolution.machines:
+            rows = [current[member.observation["id"]] for member in self._ordered(machine)
+                    if member.observation["id"] in current]
+            placed |= {member.observation["id"] for member in machine.members}
+            if not rows:
+                continue
+            if machine.system is not None:
+                self.by_system.setdefault(machine.system["id"], []).extend(rows)
+            else:
+                self.machines.append((machine, rows))
+        for row in current.values():
+            if row["id"] in placed:
+                continue
+            # Not a machine the resolver read (a service, a network, or a record polled before identity evidence
+            # was kept): matched by name as the poll left it.
+            if row["system_id"]:
+                self.by_system.setdefault(row["system_id"], []).append(row)
+            else:
+                self.alone.append(row)
+
+    def _ordered(self, machine: Any) -> list[Any]:
+        """A machine's records, those of sources that completed a poll recently first, then by source name."""
+
+        from ..sources import resolve
+
+        moment = _now()
+        return sorted(machine.members, key=lambda member: (
+            not resolve.fresh(self.beats.get(member.link), moment), not member.current, member.label.casefold(),
+            member.id))
 
 
 def _usage(store: Store) -> dict[str, tuple[int, int]]:
@@ -189,10 +282,12 @@ def home(store: Store) -> dict[str, Any]:
     """Every asset with something known about it, as rows for the list, with each tab's count."""
 
     usage = _usage(store)
-    observed, alone = _observed_by_system(store)
-    rows = [_row(system, usage, observed.get(system["id"], [])) for system in _assets(store)
-            if usage.get(system["id"], (0, 0))[0] or system["id"] in observed]
-    rows += [_device_row(row) for row in alone]
+    with store.snapshot():
+        seen = _Observed(store)
+        rows = [_row(system, usage, seen.by_system.get(system["id"], []), seen.beats) for system in _assets(store)
+                if usage.get(system["id"], (0, 0))[0] or system["id"] in seen.by_system]
+        rows += [_machine_row(machine, observed, seen.beats) for machine, observed in seen.machines]
+        rows += [_device_row(row) for row in seen.alone]
     rows.sort(key=lambda row: row["name"].casefold())
     shelves = [{"id": key, "title": title, "count": sum(row["shelf"] == key for row in rows)}
                for key, title, _ in SHELVES]
@@ -221,8 +316,22 @@ def search(store: Store, query: str) -> dict[str, Any]:
     if not words:
         return {"query": query, "rows": []}
     usage = _usage(store)
-    observed, alone = _observed_by_system(store)
+    seen = _Observed(store)
+    observed, alone = seen.by_system, seen.alone
     scored = []
+    for machine, rows in seen.machines:
+        candidates = [("Name", " ".join(row["name"] for row in rows))]
+        for row in rows:
+            candidates += [(FIELDS.get(key, ("", key))[1], str(value)) for key, value in (row["data"].get("fields") or {}).items()]
+            candidates += [("Site", str(row["data"].get("site") or ""))]
+            candidates += [(str(label), str(value)) for label, value in (row["data"].get("details") or {}).items()]
+            candidates += _table_text(row)
+        if _matches(words, " ".join(text for _, text in candidates)):
+            matched = next(((label, value) for label, value in candidates if _matches(words, value)), None)
+            shown = _machine_row(machine, rows, seen.beats)
+            rank = 0 if _matches(words, candidates[0][1]) else 1
+            shown["matched"] = {"label": matched[0], "value": matched[1][:160]} if matched and rank else None
+            scored.append((rank, shown["name"].casefold(), shown))
     for row in alone:
         fields = row["data"].get("fields") or {}
         candidates = [("Name", row["name"])] + [(FIELDS.get(key, ("", key))[1], str(value)) for key, value in fields.items()]
@@ -261,7 +370,7 @@ def search(store: Store, query: str) -> dict[str, Any]:
             continue
         matched = next(((label, text) for label, text in candidates if _matches(words, text)), None)
         rank = 0 if _matches(words, names) else 1 if matched and matched[0] != "Summary" else 2
-        row = _row(system, usage, polled)
+        row = _row(system, usage, polled, seen.beats)
         row["matched"] = {"label": matched[0], "value": matched[1][:160]} if matched and rank else None
         scored.append((rank, row["name"].casefold(), row))
     scored.sort(key=lambda item: item[:2])
@@ -400,18 +509,26 @@ def record(store: Store, system_id: str, elsewhere: dict[str, list[dict[str, Any
 
 
 def _record(store: Store, system_id: str, elsewhere: dict[str, list[dict[str, Any]]]) -> dict[str, Any] | None:
-    if system_id.startswith("obs-"):
-        return device(store, system_id)
-    system = store.system(system_id)
+    seen = _Observed(store)
+    system = store.system(system_id) if system_id.startswith("sys-") else None
     if system is None:
-        return None
+        machine = seen.resolution.machine(system_id)
+        if machine is not None and machine.system is not None:
+            system = store.system(machine.system["id"])
+        elif machine is not None:
+            return _machine_page(store, seen, machine)
+        elif system_id.startswith("obs-"):
+            return device(store, system_id)
+        if system is None:
+            return None
     if system["kind"] in PROJECT_KINDS:
         return project_record(store, system)
     stored = _record_of(system)
     texts = _cited_texts(store, stored)
     kept = supported(stored, set(texts), texts)
     asset = kept or _fallback(store, system, elsewhere)
-    observed = [row for row in store.observations() if row["system_id"] == system_id and not row["gone_at"]]
+    observed = seen.by_system.get(system["id"], [])
+    machine = seen.resolution.for_system(system["id"])
     notes = _Notes()
     panels = []
     for panel, title in PANELS.items():
@@ -457,8 +574,62 @@ def _record(store: Store, system_id: str, elsewhere: dict[str, list[dict[str, An
         "filled": bool(kept), "unsupported": bool(stored) and not kept, "filled_at": asset.get("filled_at"),
         "memories": asset.get("memories") or len(store.system_records(system_id)),
         "panels": panels, **tables, "hosts": hosts, "installed_on": installed,
-        "links": _names_in(text, systems, system_id), "sources": notes.sources(store),
-        "monitored": monitored(observed, store),
+        "links": _names_in(text, systems, system["id"]), "sources": notes.sources(store),
+        "monitored": monitored(observed, store), **_identity(seen, machine, system["id"]),
+    }
+
+
+def _identity(seen: _Observed, machine: Any, system_id: str = "") -> dict[str, Any]:
+    """How the page's records came to be one machine, and the open checks about it, for the page's identity notes:
+    what proved or matched them, and the records that may be the same machine but are kept apart."""
+
+    if machine is None and not system_id:
+        return {"identity": None, "checks": []}
+    members = {member.id: member for member in (machine.members if machine is not None else [])}
+    by_observation = {member.id: member.observation["id"] for member in members.values()}
+    checks = []
+    verifying = False
+    for check in seen.resolution.checks:
+        if not (set(check["pair"]) & (set(members) | {system_id} if system_id else set(members))):
+            continue
+        if check.get("verify"):
+            # Already shown as this one machine: the page says an agent will confirm it, not that it may be the same.
+            verifying = verifying or set(check["pair"]) <= set(members)
+            continue
+        mine = next((side for side in check["sides"] if side["id"] in members or side["id"] == system_id), None)
+        other = next((side for side in check["sides"] if side is not mine), None)
+        if mine is None or other is None:
+            continue
+        other_machine = seen.resolution.machine(other["id"])
+        checks.append({"first": mine["id"], "second": other["id"], "name": other["name"], "about": other["about"],
+                       "why": check["why"], "link": other_machine.id if other_machine is not None else other["id"]})
+    identity = None
+    if machine is not None:
+        identity = {"how": machine.how, "because": machine.because[:8], "attached": machine.attached,
+                    "verifying": verifying,
+                    "attach_because": machine.attach_because[:8],
+                    "records": [{"id": member.id, "observation": by_observation[member.id], "name": member.describe(),
+                                 "others": [other for other in members if other != member.id]}
+                                for member in members.values()]}
+    return {"identity": identity, "checks": checks}
+
+
+def _machine_page(store: Store, seen: _Observed, machine: Any) -> dict[str, Any]:
+    """The page of a machine only linked sources know, with every source that reports it."""
+
+    observed = next((rows for found, rows in seen.machines if found is machine), [])
+    if not observed:
+        return None
+    shown = _machine_row(machine, observed, seen.beats)
+    return {
+        "id": machine.provisional, "name": shown["name"], "kind": shown["kind"], "shelf": shown["shelf"],
+        "site": shown["site"], "source": " and ".join(shown["monitored"]),
+        "shelf_title": next(title for key, title, _ in SHELVES if key == shown["shelf"]), "aliases": [],
+        "summary": shown["summary"], "filled": False, "filled_at": None, "memories": 0, "only_monitored": True,
+        "panels": [], "software": [], "access": [], "changes": [], "facts": [], "hosts": [], "installed_on": [],
+        "links": [], "sources": [], "monitored": monitored(observed, store), "status": shown["status"],
+        "status_since": shown["status_since"], "status_stale_since": shown["status_stale_since"],
+        **_identity(seen, machine),
     }
 
 

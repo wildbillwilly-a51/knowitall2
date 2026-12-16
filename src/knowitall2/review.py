@@ -673,6 +673,30 @@ def ask_to_find_out(memory: Memory, system: dict[str, Any], facet: str, label: s
     return task_id
 
 
+def ask_identity(memory: Memory, check: dict[str, Any], facet: str) -> str:
+    """Ask agents whether two records of linked sources are one machine (``sources.checks``); returns the task id."""
+
+    task_id = "t-" + uuid.uuid4().hex[:8]
+    first, second = check["sides"]
+    shown = ("shows these as one machine because their names match, without proof" if check.get("verify")
+             else "shows these as separate machines, but they may be one")
+    prompt = (
+        f"KnowItAll2 {shown}: {first['name']} ({first['about']}) and "
+        f"{second['name']} ({second['about']}). Why: {check['why'][:240]}. If you can check quickly without "
+        "changing anything (for example the machine's MAC and IP address, or its serial number, read on it or in "
+        f"its management tool), call settle with task {task_id}, choice same_machine or different_machines, and "
+        "what you saw. Otherwise ignore it; nothing waits on it."
+    )
+    system_id = next((side["id"] for side in check["sides"] if memory.store.system(side["id"]) is not None), None)
+    now = memory.now()
+    with memory.store.transaction():
+        memory.store.add_task(task_id=task_id, kind="same_machine", system_id=system_id, facet=facet,
+                              prompt=prompt[:1200], now=now)
+        journal.record(memory.store, "task", f"Asked agents whether {first['name']} and {second['name']} are one "
+                       "machine", outcome="machine check", agent=memory.agent, details={"task": task_id}, at=now)
+    return task_id
+
+
 def escalate(memory: Memory, question_id: str, *, finding: str | None, reason: str | None = None,
              plain: str | None = None, labels: dict[str, str] | None = None) -> bool:
     """Hand a question to the user, with what was found so far; False when it no longer applies (closed)."""
@@ -716,6 +740,10 @@ def settle_task(memory: Memory, task_id: str, *, choice: str, found: str, certai
         raise MemoryInputError(f"There is no open KnowItAll2 task [{task_id}].")
     who = memory.agent or "an agent"
     found = " ".join(str(found or "").split())
+    if task["kind"] == "same_machine":
+        from .sources import checks
+
+        return checks.settle(memory, task, choice=choice, found=redact(found)[:600], certain=certain)
     if task["kind"] == "find_out":
         return _found_out(memory, task, found[:600], certain)  # saved through remember, which refuses a secret
     # What an agent reports is kept as a finding, which every computer and the Questions screen show: any secret
@@ -817,6 +845,7 @@ def offer_tasks(store: Store, *, project_id: str | None, record_ids: list[str] |
     wanted = set(record_ids)
     systems = {note["system_id"] for note in store.notes_for(list(wanted)).values() if note.get("system_id")}
     relevant_tasks = []
+    spare: list[dict[str, Any]] = []
     for task in store.tasks(status="open"):
         relevant = project_id is not None and task["project_id"] == project_id
         question = store.question(task["question_id"] or "") if task["kind"] == "check" else None
@@ -826,11 +855,20 @@ def offer_tasks(store: Store, *, project_id: str | None, record_ids: list[str] |
             relevant = bool(wanted.intersection(question["record_ids"]))
         if task["kind"] == "find_out" and not relevant:
             relevant = task["system_id"] in systems
+        if task["kind"] == "same_machine":
+            # A machine check fits any agent who can look; it is offered only when nothing closer to the work waits.
+            if task["system_id"] in systems:
+                relevant_tasks.append(task)
+            else:
+                spare.append(task)
+            continue
         if relevant:
             relevant_tasks.append(task)
     # The least-shown first, then the oldest: checks end by age now, so the oldest one would otherwise be the only
     # one any chat ever saw.
     chosen = sorted(relevant_tasks, key=lambda task: (task["offered"], task["created_at"], task["id"]))[:limit]
+    if not chosen and spare:
+        chosen = sorted(spare, key=lambda task: (task["offered"], task["created_at"], task["id"]))[:limit]
     if count:
         count_offers(store, chosen, now=now)
     return chosen

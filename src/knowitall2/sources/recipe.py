@@ -72,6 +72,7 @@ FILTERS = ("day", "lower", "upper", "first", "count", "speed", "mac", "bytes", "
 CLASSES = ("spec", "state", "list")
 MAX_IDENTIFIER_TEMPLATES = 4
 MAX_PAIRS = 2
+MAX_SIGHTINGS = 4000   # sightings one record may report (a core router's ARP table)
 # How records relate, read only from a typed source relation (a host's list of its VMs, by their own ids), never
 # from a name or an address coinciding.
 RELATIONS = ("runs_on", "part_of", "managed_by", "connected_to")
@@ -344,7 +345,7 @@ def _check_record(record: Any, where: str, requests: dict[str, dict[str, Any]]) 
     if not isinstance(record, dict):
         raise _error(where, "must be an object.")
     known = {"set", "from", "kind", "key", "name", "site", "match", "fields", "details", "tables", "where",
-             "where_not", "identifiers", "classes", "relations"}
+             "where_not", "identifiers", "classes", "relations", "form"}
     if set(record) - known:
         raise _error(where, f"has unknown keys {sorted(set(record) - known)}; allowed: {sorted(known)}.")
     name = _string(record.get("set"), f"{where}.set", limit=40)
@@ -359,7 +360,10 @@ def _check_record(record: Any, where: str, requests: dict[str, dict[str, Any]]) 
     checked: dict[str, Any] = {"set": name, "from": source, "kind": kind,
                                "key": _templates(record.get("key"), f"{where}.key"),
                                "name": _templates(record.get("name"), f"{where}.name"),
-                               "site": _templates(record["site"], f"{where}.site") if record.get("site") else []}
+                               "site": _templates(record["site"], f"{where}.site") if record.get("site") else [],
+                               # What form of machine each record is (vm, host, appliance, network, management):
+                               # the resolver's word lists are only a fallback for recipes that do not say.
+                               "form": _templates(record["form"], f"{where}.form") if record.get("form") else []}
     match = record.get("match") or {}
     if not isinstance(match, dict) or set(match) - {"names", "addresses"}:
         raise _error(f"{where}.match", "must be {\"names\": [templates], \"addresses\": [templates]}.")
@@ -453,17 +457,19 @@ def _check_identifiers(value: Any, where: str, requests: dict[str, dict[str, Any
     is; a recipe can only say which value is which."""
 
     if value is None:
-        return {"types": {}, "pairs": []}
-    if isinstance(value, dict) and "types" in value and set(value) <= {"types", "pairs"}:
+        return {"types": {}, "pairs": [], "sightings": []}
+    if isinstance(value, dict) and "types" in value and set(value) <= {"types", "pairs", "sightings"}:
         # A recipe as it was checked before (a link exported from another computer): its templates again.
         types = value.get("types") if isinstance(value.get("types"), dict) else {}
         value = {**{kind: ["{" + str(expression) + "}" for expression in (expressions or [])]
                     for kind, expressions in types.items() if isinstance(expressions, list)},
-                 "pairs": [{key: ("{" + str(item) + "}" if key in ("mac", "ip") else item)
-                            for key, item in pair.items()} if isinstance(pair, dict) else pair
-                           for pair in (value.get("pairs") or [])]}
-    if not isinstance(value, dict) or set(value) - {*evidence.RECIPE_TYPES, "pairs"}:
-        raise _error(where, f"may name only {', '.join(evidence.RECIPE_TYPES)} and pairs.")
+                 **{group: [{key: ("{" + str(item) + "}" if key in ("mac", "ip") else item)
+                             for key, item in pair.items() if not (key == "from" and not item)}
+                            if isinstance(pair, dict) else pair
+                            for pair in (value.get(group) or [])]
+                    for group in ("pairs", "sightings")}}
+    if not isinstance(value, dict) or set(value) - {*evidence.RECIPE_TYPES, "pairs", "sightings"}:
+        raise _error(where, f"may name only {', '.join(evidence.RECIPE_TYPES)}, pairs and sightings.")
     types: dict[str, list[str]] = {}
     for kind in evidence.RECIPE_TYPES:
         if kind not in value:
@@ -493,7 +499,28 @@ def _check_identifiers(value: Any, where: str, requests: dict[str, dict[str, Any
                                           "single: each of its items is one interface.")
         checked_pairs.append({"from": pair["from"], "mac": _single_expression(pair["mac"], f"{place}.mac"),
                               "ip": _single_expression(pair["ip"], f"{place}.ip")})
-    return {"types": types, "pairs": checked_pairs}
+    # Sightings: MACs this system saw at addresses (an ARP table, DHCP leases, a wireless controller's clients),
+    # read from a follow-up of the record (one sighting per item) or from the record's own item. They never say
+    # what the record itself is; they corroborate a MAC two other records hold.
+    sightings = value.get("sightings") or []
+    if not isinstance(sightings, list) or len(sightings) > MAX_PAIRS:
+        raise _error(f"{where}.sightings", f"must be a list of up to {MAX_PAIRS} sightings.")
+    checked_sightings = []
+    for index, sighting in enumerate(sightings):
+        place = f"{where}.sightings[{index}]"
+        if not isinstance(sighting, dict) or not {"mac", "ip"} <= set(sighting) <= {"from", "mac", "ip"}:
+            raise _error(place, "must be {\"mac\", \"ip\"}, with \"from\": a follow-up of the record's items "
+                                "whose every item is one sighting (or left out to read the record's own item).")
+        source_of = sighting.get("from")
+        if source_of is not None:
+            child = requests.get(source_of)
+            if child is None or child.get("for_each") != source or child["single"]:
+                raise _error(f"{place}.from", f"must name a follow-up request of {source!r} (for_each) that is "
+                                              "not single: each of its items is one sighting.")
+        checked_sightings.append({"from": source_of or "",
+                                  "mac": _single_expression(sighting["mac"], f"{place}.mac"),
+                                  "ip": _single_expression(sighting["ip"], f"{place}.ip")})
+    return {"types": types, "pairs": checked_pairs, "sightings": checked_sightings}
 
 
 # --- items: one thing an answer lists, whatever its format ---
@@ -1104,6 +1131,9 @@ class Run:
         site = render(item, spec["site"]) if spec["site"] else ""
         if site:
             record["site"] = site
+        declared = evidence.form(render(item, spec["form"])) if spec.get("form") else ""
+        if declared:
+            record["form"] = declared
         record["evidence"] = self._evidence(spec, item, record)
         if spec.get("classes"):
             record["classes"] = dict(spec["classes"])
@@ -1138,7 +1168,7 @@ class Run:
             found.append(evidence.item("name", name))
         for address in record["identifiers"]["addresses"]:
             found.append(evidence.item("ip", address))
-        identifiers = spec.get("identifiers") or {"types": {}, "pairs": []}
+        identifiers = spec.get("identifiers") or {"types": {}, "pairs": [], "sightings": []}
         for kind, expressions in identifiers["types"].items():
             for expression in expressions:
                 head = expression.split("|")[0].strip().split(".")[0]
@@ -1152,6 +1182,14 @@ class Run:
                     continue   # one interface has one MAC; anything else is not a pair
                 for address in self.render.each(child, pair["ip"]):
                     found.append(evidence.item("mac", macs[0], carried=address, part=pair["from"]))
+        for sighting in identifiers.get("sightings") or []:
+            children = item.children.get(sighting["from"], []) if sighting["from"] else [item]
+            for child in children[:MAX_SIGHTINGS]:
+                macs = self.render.each(child, sighting["mac"])
+                if len(macs) != 1:
+                    continue
+                for address in self.render.each(child, sighting["ip"])[:4]:
+                    found.append(evidence.item("sighting", macs[0], carried=address, part=sighting["from"]))
         return evidence.clean([entry for entry in found if entry])
 
 
@@ -1229,6 +1267,16 @@ Keep values that change every poll (uptime, counters, last-polled times) out, or
 |since or |day. Fields named like passwords, tokens, keys or communities are never read, text lines that mention
 one are dropped, and nothing but the extracted values is kept. Only devices and servers are matched to the
 systems agents already know, by name and address; a record with a site is matched by full names and addresses.
+
+Identity, so each machine is shown once whichever sources report it. In a record: "form": "{type|map:...}" (vm,
+host, appliance, network or management), and "identifiers": {"serial": ["{serial}"], "smbios_uuid": ["{uuid}"],
+"mac": ["{mac|mac}"], "fqdn": ["{hostname}"], "sysname": ["{sysName}"], "ip": ["{ip}"], "pairs": [{"from":
+"<follow-up listing its interfaces>", "mac": "{mac}", "ip": "{address}"}], "sightings": [{"from": "<follow-up>",
+"mac": "{mac}", "ip": "{ip}"}]}. Pairs are the record's own interfaces and the addresses each carries. Sightings
+are MACs this system saw at addresses (an ARP table, DHCP leases, a wireless controller's clients; leave "from" out
+when each record item is one sighting); they say nothing about the record itself and help prove that records of
+two other sources are one machine. KnowItAll2 decides how much each value proves; the owner reviews what a recipe
+reads as identifiers (`knowitall2 source review`) before they can join records automatically.
 """
 
 

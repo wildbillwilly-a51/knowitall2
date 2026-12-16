@@ -289,6 +289,9 @@ def _run(memory: Memory, engine: Any, budget: int, run: str | None, report: Cata
     if not file_only:
         report.questions.update(review.reconcile(memory))
         report.questions.update({name: count for name, count in review.expire_tasks(memory).items() if count})
+        from ..sources import checks as machine_checks
+
+        report.questions.update({name: count for name, count in machine_checks.keep_up(memory).items() if count})
         unanswered = review.expire_unanswered(memory)
         if unanswered:
             report.questions["closed unanswered"] += unanswered

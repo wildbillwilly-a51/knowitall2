@@ -33,7 +33,7 @@ from typing import Any
 from ..paths import data_home
 from ..secrets import redact
 from ..store import Store, scrub
-from . import credentials
+from . import credentials, evidence
 from .http import SourceError, auth_spec, certificate_fingerprint, echoed, secret_parts
 
 FOLDER = "sources"
@@ -476,6 +476,11 @@ def review_identifiers(link_id: str, *, accept: bool = False) -> str:
                 for kind, expressions in sorted(types.items())]
         said += [f"MAC {{{pair['mac']}}} with addresses {{{pair['ip']}}} of each {pair['from']} item"
                  for pair in pairs]
+        said += [f"sightings: MAC {{{entry['mac']}}} seen at {{{entry['ip']}}} in each "
+                 f"{entry['from'] or 'record'} item (never the record's own identity)"
+                 for entry in (record.get("identifiers") or {}).get("sightings") or []]
+        if record.get("form"):
+            said.append(f"form from {', '.join(record['form'])}")
         lines.append(f"- {record['set']}: " + ("; ".join(said) if said else "names and addresses only (weak)"))
     revision = identity.revision(plan)
     if accept:
@@ -1090,6 +1095,8 @@ def _persist(store: Store, item: dict[str, Any], records: list[dict[str, Any]], 
                 snapshot["kind"] = kind
             if site:
                 snapshot["site"] = site
+            if record.get("form") in evidence.FORMS:
+                snapshot["form"] = record["form"]
             snapshot = _fit(_clean(snapshot))
             unchanged = (known and _canonical(previous) == _canonical(snapshot)
                          and before["system_id"] == system_id and before["name"] == scrub(name))
@@ -1176,7 +1183,30 @@ def describe_links(*, full: bool = True) -> str:
 
 
 def for_system(store: Store, system_id: str) -> list[dict[str, Any]]:
-    return [row for row in store.observations() if row["system_id"] == system_id and not row["gone_at"]]
+    """What linked sources report about a known system: the records of the machine the resolver attached to it
+    (docs/source-identity-design.md, phase 2), and records that are not machines, matched by name when polled."""
+
+    return _observed_for(store, [system_id]).get(system_id, [])
+
+
+def _observed_for(store: Store, system_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+    from . import resolve
+
+    wanted = set(system_ids)
+    found: dict[str, list[dict[str, Any]]] = {}
+    with store.snapshot():
+        resolution = resolve.view(store)
+        current = {row["id"]: row for row in store.observations() if not row["gone_at"]}
+        for system_id in wanted:
+            machine = resolution.for_system(system_id)
+            if machine is not None:
+                found[system_id] = [current[member.observation["id"]] for member in machine.members
+                                    if member.observation["id"] in current]
+        machines = set(resolution.observation_machine)
+        for row in current.values():
+            if row["id"] not in machines and row["system_id"] in wanted:
+                found.setdefault(row["system_id"], []).append(row)
+    return found
 
 
 def summary_line(row: dict[str, Any]) -> str:
@@ -1202,13 +1232,14 @@ def named(store: Store, query: str, system_ids: list[str]) -> list[dict[str, Any
 
     words = {word.casefold() for word in re.findall(r"[\w.:/-]+", query) if len(word) >= 3}
     ranked = []
+    named_rows = {row["id"] for rows in _observed_for(store, list(system_ids)).values() for row in rows}
     for row in store.observations():
         if row["gone_at"]:
             continue
         fields = row["data"].get("fields") or {}
         keys = (_keys(row["name"]) | _keys(str(fields.get("hostname") or ""))
                 | {part.strip().casefold() for part in str(fields.get("ip") or "").split(",") if part.strip()})
-        if row["system_id"] in system_ids:
+        if row["id"] in named_rows:
             ranked.append((0, row["name"].casefold(), row))
         elif words & keys:
             exact = row["name"].casefold() in words

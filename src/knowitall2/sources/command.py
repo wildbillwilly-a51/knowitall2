@@ -69,9 +69,17 @@ def add_parser(commands: argparse._SubParsersAction) -> None:
     polling.add_argument("id", nargs="?")
     removing = actions.add_parser("remove", help="unlink a source and delete its credential")
     removing.add_argument("id")
-    shadow = actions.add_parser("shadow", help="show what identity resolution would join, suggest and keep apart, "
-                                               "changing nothing")
+    shadow = actions.add_parser("shadow", aliases=["machines"],
+                                help="show which records are one machine, which known system each is, and what is "
+                                     "left for agents to check, changing nothing")
     shadow.add_argument("--json", action="store_true", help="print it as JSON")
+    for name, words in (("same", "say two records (or a record and a known system) are one machine"),
+                        ("apart", "say two records (or a record and a known system) are not one machine")):
+        saying = actions.add_parser(name, help=words + " (replaces what was said about them before)")
+        saying.add_argument("first", help="a record (obs-...), its binding (sb-...), or a system (sys-...)")
+        saying.add_argument("second")
+        saying.add_argument("--reason", required=True, help="what you saw that shows it, such as the MAC on the "
+                                                            "machine")
     scoping = actions.add_parser("scope", help="say which network a source's addresses belong to (sources mapped "
                                                "to one scope may corroborate each other's MAC addresses)")
     scoping.add_argument("id")
@@ -139,9 +147,30 @@ def _credential(arguments: argparse.Namespace) -> int:
     return 0
 
 
+def _now() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def run(arguments: argparse.Namespace) -> int:
     action = arguments.source_action
+    action = "shadow" if action == "machines" else action
     try:
+        if action in ("same", "apart"):
+            from . import assertions
+
+            store = Store.open(database_path())
+            try:
+                row = assertions.say(store, "same_as" if action == "same" else "not_same_as", arguments.first,
+                                     arguments.second, by="command line", reason=arguments.reason,
+                                     evidence=[arguments.reason], now=_now())
+            except assertions.AssertionError_ as exc:
+                raise SourceError(str(exc)) from None
+            finally:
+                store.close()
+            print(f"Recorded {row['id']}: {assertions.describe(row)}. Every computer reads it after its next sync.")
+            return 0
         if action == "list":
             print(describe_links())
             return 0
@@ -195,11 +224,9 @@ def run(arguments: argparse.Namespace) -> int:
                 gone = remove(store, arguments.id)
                 print(f"Unlinked {arguments.id}; {gone} records it reported are marked gone.")
             elif action == "shadow":
-                from . import polls_here, resolve
+                from . import resolve
 
-                if not polls_here():
-                    raise SourceError("Run this where the links are polled (on the server): what is waiting for a "
-                                      "second poll is known only there.")
+                # Every computer works this out from the synced evidence (phase 2), the server included.
                 found = resolve.resolve(store)
                 print(resolve.as_json(found) if arguments.json else resolve.describe(found))
             elif action == "scope":

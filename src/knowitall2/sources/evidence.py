@@ -11,6 +11,12 @@ the type, and only the types below exist.
 - *mac*: the MAC address of a real interface; joins only with corroboration (``pair``).
 - *weak*: names of any kind and IP addresses; never enough to join on their own.
 - *native*: a source's own key or its own UUIDs (vCenter's instance UUID): continuity inside that link only.
+- *sighting*: a MAC address another system saw at an IP address (a router's ARP table, DHCP leases, a wireless
+  controller's clients). It is never the identity of the record that reports it; it corroborates a MAC that two
+  other records hold (docs/source-identity-design.md, "Nobody has to sort records by hand").
+
+A record may also say what *form* of machine it is (``form``): a recipe declares it, and the resolver's own word
+lists are only a fallback for sources that do not.
 """
 
 from __future__ import annotations
@@ -20,7 +26,7 @@ import uuid
 from ipaddress import ip_address
 from typing import Any
 
-STRONG, MAC, WEAK, NATIVE = "strong", "mac", "weak", "native"
+STRONG, MAC, WEAK, NATIVE, SIGHTING = "strong", "mac", "weak", "native", "sighting"
 TYPES: dict[str, str] = {
     "serial": STRONG,          # a hardware serial number or service tag
     "smbios_uuid": STRONG,     # the system UUID the firmware reports (vCenter's bios_uuid, the guest's DMI UUID)
@@ -30,9 +36,23 @@ TYPES: dict[str, str] = {
     "fqdn": WEAK,              # a fully qualified name (the polling host name, a guest host name)
     "sysname": WEAK,           # the name a machine reports about itself
     "ip": WEAK,                # an address it is reached at or carries
+    "sighting": SIGHTING,      # a MAC this source saw at an address (value: the MAC; with: the address)
 }
 # Types a recipe may declare (the others come from the record itself: its name and match lists).
 RECIPE_TYPES = ("serial", "smbios_uuid", "instance_uuid", "mac", "fqdn", "sysname", "ip")
+# What form of machine a record is. Forms in one group can be the same machine as seen by two sources (a NAS one
+# source calls an appliance and another a physical server); a VM is never a physical machine, and a management
+# interface is only ever itself.
+FORMS = ("vm", "host", "appliance", "network", "management")
+FORM_GROUPS = {"vm": "virtual", "host": "physical", "appliance": "physical", "network": "physical",
+               "management": "management"}
+_FORM_WORDS = (
+    ("management", ("management", "bmc", "idrac", "drac", "ilo", "ipmi", "cimc", "imm", "xclarity", "oob")),
+    ("vm", ("vm", "virtual machine", "virtual", "guest", "container vm", "instance")),
+    ("network", ("network", "switch", "router", "firewall", "access point", "wireless", "network device")),
+    ("appliance", ("appliance", "nas", "storage", "camera", "printer", "ups", "pdu", "iot")),
+    ("host", ("host", "hypervisor", "physical", "bare metal", "baremetal", "server", "workstation", "hardware")),
+)
 
 _SERIAL_PLACEHOLDERS = {
     "0", "00000000", "none", "null", "n/a", "na", "unknown", "not specified", "not available", "default string",
@@ -143,6 +163,8 @@ def normalize(kind: str, value: Any) -> str | None:
         return mac(value)
     if kind == "ip":
         return address(value)
+    if kind == "sighting":
+        return mac(value)
     if kind in ("name", "fqdn", "sysname"):
         found = name(value)
         if found and kind == "fqdn" and "." not in found:
@@ -157,8 +179,8 @@ def item(kind: str, value: Any, *, carried: Any = None, part: str = "") -> dict[
     if kind not in TYPES:
         return None
     found = normalize(kind, value)
-    if found is None:
-        return None
+    if found is None or (kind == "sighting" and carried is None):
+        return None   # a sighting is a MAC *at an address*
     out = {"type": kind, "value": found}
     if carried is not None:
         ip = address(carried)
@@ -196,3 +218,26 @@ def unique_per_source(records: list[dict[str, Any]], kinds: tuple[str, ...] = ("
             if entry.get("type") in kinds:
                 holders.setdefault((entry["type"], entry["value"]), set()).add(str(record.get("key")))
     return {key: sorted(owners) for key, owners in holders.items() if len(owners) > 1}
+
+
+def form(value: Any) -> str:
+    """The form a recipe declares, as one of ``FORMS``, or "" when the text says none of them."""
+
+    text = " ".join(str(value or "").casefold().replace("_", " ").replace("-", " ").split())
+    if not text:
+        return ""
+    if text in FORMS:
+        return text
+    for found, words in _FORM_WORDS:
+        if any(text == word or text.startswith(word + " ") or text.endswith(" " + word) for word in words):
+            return found
+    return ""
+
+
+def compatible_forms(first: str, second: str) -> bool:
+    """Whether two records of these forms can be one machine; an unknown form is compatible with all but a
+    management interface, which is only ever the same as another management interface."""
+
+    if not first or first == "unknown" or not second or second == "unknown":
+        return "management" not in (first, second) or first == second
+    return FORM_GROUPS.get(first) == FORM_GROUPS.get(second)

@@ -345,6 +345,14 @@ class SourceTests(unittest.TestCase):
         self.assertIn("3 records (3 devices), 2 matched", listed)
 
 
+def store_rows(case):
+    store, _ = case.memory()
+    try:
+        return store.observations()
+    finally:
+        store.close()
+
+
 class InventorySourceTests(AppTestCase):
     def test_the_inventory_shows_polled_status_fields_and_devices_only_a_source_knows(self):
         fake = FakeLibreNMS()
@@ -361,7 +369,12 @@ class InventorySourceTests(AppTestCase):
             rows = {row["name"]: row for row in data["rows"]}
             self.assertEqual(("Up", "192.0.2.42", "linux 6.8.0"),
                              (rows["vault-node"]["status"], rows["vault-node"]["ip"], rows["vault-node"]["os"]))
-            self.assertTrue(rows["printer"]["id"].startswith("obs-"))
+            # A machine only a source knows is a row by its machine id (docs/source-identity-design.md, phase 2);
+            # its record's own id still opens the same page.
+            self.assertTrue(rows["printer"]["id"].startswith("sys-"))
+            printer = next(row for row in store_rows(self) if row["name"] == "printer")
+            status, same, _ = self.request("GET", f"/api/inventory/{printer['id']}")
+            self.assertEqual((200, rows["printer"]["id"]), (status, same["id"]))
             self.assertTrue(rows["printer"]["status"].startswith("Down"))
             _, page, _ = self.request("GET", f"/api/inventory/{vault}")
             self.assertEqual("LibreNMS", page["monitored"][0]["source"])

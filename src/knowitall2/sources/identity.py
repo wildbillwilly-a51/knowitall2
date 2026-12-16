@@ -208,7 +208,12 @@ def record_identifiers(store: Store, binding: dict[str, Any], record: dict[str, 
                                            "first_seen_at": now, "suspended_at": None, "gone_at": None,
                                            "updated_at": now})
         elif existing[key].get("suspended_at"):
-            _upsert(store, "identifiers", {**existing[key], "suspended_at": None, "updated_at": now})
+            resumed = {**existing[key], "suspended_at": None, "updated_at": now}
+            if key[0] == "ip" or key[2]:
+                # An address (or a MAC seen at one) that was missing from a poll and came back was not held without
+                # a break: another machine may have had it meanwhile, so its holding starts again now.
+                resumed["first_seen_at"] = now
+            _upsert(store, "identifiers", resumed)
         if PENDING_GONE + identifier in waiting:
             drop_pending(store, binding["observation_id"], PENDING_GONE + identifier)
     for key, row in existing.items():

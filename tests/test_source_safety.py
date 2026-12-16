@@ -44,8 +44,12 @@ class Home(unittest.TestCase):
 
 
 class ResolverEvidenceTests(Home):
-    """Two links, one record each, sharing an SMBIOS UUID: joined only when the evidence is current, from read
-    parts, in one scope and one site."""
+    """Two links, one record each, sharing an SMBIOS UUID: joined in one scope and one site. Values that are not
+    current (a link that has not polled recently, a part not read now, a record the last poll did not see) still
+    say what a machine is (phase 2: a source that stops answering must not split every machine it reports), and a
+    join resting on them says so."""
+
+    DATED = " (from the last values read)"
 
     def build(self, *, site_a="", site_b="", complete_at=NOW, part="", unread=()):
         with self.store.transaction():
@@ -78,17 +82,21 @@ class ResolverEvidenceTests(Home):
         self.build()
         self.assertEqual(1, len(self.joins()))
 
-    def test_a_link_that_has_not_polled_recently_joins_nothing(self):
+    def test_a_link_that_has_not_polled_recently_joins_on_its_last_values_and_says_so(self):
         self.build()
-        self.assertEqual([], self.joins(MOMENT + timedelta(hours=3)))
+        [current] = self.joins()
+        self.assertFalse(any(self.DATED in reason for reason in current["because"]))
+        [later] = self.joins(MOMENT + timedelta(hours=3))
+        self.assertTrue(all(reason.endswith(self.DATED) for reason in later["because"]))
 
     def test_records_at_different_sites_never_join(self):
         self.build(site_a="north", site_b="south")
         self.assertEqual([], self.joins())
 
-    def test_a_strong_identifier_from_a_part_not_read_now_joins_nothing(self):
+    def test_a_strong_identifier_from_a_part_not_read_now_joins_and_says_so(self):
         self.build(part="detail", unread=["detail"])
-        self.assertEqual([], self.joins())
+        [join] = self.joins()
+        self.assertTrue(all(reason.endswith(self.DATED) for reason in join["because"]))
 
     def test_a_suspended_identifier_joins_nothing_on_any_computer(self):
         self.build()
@@ -100,15 +108,17 @@ class ResolverEvidenceTests(Home):
         for value in ("192.0.2.38", "00:50:56:00:00:01", "005056000001", "10.20.30"):
             self.assertIsNone(evidence.serial(value))
 
-    def test_shadow_runs_only_where_the_links_are_polled(self):
+    def test_the_report_runs_on_every_computer(self):
+        # Phase 2: every computer works out the same machines from the synced evidence, so the report is not kept
+        # to the computer that polls (what waits for a second poll is synced as suspended identifiers).
         from argparse import Namespace
 
         from knowitall2.sources import command
 
         with mock.patch("knowitall2.connected.is_connected", return_value=True), \
-                mock.patch("sys.stderr") as errors:
-            self.assertEqual(1, command.run(Namespace(source_action="shadow", json=False)))
-        self.assertIn("where the links are polled", "".join(call.args[0] for call in errors.write.call_args_list))
+                mock.patch("sys.stdout") as printed:
+            self.assertEqual(0, command.run(Namespace(source_action="machines", json=False)))
+        self.assertIn("Nothing was changed.", "".join(call.args[0] for call in printed.write.call_args_list))
 
 
 class MovingRecipeLinksTests(Home):
@@ -256,19 +266,21 @@ class OwnershipAfterRestoreTests(Home):
 class CoverageTests(ResolverEvidenceTests):
     """Records kept but not seen by the last poll, or of a set it could not read whole, are not current evidence."""
 
-    def test_a_record_kept_but_not_seen_joins_nothing(self):
+    def test_a_record_kept_but_not_seen_joins_on_its_last_values_and_says_so(self):
         self.build()
         with self.store.transaction():
             self.store.connection.execute("UPDATE source_links SET coverage = ? WHERE id = 'src-0000000b'",
                                           (json.dumps({"sets": {}, "unseen": ["obs-src-0000000b"], "unseen_count": 1}),))
-        self.assertEqual([], self.joins())
+        [join] = self.joins()
+        self.assertTrue(all(reason.endswith(self.DATED) for reason in join["because"]))
 
-    def test_a_set_not_read_whole_joins_nothing(self):
+    def test_a_set_not_read_whole_joins_on_its_last_values_and_says_so(self):
         self.build()
         with self.store.transaction():
             self.store.connection.execute("UPDATE source_links SET failing = ? WHERE id = 'src-0000000b'",
                                           (json.dumps(["set:vms"]),))
-        self.assertEqual([], self.joins())
+        [join] = self.joins()
+        self.assertTrue(all(reason.endswith(self.DATED) for reason in join["because"]))
 
     def test_the_coverage_digest_is_the_same_on_a_copy_and_changes_with_what_it_covers(self):
         self.build()

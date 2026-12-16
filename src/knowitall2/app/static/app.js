@@ -2806,7 +2806,7 @@ function inventoryTable(rows, params, back, { matched = false } = {}) {
   return html`<div class="table-wrap"><table class="asset-table">
     <thead><tr>${columns.map(header)}${matched ? html`<th scope="col">Matched</th>` : ''}</tr></thead>
     <tbody>${sorted.map((row) => html`<tr>
-      <td class="nowrap">${statusDot(row.status)}</td>
+      <td class="nowrap">${statusDot(row.status, row)}</td>
       <td><a href="${inventoryUrl(row.id, back)}">${row.name}</a>${row.summary ? html`<div class="faint small clamp">${row.summary}</div>` : ''}</td>
       ${sites ? html`<td class="small">${row.site}</td>` : ''}
       <td>${row.type || html`<span class="faint">${row.kind}</span>`}</td>
@@ -2870,12 +2870,45 @@ async function inventoryList(params, token) {
 
 // Up or down, as a linked source last polled it; nothing when no source monitors it. A status the source did not
 // give, or one that is neither up nor down (Unknown, Suspended…), is shown as it is, never as Down.
-function statusDot(status) {
+// With the row, its age: since when it has been so, or, when its source has not completed a poll for twice its
+// interval, Unknown with when that source last finished one.
+function statusDot(status, row = {}) {
   if (!status) return html`<span class="faint" aria-label="Not monitored">–</span>`;
   const state = /^(up|powered on|connected)\b/i.test(status) ? 'up'
     : /^(down|powered off|disconnected|not responding)\b/i.test(status) ? 'down' : 'unknown';
   const word = /^up\b/i.test(status) ? 'Up' : /^down\b/i.test(status) ? 'Down' : status;
-  return html`<span class="status-dot ${state}" title="${status}"></span><span class="small">${word}</span>`;
+  const title = row.status_stale_since ? `Unknown: its source has not finished a poll since ${shortDay(row.status_stale_since)}`
+    : row.status_since ? `${status} since ${shortDay(row.status_since)}${row.status_source ? `, by ${row.status_source}` : ''}` : status;
+  return html`<span class="status-dot ${state}" title="${title}"></span><span class="small">${word}</span>`;
+}
+
+// How the records on this page came to be one machine, and records that may be the same machine but are kept
+// apart. Agents are asked to check those; the buttons are there for when you want them, and nothing waits on them.
+function identitySection(data) {
+  const identity = data.identity;
+  const checks = data.checks || [];
+  const records = identity ? identity.records : [];
+  const several = records.length > 1;
+  const byName = Boolean(identity && (identity.attached === 'name' || identity.attached === 'address'));
+  if (!several && !byName && !checks.length) return '';
+  const writable = !SERVER && !COMPUTER;
+  const how = !identity ? '' : identity.how === 'proven' ? 'Proven one machine'
+    : identity.how === 'confirmed' ? 'Confirmed one machine' : 'Matched by name, not proven';
+  return html`<section class="card asset-section identity" aria-labelledby="identity-head">
+    <div class="card-head"><h2 id="identity-head">Which machine this is</h2></div>
+    ${several ? html`<p>${how}: ${listWords(records.map((record) => record.name), 6)}.
+      ${identity.because.length ? html`<span class="faint small">${identity.because.join('; ')}</span>` : ''}</p>
+      ${identity.verifying ? html`<p class="faint small">An agent is asked to confirm this when it can look at the machine; nothing waits on you.</p>` : ''}` : ''}
+    ${byName ? html`<p>Matched to what agents know about ${data.name} by ${identity.attached}: ${listWords(identity.attach_because, 6)}.</p>` : ''}
+    ${writable && (several || byName) ? html`<div class="btn-row">${records.map((record) => html`<button type="button" class="btn small"
+        data-identity="apart_all" data-first="${record.id}" data-others="${[...(several ? record.others : []), ...(byName ? [data.id] : [])].join(' ')}">Not this machine: ${record.name}</button>`)}</div>` : ''}
+    ${checks.length ? html`<h3 class="monitored-title">May be the same machine</h3>
+      <ul class="plain-list">${checks.map((check) => html`<li><a href="${inventoryUrl(check.link)}">${check.name}</a>
+        <span class="faint small">${check.about} · ${check.why}</span>
+        ${writable ? html`<span class="btn-row"><button type="button" class="btn small" data-identity="same" data-first="${check.first}" data-second="${check.second}">Same machine</button>
+          <button type="button" class="btn small" data-identity="apart" data-first="${check.first}" data-second="${check.second}">Not the same</button></span>` : ''}</li>`)}</ul>
+      <p class="faint small">Agents are asked to check these when they can look at the machine. Until then they stay separate rows; nothing waits on you.</p>` : ''}
+  </section>`;
 }
 
 function fieldValue(row, links) {
@@ -2965,10 +2998,11 @@ async function inventoryRecord(id, params, token) {
       ${ssh ? html`<button type="button" class="btn small" data-copy="${ssh.detail}">${/^ssh\b/.test(ssh.detail) ? 'Copy SSH' : 'Copy command'}</button>` : ''}
       ${webUrl ? html`<a class="btn small" href="${webUrl}" target="_blank" rel="noopener noreferrer">Open web page</a>` : ''}
     </div></header>
-    ${data.only_monitored ? html`<div class="notice info">Only ${data.source || 'a linked source'} knows this ${data.kind === 'device' || data.kind === 'server' ? `${data.kind} so far. When agents work with it, its record fills in, and it is matched by name or address.` : 'so far; KnowItAll2 polls it, and agents find it when they search.'}</div>`
+    ${data.only_monitored ? html`<div class="notice info">Only ${data.source || 'a linked source'} ${(data.source || '').includes(' and ') ? 'know' : 'knows'} this ${data.kind === 'device' || data.kind === 'server' ? `${data.kind} so far. When agents work with it, its record fills in, and it is matched by name or address.` : 'so far; KnowItAll2 polls it, and agents find it when they search.'}</div>`
       : data.filled ? '' : data.unsupported ? html`<div class="notice">The memories this record was filled from were replaced or forgotten, so its values are not shown. It is filled in again in the background.</div>`
       : html`<div class="notice">This record has not been filled in yet. It shows what KnowItAll2 can already tell from its names and memories; the rest is filled in the background.</div>`}
     ${data.panels.length ? html`<div class="asset-panels">${data.panels.map((panel) => assetPanel(panel, data.links))}</div>` : ''}
+    ${identitySection(data)}
     ${(data.monitored || []).map((item) => monitoredSection(item, data.links))}
     ${(data.tables || []).map((table) => projectTable(table, data.links))}
     ${assetTable('Installed software and services', 'software', ['Name', 'Version', 'Ports', 'Notes'], data.software, (row) => html`
@@ -2997,6 +3031,20 @@ async function inventoryRecord(id, params, token) {
 }
 
 function wireAssetPage() {
+  main().querySelectorAll('[data-identity]').forEach((button) => button.addEventListener('click', async () => {
+    const body = { action: button.dataset.identity, first: button.dataset.first };
+    if (button.dataset.second) body.second = button.dataset.second;
+    if (button.dataset.others) body.others = button.dataset.others.split(' ').filter(Boolean);
+    button.disabled = true;
+    try {
+      const result = await api('/api/inventory/assert', { method: 'POST', body });
+      toast(result.message || 'Recorded.');
+      route({ scroll: false });
+    } catch (e) {
+      button.disabled = false;
+      toast(e.message, true);
+    }
+  }));
   main().querySelectorAll('[data-copy]').forEach((button) => button.addEventListener('click', async () => {
     try {
       await navigator.clipboard.writeText(button.dataset.copy);

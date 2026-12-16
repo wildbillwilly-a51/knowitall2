@@ -993,6 +993,40 @@ def inventory_home(query, body, match) -> dict[str, Any]:
         return _inventory_cache.get(store, lambda: assets.home(store))
 
 
+def inventory_assert(query, body, match) -> dict[str, Any]:
+    """Say two records are one machine, or not (or that one record is not the machine it was put with): an
+    assertion every computer's resolver reads after the next sync. Nobody has to; it is there when wanted."""
+
+    from ..sources import assertions
+
+    action = _text(body, "action").strip()
+    first = _text(body, "first").strip()
+    with open_store() as store:
+        now = Memory(store, agent=APP_AGENT).now()
+        try:
+            if action == "same":
+                assertions.say(store, "same_as", first, _text(body, "second").strip(), by="you in the Inventory",
+                               reason="", now=now)
+                message = "Recorded as one machine."
+            elif action == "apart":
+                assertions.say(store, "not_same_as", first, _text(body, "second").strip(), by="you in the Inventory",
+                               reason="", now=now)
+                message = "Recorded as separate machines."
+            elif action == "apart_all":
+                others = body.get("others") if isinstance(body, dict) else None
+                if not isinstance(others, list) or not all(isinstance(item, str) for item in others) or not others:
+                    raise MemoryInputError("Say which records it was put with.")
+                assertions.apart_from_all(store, first, others[:8], by="you in the Inventory",
+                                          reason="", now=now)
+                message = "Recorded as a separate machine."
+            else:
+                raise MemoryInputError("action must be same, apart or apart_all.")
+        except assertions.AssertionError_ as exc:
+            raise MemoryInputError(str(exc)) from None
+    _inventory_cache.clear()
+    return {"message": message}
+
+
 def inventory_record(query, body, match) -> dict[str, Any]:
     """One asset's record; the shared read projection for the computer and server dashboards."""
 
@@ -1401,6 +1435,7 @@ ROUTES: list[tuple[str, str, Any]] = [
     ("POST", r"/api/questions/(?P<id>[A-Za-z0-9_-]{1,40})/answer", answer_question),
     ("GET", r"/api/inventory", inventory_home),
     ("GET", r"/api/inventory/(?P<id>(?:sys|obs)-[0-9a-f]{12})", inventory_record),
+    ("POST", r"/api/inventory/assert", inventory_assert),
     ("GET", r"/api/knowledge", knowledge),
     ("GET", r"/api/knowledge/(?P<id>sys-[0-9a-f]{12})", knowledge_system),
     ("POST", r"/api/knowledge/(?P<id>sys-[0-9a-f]{12})/tell", knowledge_tell),

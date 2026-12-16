@@ -185,39 +185,44 @@ class ShadowTests(unittest.TestCase):
                 # ...and the camera software that names it is not that machine.
                 distinct = {(entry["system"], tuple(sorted(entry["records"]))) for entry in found["kept_distinct"]}
                 self.assertIn(("CameraApp", ("camera-box (vCenter)", "camera-box.example.net (LibreNMS)")), distinct)
-                # The NAS and the NVR VM both fit the vendor's system: neither is matched to it.
+                # The NAS and the NVR VM both fit the vendor's system: neither is attached to it.
                 conflicts = {tuple(sorted(entry["records"])): entry["reason"] for entry in found["conflicts"]}
-                self.assertIn(("nas-1.example.net (LibreNMS)",), conflicts)
-                self.assertFalse([entry for entry in found["suggestions"] if entry.get("system") == "Storage Vendor"])
-                # The powered-off NVR VM and its LibreNMS record are only a suggestion (names, no proof now).
-                pairs = [sorted(entry["records"] + entry.get("with", [])) for entry in found["suggestions"]]
-                self.assertIn(["nvr-vm (vCenter)", "nvr-vm.example.net (LibreNMS)"], pairs)
+                self.assertTrue(any("nas-1.example.net (LibreNMS)" in records and "Storage Vendor" in reason
+                                    for records, reason in conflicts.items()))
+                self.assertFalse([entry for entry in found["attached"] if entry["system"] == "Storage Vendor"])
+                # The powered-off NVR VM and its LibreNMS record share only their name and a MAC: one row, marked
+                # as matched by name, not proven.
+                self.assertIn(["nvr-vm (vCenter)", "nvr-vm.example.net (LibreNMS)"], self.names(found, "matched"))
+                self.assertNotIn(["nvr-vm (vCenter)", "nvr-vm.example.net (LibreNMS)"], self.names(found, "joins"))
                 # The hypervisor whose reported name is the other one's is never joined or suggested by name.
-                every = json.dumps(found["joins"] + found["suggestions"])
+                every = json.dumps(found["joins"] + found["matched"] + found["suggestions"])
                 self.assertNotIn("hv-a.example.net (LibreNMS)", every)
                 self.assertIn(("hv-a.example.net (LibreNMS)",), conflicts)
                 # A management card sharing its host's service tag joins nothing.
                 self.assertNotIn("SVCTAGA", every)
                 self.assertEqual(0, len([entry for entry in found["joins"] if "hv" in json.dumps(entry)]))
                 results.append({key: sorted(json.dumps(entry, sort_keys=True) for entry in value)
-                                for key, value in found.items() if key in ("joins", "conflicts", "kept_distinct")})
+                                for key, value in found.items()
+                                if key in ("joins", "matched", "attached", "conflicts", "kept_distinct")})
         self.assertEqual(results[0], results[1])
 
-    def test_without_a_shared_scope_or_a_review_a_mac_pair_is_only_a_suggestion(self):
+    def test_without_a_shared_scope_or_a_review_a_mac_pair_proves_nothing_and_names_only_suggest(self):
         self.link_monitor()
         item = self.link_vcenter(scope="", review=False)
+
+        def camera(found):
+            return next(entry for entry in found["suggestions"]
+                        if "camera-box.example.net (LibreNMS)" in entry["records"] + entry.get("with", []))
+
         found = resolve.resolve(self.store)
-        self.assertEqual([], found["joins"])
-        camera = next(entry for entry in found["suggestions"] if "camera-box.example.net (LibreNMS)" in entry["records"]
-                      + entry.get("with", []))
-        self.assertTrue(any("not reviewed" in reason for reason in camera["evidence"]))
+        self.assertEqual([], found["joins"] + found["matched"])
+        self.assertTrue(any("not reviewed" in reason for reason in camera(found)["evidence"]))
         sources.review_identifiers(item["id"], accept=True)
         sources.poll_one(self.store, sources.link(item["id"]))
         found = resolve.resolve(self.store)
-        self.assertEqual([], found["joins"])
-        camera = next(entry for entry in found["suggestions"] if "camera-box.example.net (LibreNMS)" in entry["records"]
-                      + entry.get("with", []))
-        self.assertTrue(any("network scope" in reason for reason in camera["evidence"]))
+        self.assertEqual([], found["joins"] + found["matched"])
+        # The same name in two networks is not the same machine: without one mapped scope it is only a suggestion.
+        self.assertTrue(any("network scope" in reason for reason in camera(found)["evidence"]))
 
     def test_a_cloned_mac_joins_nothing_and_nothing_is_written(self):
         self.vcenter.vms["vm-3"] = json.loads(json.dumps(self.vcenter.vms["vm-1"]))
@@ -254,7 +259,9 @@ class ShadowTests(unittest.TestCase):
                 "created_at": now, "withdrawn_at": None, "updated_at": now})
         found = resolve.resolve(self.store)
         self.assertEqual([], found["joins"])
-        self.assertTrue(any("not to be the same" in entry["reason"] for entry in found["conflicts"]))
+        # Said not to be the same: never one row, and never offered again.
+        every = json.dumps(found["joins"] + found["matched"] + found["suggestions"])
+        self.assertNotIn("camera-box.example.net (LibreNMS)", every)
 
     def test_provisional_ids_come_from_the_first_binding_and_repeat(self):
         self.link_monitor()
