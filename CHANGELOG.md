@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.20.1 (2026-12-16)
+
+- **ESXi hosts are known by their serials, so a hypervisor joins its monitor's
+  record on proof.** vCenter's REST API gives hosts only a name and state; from
+  vCenter 8.0 Update 3 the session KnowItAll2 already opens also reads a host's
+  summary by GET, and the vCenter recipe now reads each host's service tag,
+  UUID, vendor, model, ESXi version, cores, memory and boot day. On one
+  install, both hypervisors (one of which reports the other's name) join their
+  LibreNMS records by serial instead of waiting for an agent to check them.
+- **A management interface no longer hides its machine's serial.** A monitor
+  that reports the same service tag on a server and on its iDRAC (or iLO, BMC)
+  made the tag look like a clone, so it proved nothing. The tag now stays the
+  server's identity; the interface only reports it and stays its own row. Two
+  machines sharing a tag still prove nothing.
+- The recipe guide explains how to take one entry of a list as an identifier
+  (a single follow-up with `where`) and how to read vCenter properties its REST
+  API leaves out.
+
 ## 0.20.0 (2026-12-16)
 
 - **The Inventory shows each machine once, whichever sources report it, and

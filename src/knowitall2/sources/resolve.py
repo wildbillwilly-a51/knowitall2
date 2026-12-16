@@ -366,10 +366,23 @@ def _resolve(store: Store, *, now: datetime | None = None) -> Resolution:
         link = holding.get(row["binding_id"])
         if link is not None and evidence.TYPES.get(row["type"]) in (evidence.STRONG, evidence.MAC):
             holders[(link, "mac" if row["type"] == "mac" else row["type"], row["value"])].add(row["binding_id"])
-    clones = {key for key, owners in holders.items() if len(owners) > 1}
+    # Except one case: a management interface (an iDRAC, an iLO, a BMC) reports the serial of the machine it is
+    # part of. A strong value held by exactly one record that is not a management interface, and otherwise only by
+    # management interfaces, is that record's identity; the interfaces never take it (they only report it).
+    clones: set[tuple[str, str, str]] = set()
+    borrowed: set[tuple[str, str, str]] = set()   # (binding, type, value) a management interface only reports
+    for key, owners in holders.items():
+        if len(owners) < 2:
+            continue
+        machines = {owner for owner in owners if owner not in records or records[owner].form != "management"}
+        if key[1] != "mac" and len(machines) == 1:
+            borrowed.update((owner, key[1], key[2]) for owner in owners - machines)
+        else:
+            clones.add(key)
     for record in records.values():
         record.reported = set(record.strong)
-        record.strong = {(kind, value) for kind, value in record.strong if (record.link, kind, value) not in clones}
+        record.strong = {(kind, value) for kind, value in record.strong
+                         if (record.link, kind, value) not in clones and (record.id, kind, value) not in borrowed}
         record.pairs = {(mac, ip) for mac, ip in record.pairs if (record.link, "mac", mac) not in clones}
         record.macs = {mac for mac in record.macs if (record.link, "mac", mac) not in clones}
 

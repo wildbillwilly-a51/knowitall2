@@ -7,7 +7,8 @@ error text, virtual or locally administered addresses). A source cannot promote 
 the type, and only the types below exist.
 
 - *strong*: a hardware serial or service tag, an SMBIOS system UUID; equal values in two sources are the same
-  machine, provided each value is held by one record only (``unique_per_source``).
+  machine, provided each value is held by one record of its source only (``unique_per_source``), or by one machine
+  and management interfaces of it (an iDRAC reports its host's service tag; the resolver keeps the tag the host's).
 - *mac*: the MAC address of a real interface; joins only with corroboration (``pair``).
 - *weak*: names of any kind and IP addresses; never enough to join on their own.
 - *native*: a source's own key or its own UUIDs (vCenter's instance UUID): continuity inside that link only.

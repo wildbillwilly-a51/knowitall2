@@ -112,16 +112,42 @@ class VCenter(FakeVCenter):
                        "power_state": "POWERED_ON"},
                       {"host": "host-2", "name": "hv-b.example.net", "connection_state": "CONNECTED",
                        "power_state": "POWERED_ON"}]
+        # A host's summary as vCenter 8.0 U3's VI/JSON API answers it (GET, the session vCenter's sign-in opened);
+        # none until a test gives one, so the hosts are known by their names only (an older vCenter answers 404).
+        self.summaries: dict[str, dict] = {}
         handler = self.server.RequestHandlerClass
         original = handler.do_GET
         outer = self
 
         def do_GET(request):
-            if urlsplit(request.path).path == "/api/vcenter/host":
+            path = urlsplit(request.path).path
+            if path == "/api/vcenter/host":
                 return request.reply(200, outer.hosts)
+            if path.startswith("/sdk/vim25/8.0.3.0/HostSystem/") and path.endswith("/summary"):
+                found = outer.summaries.get(path.split("/")[5])
+                return request.reply(200, found) if found else request.reply(404, {})
             return original(request)
 
         handler.do_GET = do_GET
+
+
+def _summary(vendor, model, uuid, tag):
+    """A host summary's hardware part as VI/JSON gives it: the service tag is one of several identifying values,
+    told apart by their label (a Dell's "Serial number tag" holds no serial)."""
+
+    def info(label, value):
+        return {"_typeName": "HostSystemIdentificationInfo", "identifierValue": value,
+                "identifierType": {"_typeName": "ElementDescription", "label": label, "summary": label + " of it",
+                                   "key": label.replace(" ", "")}}
+
+    return {"_typeName": "HostListSummary",
+            "hardware": {"vendor": vendor, "model": model, "uuid": uuid, "memorySize": 64 * 1024 ** 3,
+                         "numCpuCores": 16,
+                         "otherIdentifyingInfo": [info("Asset Tag", ""), info("Service tag", tag),
+                                                  info("Serial number tag", "14[1]"), info("OEM specific string",
+                                                                                            "Dell System")]},
+            "config": {"product": {"fullName": "VMware ESXi 8.0.3 build-1"}},
+            "runtime": {"inMaintenanceMode": False, "bootTime": "2026-12-01T10:00:00Z"}}
 
 
 class ShadowTests(unittest.TestCase):
@@ -262,6 +288,44 @@ class ShadowTests(unittest.TestCase):
         # Said not to be the same: never one row, and never offered again.
         every = json.dumps(found["joins"] + found["matched"] + found["suggestions"])
         self.assertNotIn("camera-box.example.net (LibreNMS)", every)
+
+    def test_a_host_serial_from_vcenter_joins_its_monitor_record_despite_its_idrac_and_crossed_names(self):
+        # vCenter reads each ESXi host's service tag. The monitor reports the same tag on the host and on its
+        # management card: the card only reports its host's tag, so the tag is still the host's identity.
+        self.vcenter.summaries = {
+            "host-1": _summary("Dell Inc.", "PowerEdge R430", "4c4c4544-0000-0000-0000-00000000000a", "SVCTAGA"),
+            "host-2": _summary("Dell Inc.", "DD3300", "4c4c4544-0000-0000-0000-00000000000b", "SVCTAGB")}
+        self.link_monitor()
+        self.link_vcenter()
+        found = resolve.resolve(self.store)
+        joins = self.names(found, "joins")
+        # The hypervisor whose reported name is the other one's is joined on proof, not by name.
+        self.assertIn(["hv-a.example.net (LibreNMS)", "hv-a.example.net (vCenter)"], joins)
+        self.assertIn(["hv-b.example.net (LibreNMS)", "hv-b.example.net (vCenter)"], joins)
+        hv_a = next(entry for entry in found["joins"] if "hv-a.example.net (vCenter)" in entry["records"])
+        self.assertTrue(any("SVCTAGA" in reason for reason in hv_a["because"]))
+        # The management card stays its own row.
+        self.assertNotIn("hv-a-mgmt.example.net (LibreNMS)", json.dumps(found["joins"] + found["matched"]))
+        # And the host's page shows what vCenter read about the hardware.
+        host = next(row for row in self.store.observations() if row["name"] == "hv-a.example.net"
+                    and (row.get("data") or {}).get("fields", {}).get("type") == "VMware ESXi host")
+        self.assertEqual(("SVCTAGA", "PowerEdge R430", "VMware ESXi 8.0.3 build-1"),
+                         tuple(host["data"]["fields"].get(key) for key in ("serial", "model", "os")))
+
+    def test_a_serial_two_machines_of_one_source_share_is_still_a_clone(self):
+        # Two hosts (neither a management card) reporting one tag prove nothing, whatever vCenter says.
+        NETWORK["6"][0]["serial"] = "SVCTAGA"
+        try:
+            self.monitor.close()
+            self.monitor = FakeMonitor()
+            self.vcenter.summaries = {
+                "host-1": _summary("Dell Inc.", "PowerEdge R430", "4c4c4544-0000-0000-0000-00000000000a", "SVCTAGA")}
+            self.link_monitor()
+            self.link_vcenter()
+            found = resolve.resolve(self.store)
+        finally:
+            NETWORK["6"][0]["serial"] = "SVCTAGB"
+        self.assertFalse([entry for entry in found["joins"] if any("SVCTAGA" in reason for reason in entry["because"])])
 
     def test_provisional_ids_come_from_the_first_binding_and_repeat(self):
         self.link_monitor()

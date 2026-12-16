@@ -1276,7 +1276,15 @@ host, appliance, network or management), and "identifiers": {"serial": ["{serial
 are MACs this system saw at addresses (an ARP table, DHCP leases, a wireless controller's clients; leave "from" out
 when each record item is one sighting); they say nothing about the record itself and help prove that records of
 two other sources are one machine. KnowItAll2 decides how much each value proves; the owner reviews what a recipe
-reads as identifiers (`knowitall2 source review`) before they can join records automatically.
+reads as identifiers (`knowitall2 source review`) before they can join records automatically. To take one entry of
+a list (a host's identifying values, told apart by a label), use a single follow-up whose items are that list and
+whose where keeps the entry: {"name": "tag", "for_each": "hosts", "single": true, "items": "info", "where":
+{"{label}": ["Service tag"]}}, then "serial": ["{tag.value}"]. A serial a management interface (an iDRAC, an iLO)
+shares with the one machine it belongs to stays that machine's identity.
+
+vCenter: its REST API (/api/vcenter/...) gives hosts only a name and state. From vCenter 8.0 Update 3 the same
+session reads any property of a managed object by GET: /sdk/vim25/8.0.3.0/HostSystem/{host}/summary gives a host's
+vendor, model, UUID, ESXi version and identifying values (docs/recipes/vcenter.json reads its service tag).
 """
 
 
