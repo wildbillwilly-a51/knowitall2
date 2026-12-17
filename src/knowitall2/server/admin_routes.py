@@ -195,6 +195,18 @@ def _database_bytes(handler: Any) -> int:
     return total
 
 
+def _linked_sources() -> list[dict[str, Any]]:
+    """The systems this server polls, what each one's account may do and who changed it lately
+    (docs/live-reads-plan.md, 3a-1). A broken links file never stops the page."""
+
+    from .. import sources
+
+    try:
+        return sources.overview()
+    except (OSError, ValueError, sources.SourceError):
+        return []
+
+
 def _overview(handler: Any, query: dict[str, list[str]], body: dict[str, Any]) -> None:
     def work(store: Store) -> tuple[Any, None]:
         found = _signed_in(handler, store, change=False)
@@ -209,6 +221,7 @@ def _overview(handler: Any, query: dict[str, list[str]], body: dict[str, Any]) -
             "agents": accounts.connections(store),
             "codes": accounts.waiting_codes(store, now=handler.server.clock()),
             "reset_reminder": handler.server.reset_reminder,
+            "sources": _linked_sources(),
         }, None
 
     _run(handler, work)

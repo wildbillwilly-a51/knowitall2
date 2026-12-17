@@ -351,6 +351,7 @@ class AdminPageTests(unittest.TestCase):
         [agent] = overview["agents"]
         self.assertEqual((agent["name"], agent["agent"], agent["computer"]), ("Laptop - Codex", "codex", "laptop"))
         self.assertEqual(overview["server"]["memories"], 0)
+        self.assertEqual(overview["sources"], [])   # the linked systems card: none linked on this server
         status, _, _ = self.browser.request("POST", "/admin/api/agents/remove", {"id": agent["id"]})
         self.assertEqual(status, 200)
         with self.assertRaises(Exception):

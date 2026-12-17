@@ -138,7 +138,7 @@ class AppServer(ThreadingHTTPServer):
                 from ..paths import database_path
                 from ..store import Store
 
-                if sources.due():
+                if sources.due() or sources.rights_due():
                     store = Store.open(database_path())
                     try:
                         for report in sources.poll_due(store):

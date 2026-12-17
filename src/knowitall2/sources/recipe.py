@@ -17,7 +17,7 @@ import re
 import xml.etree.ElementTree as ElementTree
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 from . import evidence
 from .http import HttpClient, SourceError, auth_spec
@@ -59,6 +59,8 @@ _ACTIONS = {
     "import", "install", "upgrade", "request", "revert", "execute", "exec", "kill", "purge", "wipe", "destroy",
     "rollback", "trigger", "retry", "cancel", "poweroff", "apply", "approve", "deploy", "override", "unlock",
     "suspend", "erase", "reload", "flush", "drop", "truncate", "write", "push", "rotate", "revoke",
+    # Asking a system to look again is a change too: LibreNMS's GET .../discover schedules a rediscovery.
+    "discover", "rediscover", "rescan",
 }
 # For a parameter that names the operation (action=, type=, cmd=…), these are changes too.
 _ACTION_PARAMS = {"action", "type", "cmd", "command", "op", "operation", "method", "do", "verb", "mode"}
@@ -1017,6 +1019,12 @@ class Run:
                 raise SourceError(f"The recipe makes more than {MAX_REQUESTS} requests in one poll.")
             if "param" in pages:
                 params[pages["param"]] = str(page)
+            if target:
+                # A next page the source names is a request too: it must not ask for a change either.
+                split = urlsplit(target)
+                check_operation(unquote(split.path), {})
+                for key, value in parse_qsl(split.query, keep_blank_values=True):
+                    check_operation("", {key: value})
             response = self.client.fetch(target or path, None if target else params)
             shown = (target or path).split("?")[0]
             stats["requests"] += 1
@@ -1314,6 +1322,15 @@ class HttpConnector:
 
     def deadline_minutes(self, plan: dict[str, Any]) -> int:
         return int(plan.get("deadline_minutes") or DEFAULT_DEADLINE)
+
+    def rights(self, client: HttpClient) -> dict[str, Any] | None:
+        """What the account may do, where the kind of sign-in lets the system say (``sources.rights``)."""
+
+        if client.auth.get("type") == "vcenter":
+            from .rights import vcenter
+
+            return vcenter(client)
+        return None
 
     def collect(self, client: HttpClient, plan: dict[str, Any]) -> dict[str, Any]:
         """The records, and the record sets this poll could not read whole (a follow-up that lists them answered

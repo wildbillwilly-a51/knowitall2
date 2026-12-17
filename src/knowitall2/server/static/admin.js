@@ -280,6 +280,48 @@ function serverCard(data) {
     el("p", {}, el("a", { class: "button quiet", href: "/admin/api/backup", download: "" }, "Download a backup")));
 }
 
+const RIGHTS = {
+  read_only: ["ok", "Read-only"],
+  can_change: ["bad", "Can change things"],
+  unknown: ["warn", "Not known yet"],
+};
+
+function sourcesCard(data) {
+  const links = data.sources || [];
+  const list = links.length ? links.map((link) => {
+    const [tone, label] = RIGHTS[link.rights.status] || RIGHTS.unknown;
+    const poll = !link.linked ? "Not linked yet"
+      : link.last_poll ? `${link.ok ? "Worked" : "Failed"} ${when(link.last_poll)}` : "Not yet";
+    const settle = link.rights.status === "unknown" ? el("p", { class: "hint" }, link.rights.checks_itself
+      ? (link.enabled && link.linked ? "KnowItAll2 asks this system within the hour."
+        : "KnowItAll2 asks this system once it is linked and its polling is on.")
+      : "This system cannot say what its account may do: an agent checks the account on the system itself and "
+        + "records what it saw.") : null;
+    const changes = link.changes.length ? el("div", { class: "table-wrap" }, el("table", {},
+      el("thead", {}, el("tr", {}, ["When", "Who", "What"].map((title) => el("th", {}, title)))),
+      el("tbody", {}, link.changes.map((change) => el("tr", {},
+        el("td", { title: change.at }, when(change.at)), el("td", {}, change.by), el("td", {}, change.what))))))
+      : el("p", { class: "empty" }, "No changes recorded yet.");
+    return el("div", { class: "source" },
+      el("h3", {}, `${link.name} `, el("span", { class: "hint" }, `${link.label} · ${link.url}`)),
+      el("div", { class: "facts" },
+        el("div", { class: "fact" }, el("span", {}, "Last poll"), el("strong", { title: link.error || "" }, poll)),
+        el("div", { class: "fact" }, el("span", {}, "Polled"),
+          el("strong", {}, !link.enabled ? "Paused" : link.interval_minutes ? `Every ${link.interval_minutes} min` : "—")),
+        el("div", { class: "fact" }, el("span", {}, "Its account"), el("strong", {},
+          el("span", { class: `pill ${tone}` }, label)))),
+      el("p", { class: "hint" }, sentence(link.rights.words)),
+      settle,
+      el("h4", {}, "Recent changes"),
+      changes);
+  }) : [el("p", { class: "empty" }, "No systems are linked to this server.")];
+  return el("section", { class: "card" },
+    el("header", {}, el("h2", {}, "Linked systems"),
+      el("p", { class: "lead" }, "Systems this server reads for every agent. Agents set them up. Live questions "
+        + "will be asked only of a system whose account is read-only, unless you allow a specific one.")),
+    el("div", { id: "sources" }, ...list));
+}
+
 function accountCard() {
   const passwordBox = errorBox();
   const passwordForm = el("form", { onsubmit: async (event) => {
@@ -320,7 +362,7 @@ function overviewView(data) {
   const notice = data.reset_reminder ? el("div", { class: "notice", role: "note" },
     "The server was started with ", el("code", {}, "KNOWITALL2_RESET_ADMIN"), " in its compose file. "
     + "Empty that setting and restart the server, so it is not left in place.") : null;
-  show(...[notice, agentsCard(data), serverCard(data), accountCard()].filter(Boolean));
+  show(...[notice, agentsCard(data), sourcesCard(data), serverCard(data), accountCard()].filter(Boolean));
   startRefresh();
 }
 
@@ -331,6 +373,7 @@ async function refresh(whole) {
     const card = agentsCard(data);
     document.getElementById("codes")?.replaceWith(card.querySelector("#codes"));
     document.getElementById("agents")?.replaceWith(card.querySelector("#agents"));
+    document.getElementById("sources")?.replaceWith(sourcesCard(data).querySelector("#sources"));
   } catch (error) {
     if (error.status === 401) start();
   }

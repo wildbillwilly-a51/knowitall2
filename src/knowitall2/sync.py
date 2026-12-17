@@ -879,27 +879,44 @@ def note_all(store: Store, name: str) -> None:
 
 
 def server_went_back(store: Store, hello: dict[str, Any]) -> bool:
-    """Whether the server's memory went back since this computer last synced (a backup put back, a new volume).
+    """Whether everything here must be sent again: the server's memory went back since this computer last synced
+    (a backup put back, a new volume), or it cannot be shown not to have (``resend_reason``)."""
 
-    The server's change numbers only grow, so a next fetch that starts past
-    the server's newest change says so, with any server; and a server that
-    names its epoch says so when the epoch differs from the one kept here.
+    return resend_reason(store, hello) is not None
+
+
+def resend_reason(store: Store, hello: dict[str, Any]) -> str | None:
+    """Why everything here must be sent again, or None.
+
+    "went_back": the server says its memory went back. Its change numbers
+    only grow, so a next fetch that starts past the server's newest change
+    says so, with any server; a server that names its epoch says so when the
+    epoch differs from the one kept here; and one that checks histories says
+    so when this computer's is not on its own.
+
+    "unproven": nothing says the server went back, but this computer cannot
+    prove it did not: its first sync with a server that checks histories
+    after updating from a version that kept none, or progress an older
+    version here made without keeping one. The resend is then a check, not
+    a recovery, and the user is told so.
     """
 
     kept_history = history(store)
     if hello.get("history_valid") is False:
-        return True
+        return "went_back"
+    latest = hello.get("latest")
+    if isinstance(latest, int) and not isinstance(latest, bool) and cursor(store) > latest:
+        return "went_back"
+    epoch, kept = hello.get("epoch"), store.get_meta(EPOCH_KEY)
+    if isinstance(epoch, str) and bool(epoch) and kept is not None and kept != epoch:
+        return "went_back"
     if hello.get("history_tokens") == 1 and history_uncovered(store):
-        return True
+        return "unproven"
     previously_seen = (cursor(store) > 0 or store.get_meta(EPOCH_KEY) is not None or
                        store.connection.execute("SELECT 1 FROM sync_seen LIMIT 1").fetchone() is not None)
     if hello.get("history_tokens") == 1 and kept_history is None and previously_seen:
-        return True  # upgrade: never adopt an unverified positive cursor
-    latest = hello.get("latest")
-    if isinstance(latest, int) and not isinstance(latest, bool) and cursor(store) > latest:
-        return True
-    epoch, kept = hello.get("epoch"), store.get_meta(EPOCH_KEY)
-    return isinstance(epoch, str) and bool(epoch) and kept is not None and kept != epoch
+        return "unproven"  # upgrade: never adopt an unverified positive cursor
+    return None
 
 
 def keep_epoch(store: Store, hello: dict[str, Any]) -> None:

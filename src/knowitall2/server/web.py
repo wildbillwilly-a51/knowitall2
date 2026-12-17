@@ -286,7 +286,7 @@ class KnowItAll2Server(ThreadingHTTPServer):
             try:
                 from .. import sources
 
-                if sources.due():
+                if sources.due() or sources.rights_due():
                     store = self.open()
                     try:
                         for report in sources.poll_due(store):

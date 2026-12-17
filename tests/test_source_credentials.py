@@ -97,7 +97,7 @@ class CredentialTests(unittest.TestCase):
         self.assertIn(Path(sys.executable).name.casefold(), agents.casefold())   # Windows names ignore case
         self.assertNotIn("vault.txt", agents)   # an agent sees the program, not the command
         sources.set_credential(self.item["id"], TOKEN)   # and back to typed
-        self.assertEqual({"from": "typed"}, sources.link(self.item["id"])["credential"])
+        self.assertEqual("typed", sources.link(self.item["id"])["credential"]["from"])
 
     def test_the_program_is_kept_as_a_full_path_and_must_exist(self):
         found = credentials.checked({"from": "command", "argv": [Path(sys.executable).name, "-c", "pass"]})
@@ -161,7 +161,7 @@ class CredentialTests(unittest.TestCase):
             sources.set_credential_source(self.item["id"], {"from": "command", "argv": printing("", code=1)},
                                           check=True)
         self.assertTrue(self.secret_file().exists())
-        self.assertEqual({"from": "typed"}, sources.link(self.item["id"])["credential"])
+        self.assertEqual("typed", sources.link(self.item["id"])["credential"]["from"])
 
     def test_a_command_that_waits_is_stopped_with_what_it_started(self):
         marker = Path(self.temporary.name) / "child.pid"

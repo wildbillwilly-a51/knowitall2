@@ -26,6 +26,9 @@ def handle(request: dict[str, Any], opened: list[Any]) -> Any:
         return found.test(client, request["plan"])
     if operation == "discover":
         return found.discover(client)
+    if operation == "rights":
+        # What the system says its account may do (sources.rights); None when it cannot say.
+        return found.rights(client) if hasattr(found, "rights") else None
     if operation == "probe":
         arguments = request["arguments"]
         return probe(client, arguments["path"], arguments.get("params") or {}, arguments["format"],

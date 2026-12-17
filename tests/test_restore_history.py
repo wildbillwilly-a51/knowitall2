@@ -829,6 +829,36 @@ class RestoreHistoryTests(fixtures.TwoComputers):
             self.assertIsNotNone(store.connection.execute("SELECT 1 FROM sync_seen LIMIT 1").fetchone())
             self.assertTrue(connected.sync_now(store).resent)
 
+    def test_the_first_check_after_an_update_does_not_read_as_a_server_put_back(self):
+        # After updating from a version that kept no history, the one resend is a check: telling the user the
+        # server's memory had gone back sent them looking for a restore that never happened.
+        with self.on("b") as store:
+            store.connection.execute("DELETE FROM meta WHERE key IN (?, ?)", (sync.HISTORY_KEY, sync.EPOCH_KEY))
+            report = connected.sync_now(store)
+            self.assertEqual("unproven", report.resent_reason)
+            self.assertNotIn("gone back", report.describe())
+            self.assertIn("nothing was lost", report.describe())
+            again = connected.sync_now(store)
+            self.assertFalse(again.resent)
+            self.assertNotIn("sent its memories", again.describe())
+
+    def test_progress_an_older_version_made_is_checked_not_called_a_restore(self):
+        self.add("a", "Synthetic row an older version here fetched.")
+        self.sync("a")
+        with self.on("b") as store:
+            store.set_meta(sync.CURSOR_KEY, str(sync.cursor(store) + 1))
+            self.assertNotIn("gone back", connected.sync_now(store).describe())
+
+    def test_a_real_put_back_is_still_called_one(self):
+        backup = self.snapshot()
+        self.add("a", "Synthetic row the backup never held.")
+        self.sync("a")
+        self.restore(backup)
+        report = self.sync("a")
+        self.assertTrue(report.resent)
+        self.assertEqual("went_back", report.resent_reason)
+        self.assertIn("gone back", report.describe())
+
 
 class HistoryStorageTests(unittest.TestCase):
     def test_corrupt_local_history_fails_closed_without_erasing_it(self):

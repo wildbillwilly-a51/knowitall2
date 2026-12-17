@@ -50,6 +50,8 @@ STORED_CHARACTERS = 19_500
 HISTORY_KEPT = 12
 HISTORY_LINE = 240
 MAX_FIELD = 300
+CHANGES_KEPT = 50   # each link's recent changes (who and when), shown on the server's page
+COMMAND_LINE = "the command line"
 # How each field changes when a source does not say (docs/source-identity-design.md, "Changing state"): state keeps
 # its latest value and since when, a list changes once two polls agree, and everything else is spec.
 FIELD_CLASSES = {"status": "state", "other_addresses": "list"}
@@ -133,9 +135,10 @@ def link(link_id: str) -> dict[str, Any]:
 
 
 def _update(link_id: str, *, when: Any = None, before: Any = None, after: Any = None,
-            **changes: Any) -> dict[str, Any]:
+            note: tuple[str, str] | None = None, **changes: Any) -> dict[str, Any]:
     """Change one link, under the links lock; with ``when``, only if ``when(link)`` still holds. ``before(link)``
-    runs under the lock before the change (it may refuse it by raising), ``after(link)`` once it is saved."""
+    runs under the lock before the change (it may refuse it by raising), ``after(link)`` once it is saved. A
+    ``note`` (who, what) is added to the link's recent changes, which the server's page shows."""
 
     with _links_lock() as lock:
         if not lock.held:
@@ -148,6 +151,8 @@ def _update(link_id: str, *, when: Any = None, before: Any = None, after: Any = 
                 if before is not None:
                     before(item)
                 item.update(changes)
+                if note is not None:
+                    item["changes"] = _noted(item, *note)
                 _save_links(items)
                 if after is not None:
                     after(item)
@@ -155,11 +160,18 @@ def _update(link_id: str, *, when: Any = None, before: Any = None, after: Any = 
     raise SourceError(f"No linked source {link_id!r}.")
 
 
+def _noted(item: dict[str, Any], by: str, what: str) -> list[dict[str, str]]:
+    added = {"at": _now(), "by": _clean(" ".join(str(by or COMMAND_LINE).split()))[:80],
+             "what": _clean(str(what))[:300]}
+    kept = [earlier for earlier in (item.get("changes") or []) if isinstance(earlier, dict)]
+    return [*kept, added][-CHANGES_KEPT:]
+
+
 def _secret_path(link_id: str) -> Path:
     return folder() / f"{link_id}.secret"
 
 
-def set_credential(link_id: str, secret: str) -> None:
+def set_credential(link_id: str, secret: str, *, by: str = COMMAND_LINE) -> None:
     """Keep a typed credential in its own file, readable by this user only; never in the memory."""
 
     link(link_id)
@@ -180,10 +192,15 @@ def set_credential(link_id: str, secret: str) -> None:
             pass
 
     # Written under the same lock as the change, so a source set at the same time cannot be undone by it.
-    _update(link_id, before=write, credential={"from": "typed"}, credential_set=_now())
+    # Each credential typed in is told apart (``typed`` is new each time), so what was found about the account
+    # it signs in as (``rights``) never carries over to another one typed later, even within the same second.
+    _update(link_id, before=write, credential={"from": "typed", "typed": _secrets.token_hex(6)},
+            credential_set=_now(), config_rev=_secrets.token_hex(6),
+            note=(by, "credential typed in (never shown)"))
 
 
-def set_credential_source(link_id: str, source: dict[str, Any], *, check: bool = False) -> dict[str, Any]:
+def set_credential_source(link_id: str, source: dict[str, Any], *, check: bool = False,
+                          by: str = COMMAND_LINE) -> dict[str, Any]:
     """Read the credential at each use from a command (the user's password manager) or an environment variable,
     instead of a typed copy. Only the command line calls this, never an agent's tool. With ``check``, a command is
     tried first, and nothing changes if it fails. The new source is recorded before the typed copy is deleted
@@ -203,7 +220,8 @@ def set_credential_source(link_id: str, source: dict[str, Any], *, check: bool =
         except OSError:
             failed.append(str(_secret_path(link_id)))
 
-    item = _update(link_id, after=drop_typed, credential=found, credential_set=_now())
+    item = _update(link_id, after=drop_typed, credential=found, credential_set=_now(), config_rev=_secrets.token_hex(6),
+                   note=(by, f"credential now {credentials.describe({**item, 'credential': found}, full=False)}"))
     if failed:
         raise SourceError(f"The credential is now {credentials.describe(item)}, but the typed copy in {failed[0]} "
                           "could not be deleted; delete it yourself.")
@@ -243,7 +261,8 @@ def _has_credential(item: dict[str, Any]) -> None:
                           f"`knowitall2 source credential {item['id']}` in a terminal.")
 
 
-def add(kind: str, url: str, name: str = "", auth: Any = None, *, agent: bool = False) -> dict[str, Any]:
+def add(kind: str, url: str, name: str = "", auth: Any = None, *, agent: bool = False,
+        by: str = COMMAND_LINE) -> dict[str, Any]:
     """Register a source to link, and read its certificate: a self-signed one is pinned as it is now. Adding the
     same address again changes how it signs in (``auth``), for a web API; once a credential is set, only the user
     may change that (``agent`` calls cannot), so a credential is never sent in a way the user did not set up."""
@@ -251,6 +270,7 @@ def add(kind: str, url: str, name: str = "", auth: Any = None, *, agent: bool = 
     found = connector(kind)
     _must_poll_here()
     url = url.strip().rstrip("/")
+    _plain_address(url)
     checked = auth_spec(auth) if kind == "http" else None
     for item in links():
         if item["type"] == kind and item["url"].casefold() == url.casefold():
@@ -262,7 +282,8 @@ def add(kind: str, url: str, name: str = "", auth: Any = None, *, agent: bool = 
                                           f"only by the user: `knowitall2 source add {kind} {current['url']} --auth "
                                           "...` in a terminal.")
 
-                return _update(item["id"], before=refuse, auth=checked)
+                return _update(item["id"], before=refuse, auth=checked, config_rev=_secrets.token_hex(6),
+                               note=(by, f"sign-in changed to {checked.get('type')}"))
             return item
     fingerprint, trusted = certificate_fingerprint(url)
     item = {
@@ -271,6 +292,7 @@ def add(kind: str, url: str, name: str = "", auth: Any = None, *, agent: bool = 
         "url": url, "fingerprint": "" if trusted else fingerprint, "certificate": fingerprint,
         "plan": None, "added_at": _now(), "linked_at": None, "credential_set": None,
     }
+    item["changes"] = _noted(item, by, f"link added for {url}")
     if checked is not None:
         item["auth"] = checked
     with _links_lock() as lock:
@@ -280,8 +302,42 @@ def add(kind: str, url: str, name: str = "", auth: Any = None, *, agent: bool = 
     return item
 
 
+def _plain_address(url: str) -> None:
+    """An address holds no credential: a user or password before the host, or a query, would be kept and shown
+    with the link. The credential is set on its own (``knowitall2 source credential``)."""
+
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(url)
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc or parts.query or \
+            parts.fragment:
+        raise SourceError("Give the address without a user, password or query (such as https://nms.example.net); "
+                          "the credential is set on its own with `knowitall2 source credential`.")
+
+
+def shown_address(url: str) -> str:
+    """An address as the server's page shows it: never a user, password or query, even on a link made before
+    they were refused."""
+
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(str(url or ""))
+    host = parts.hostname or ""
+    if parts.port:
+        host += f":{parts.port}"
+    return f"{parts.scheme}://{host}{parts.path}" if parts.scheme else ""
+
+
+def note_account(link_id: str, account: str) -> None:
+    """Keep the mark of the credential a read used (``rights.mark``), so what was found about the account is void
+    once another credential is read."""
+
+    if link_exists(link_id) and link(link_id).get("account_mark") != account:
+        _update(link_id, account_mark=account)
+
+
 def _host(url: str) -> str:
-    return re.sub(r"^https?://", "", url).split("/")[0]
+    return re.sub(r"^https?://", "", url).split("/")[0].rsplit("@", 1)[-1]
 
 
 def remove(store: Store, link_id: str) -> int:
@@ -313,11 +369,20 @@ def remove(store: Store, link_id: str) -> int:
 # --- reading in a separate process, with a deadline ---
 
 
-def run_in_worker(item: dict[str, Any], operation: str, seconds: float, **extra: Any) -> Any:
-    """One read of a source in its own process: whatever happens inside, it ends by the deadline."""
+def run_in_worker(item: dict[str, Any], operation: str, seconds: float, *, account: list[str] | None = None,
+                  **extra: Any) -> Any:
+    """One read of a source in its own process: whatever happens inside, it ends by the deadline. The mark of the
+    credential it read with is kept with the link (and put in ``account``), never the credential."""
+
+    from . import rights
 
     started = time.monotonic()
     given = _credential(item, seconds=min(credentials.COMMAND_SECONDS, seconds / 2))
+    if given:
+        used = rights.mark(given)
+        if account is not None:
+            account.append(used)
+        note_account(item["id"], used)
     seconds -= time.monotonic() - started   # getting the credential counts against the deadline
     request = {"item": item, "secret": given, "operation": operation, **extra}
     package = str(Path(__file__).resolve().parents[2])
@@ -415,7 +480,7 @@ def test(link_id: str, plan: Any) -> dict[str, Any]:
     return _clean(run_in_worker(item, "test", TEST_SECONDS, plan=checked))
 
 
-def set_plan(store: Store, link_id: str, plan: Any) -> "PollReport":
+def set_plan(store: Store, link_id: str, plan: Any, *, by: str = COMMAND_LINE) -> "PollReport":
     """Check a plan, poll with it once, and only when that poll succeeds make it the link's plan: a plan that
     fails leaves the link as it was."""
 
@@ -428,13 +493,13 @@ def set_plan(store: Store, link_id: str, plan: Any) -> "PollReport":
         if not lock.held:
             raise SourceError("Another poll is running; try again in a minute.")
         # A plan queued before this one is replaced by it; one queued while it runs is newer, and waits.
-        report = _poll(store, link(link_id), plan=checked, pending=item.get("pending_id"))
+        report = _poll(store, link(link_id), plan=checked, pending=item.get("pending_id"), by=by)
     if report.error:
         raise SourceError(f"The plan was not saved: its first poll failed: {report.error}")
     return report
 
 
-def queue_plan(link_id: str, plan: Any) -> dict[str, Any]:
+def queue_plan(link_id: str, plan: Any, *, by: str = COMMAND_LINE) -> dict[str, Any]:
     """Check a plan and leave its first poll to the app's loop (an agent's tool call is stopped after two
     minutes; a first poll may take longer). The plan becomes the link's plan only if that poll succeeds."""
 
@@ -443,20 +508,20 @@ def queue_plan(link_id: str, plan: Any) -> dict[str, Any]:
     checked = _checked(item, plan)
     _has_credential(item)
     return _update(link_id, pending_plan=checked, pending_id=_secrets.token_hex(6), pending_at=_now(),
-                   pending_error=None)
+                   pending_error=None, pending_by=_clean(" ".join(str(by or COMMAND_LINE).split()))[:80])
 
 
-def set_scope(link_id: str, scope: str) -> dict[str, Any]:
+def set_scope(link_id: str, scope: str, *, by: str = COMMAND_LINE) -> dict[str, Any]:
     """The network a link's addresses belong to: two sources mapped to one scope may corroborate each other's
     MAC and address pairs (docs/source-identity-design.md). Only the user sets it, from the command line."""
 
     value = " ".join(str(scope or "").split())[:60]
     if value and not re.fullmatch(r"[\w .-]+", value):
         raise SourceError("A scope is a short name such as home or office-lan.")
-    return _update(link_id, scope=value)
+    return _update(link_id, scope=value, note=(by, f"network scope set to {value or '(none)'}"))
 
 
-def review_identifiers(link_id: str, *, accept: bool = False) -> str:
+def review_identifiers(link_id: str, *, accept: bool = False, by: str = COMMAND_LINE) -> str:
     """What a recipe reads as identifiers, in plain words; with ``accept``, the owner's review of it, for the
     current plan only (a changed plan needs a new review). Built-in connectors are reviewed with their code."""
 
@@ -484,7 +549,7 @@ def review_identifiers(link_id: str, *, accept: bool = False) -> str:
         lines.append(f"- {record['set']}: " + ("; ".join(said) if said else "names and addresses only (weak)"))
     revision = identity.revision(plan)
     if accept:
-        _update(link_id, identifiers_reviewed=revision)
+        _update(link_id, identifiers_reviewed=revision, note=(by, f"identifiers reviewed for plan {revision}"))
         lines.append(f"Recorded as reviewed for this plan ({revision}); it shows from the next poll.")
     elif item.get("identifiers_reviewed") == revision:
         lines.append("You reviewed this plan's identifiers.")
@@ -506,7 +571,7 @@ def export_link(link_id: str) -> dict[str, Any]:
     return {key: item[key] for key in _EXPORTED if key in item}
 
 
-def import_link(data: Any) -> dict[str, Any]:
+def import_link(data: Any, *, by: str = COMMAND_LINE) -> dict[str, Any]:
     """Stage a link exported from another computer: disabled, without a credential, not polled. It is enabled
     (``set_enabled``) only once the computer that polled it has stopped, so the two never both poll it."""
 
@@ -519,9 +584,11 @@ def import_link(data: Any) -> dict[str, Any]:
     url = str(data.get("url") or "").strip().rstrip("/")
     if not re.match(r"^https?://", url):
         raise SourceError("The exported link has no address.")
+    _plain_address(url)
     plan = _checked(data, data["plan"]) if data.get("plan") else None
     item = {key: data[key] for key in _EXPORTED if key in data}
     item.update(url=url, plan=plan, enabled=False, credential_set=None, imported_at=_now())
+    item["changes"] = _noted(item, by, "link imported (disabled)")
     if kind == "http":
         item["auth"] = auth_spec(data.get("auth"))
     with _links_lock() as lock:
@@ -536,14 +603,14 @@ def import_link(data: Any) -> dict[str, Any]:
     return item
 
 
-def set_enabled(link_id: str, enabled: bool) -> dict[str, Any]:
+def set_enabled(link_id: str, enabled: bool, *, by: str = COMMAND_LINE) -> dict[str, Any]:
     item = link(link_id)
     if enabled:
         _must_poll_here()
         if not item.get("plan"):
             raise SourceError(f"{link_id} has no plan yet.")
         _has_credential(item)
-    return _update(link_id, enabled=bool(enabled))
+    return _update(link_id, enabled=bool(enabled), note=(by, "polling enabled" if enabled else "polling disabled"))
 
 
 def handover(store: Store, link_id: str) -> str:
@@ -740,7 +807,33 @@ def poll_due(store: Store, *, now: float | None = None) -> list[PollReport]:
                 reports.append(_poll(store, item, plan=item["pending_plan"], pending=item.get("pending_id")))
             else:
                 reports.append(_poll(store, item))
+        _check_rights(now)
     return reports
+
+
+def _check_rights(now: float | None = None) -> None:
+    """Ask each system that can say what its link's account may do, when due (``rights.due``); one at a time,
+    after the polls, under the poll lock (so credential reads never overlap)."""
+
+    from . import rights
+
+    if not polls_here():
+        return
+    for item in links():
+        if rights.due(item, now):
+            try:
+                rights.check(item["id"], locked=True)
+            except (SourceError, OSError):
+                pass   # recorded as unknown by the check itself where it could be; tried again later
+
+
+def rights_due(now: float | None = None) -> bool:
+    """Whether a link's account should be checked now (``rights.due``): the loops then call ``poll_due`` even
+    when no poll is due."""
+
+    from . import rights
+
+    return polls_here() and any(rights.due(item, now) for item in links())
 
 
 def poll_one(store: Store, item: dict[str, Any]) -> PollReport:
@@ -759,7 +852,7 @@ def poll_one(store: Store, item: dict[str, Any]) -> PollReport:
 
 
 def _poll(store: Store, item: dict[str, Any], *, plan: dict[str, Any] | None = None,
-          pending: str | None = None) -> PollReport:
+          pending: str | None = None, by: str | None = None) -> PollReport:
     """One poll, with the lock held: read everything, store what changed, and only then (for a new ``plan``)
     make it the link's plan. A poll that fails changes nothing; a new plan that fails is dropped, and the link
     keeps its plan and its status. A queued plan is cleared only if it is still the one queued (``pending``):
@@ -794,8 +887,12 @@ def _poll(store: Store, item: dict[str, Any], *, plan: dict[str, Any] | None = N
             if plan is not None:
                 _update(item["id"], plan=previous[0], linked_at=previous[1])
             raise
+        if plan is not None:
+            who = by or item.get("pending_by") or COMMAND_LINE
+            _update(item["id"], note=(who, f"plan saved after its first poll ({connector(item['type']).label})"))
         if plan is not None and same:
-            _update(item["id"], when=same, pending_plan=None, pending_id=None, pending_at=None, pending_error=None)
+            _update(item["id"], when=same, pending_plan=None, pending_id=None, pending_at=None, pending_error=None,
+                    pending_by=None)
     except SourceError as exc:
         report = PollReport(item["name"], error=_safe(str(exc)))
     except Exception as exc:  # a bug never stops the app; it is reported like an unreadable source
@@ -806,7 +903,7 @@ def _poll(store: Store, item: dict[str, Any], *, plan: dict[str, Any] | None = N
         _update(item["id"], poll_requested=None)
     if plan is not None and report.error:
         if same:
-            _update(item["id"], when=same, pending_plan=None, pending_id=None, pending_at=None,
+            _update(item["id"], when=same, pending_plan=None, pending_id=None, pending_at=None, pending_by=None,
                     pending_error={"at": started, "message": report.describe()})
         entry = dict(status().get(item["id"]) or {})
         entry["attempt"] = int(entry.get("attempt") or 0) + 1   # a failed attempt breaks "two polls in a row"
@@ -1151,6 +1248,36 @@ def describe_report(report: PollReport, *, linked: bool = False) -> str:
     return line
 
 
+def overview() -> list[dict[str, Any]]:
+    """Each link as the server's page shows it: what it is, its last poll, what its account may do, and its recent
+    changes. Never a credential or where one is kept beyond its kind."""
+
+    from . import rights
+
+    found = status()
+    shown = []
+    for item in links():
+        state = found.get(item["id"]) or {}
+        record = rights.current(item)
+        try:
+            kind = label(item)
+        except SourceError:
+            kind = item.get("type")
+        name = re.sub(r"[^\s/@]+:[^\s/@]+@", "", _clean(str(item.get("name") or "")))
+        shown.append({
+            "id": item["id"], "name": name, "label": kind, "type": item.get("type"),
+            "url": shown_address(item.get("url")), "enabled": item.get("enabled") is not False,
+            "linked": bool(item.get("plan")),
+            "interval_minutes": (item.get("plan") or {}).get("interval_minutes"),
+            "last_poll": state.get("at"), "ok": state.get("ok"), "error": state.get("error"),
+            "rights": {"status": record.get("status"), "words": _clean(rights.describe(record)),
+                       "checks_itself": rights.checks_itself(item)},
+            "changes": [{key: _clean(str(entry.get(key) or "")) for key in ("at", "by", "what")}
+                        for entry in reversed(item.get("changes") or []) if isinstance(entry, dict)][:10],
+        })
+    return shown
+
+
 def describe_links(*, full: bool = True) -> str:
     """The links and their last poll; ``full`` (on this computer) shows a credential command in full, an agent sees
     only its program's name."""
@@ -1175,6 +1302,10 @@ def describe_links(*, full: bool = True) -> str:
         elif item.get("pending_error"):
             where += (f" The last new plan was not saved: its first poll failed "
                       f"({item['pending_error'].get('at')}): {item['pending_error'].get('message')}")
+        if plan:
+            from . import rights
+
+            where = where.rstrip(" .") + f". Account: {rights.describe(rights.current(item))}."
         lines.append(f"- {item['id']} {item['name']} ({item['type']}, {item['url']}): {where}")
     return "\n".join(lines)
 

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.22.0 (2026-12-17)
+
+- **What a linked system's account may do is known before live reads.**
+  Each link now records whether its account is read-only, can change
+  things, or is not known, bound to the link's address, sign-in and
+  credential. vCenter says so itself: KnowItAll2 reads the account's
+  effective role on the root folder and on every VM, host, datastore and
+  network it polls (GET only), daily and whenever the link changes. For a
+  system that cannot say (LibreNMS), an agent checks the account on the
+  system itself and records what it saw (`knowitall2 source rights`, or
+  the `sources` tool's `rights` action). Live reads (next) will work only
+  on a read-only account.
+- Each link keeps its recent changes and who made them (`--by` names an
+  agent on the command line). The server's page shows a "Linked systems"
+  card: each link, its last poll, its account's rights and recent changes.
+- Recipes may no longer ask a system to look again (`discover`,
+  `rediscover`, `rescan`): LibreNMS's GET `.../discover` schedules a
+  rediscovery.
+- The one resend after updating from a version that kept no sync history
+  no longer reads as if the server's memory had gone back. It is a check,
+  not a recovery: the sync says so and that nothing was lost. A server
+  that really went back (a backup put back, a new volume) is still called
+  that.
+
 ## 0.21.0 (2026-12-16)
 
 - **Machines and the software on them stay apart when memories are filed

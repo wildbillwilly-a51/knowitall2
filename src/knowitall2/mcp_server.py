@@ -369,13 +369,15 @@ TOOLS: list[dict[str, Any]] = [
             "http, the recipe guide and Inventory fields); 'probe' a path to see its structure (show lists paths "
             "to sample); write a recipe and 'test' it (nothing is stored); 'link' with the plan or recipe, which "
             "polls once and saves it only if that poll succeeds. 'list', 'poll' and 'remove' manage links. Every "
-            "read is a GET."
+            "read is a GET. 'rights' shows what a link's account may do (live reads will work only on a read-only "
+            "one); for a system that cannot say, check the account on the system itself and record it with rights "
+            "and evidence."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["list", "add", "discover", "probe", "test", "link", "poll",
-                                                      "remove"]},
+                                                      "remove", "rights"]},
                 "type": {"type": "string", "description": "For add: 'http' (any HTTP API, with a recipe) or "
                                                           "'librenms'."},
                 "url": {"type": "string", "description": "For add: its address, such as https://nms.example.net "
@@ -395,6 +397,11 @@ TOOLS: list[dict[str, Any]] = [
                 "show": {"type": "array", "items": {"type": "string"},
                          "description": "For probe: paths in each item to show up to 5 sample values of."},
                 "plan": {"type": "object", "description": "For test and link: the recipe (http) or plan."},
+                "rights": {"type": "string", "enum": ["read_only", "can_change"], "description": (
+                    "For rights: record your check of a system that cannot say what its account may do (such as "
+                    "LibreNMS): look the account up on the system itself first. Without it, rights shows them.")},
+                "evidence": {"type": "string", "description": "For rights: what you checked on the system itself "
+                                                              "(the account, its role or level, where you saw it)."},
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -695,6 +702,12 @@ def _learn(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
     return request_now(cwd=cwd, agent=memory.agent, reason=reason)
 
 
+def _who(memory: Memory) -> str:
+    """How a link's recent changes name an agent that made one through this tool."""
+
+    return f"agent {memory.agent}" if getattr(memory, "agent", None) else "an agent"
+
+
 def _sources(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
     from . import sources
     from .sources.http import SourceError
@@ -705,7 +718,8 @@ def _sources(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
             return sources.describe_links(full=False)
         if action == "add":
             item = sources.add(_required_string(arguments, "type"), _required_string(arguments, "url"),
-                               _optional_string(arguments, "name") or "", arguments.get("auth"), agent=True)
+                               _optional_string(arguments, "name") or "", arguments.get("auth"), agent=True,
+                               by=_who(memory))
             pinned = (f" Its certificate is self-signed and is now pinned: SHA-256 {item['fingerprint']}. Ask the "
                       "user to confirm this matches the server." if item["fingerprint"] else "")
             signs_in = sources.connector(item["type"]).needs_credential(item)
@@ -730,10 +744,18 @@ def _sources(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
             return json.dumps(sources.test(link_id, arguments.get("plan")), indent=1, ensure_ascii=False)
         if action == "link":
             # A first poll may take longer than a tool call may last, so the app's loop runs it.
-            sources.queue_plan(link_id, arguments.get("plan"))
+            sources.queue_plan(link_id, arguments.get("plan"), by=_who(memory))
             return ("The plan is checked and queued. The KnowItAll2 app polls it within a minute and saves it only "
                     "if that poll succeeds; use action 'list' to see the result (it names records not matched to "
                     "known systems in the Inventory).")
+        if action == "rights":
+            from .sources import rights
+
+            if arguments.get("rights") is None:
+                return f"{sources.link(link_id)['name']}: {rights.describe(rights.current(sources.link(link_id)))}"
+            record = rights.attest(link_id, str(arguments.get("rights")), str(arguments.get("evidence") or ""),
+                                   by=_who(memory))
+            return f"Recorded: {rights.describe(record)}"
         if action == "poll":
             sources.request_poll(link_id)
             return "Queued: the KnowItAll2 app polls it within a minute; action 'list' shows the result."

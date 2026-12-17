@@ -182,6 +182,8 @@ class SyncReport:
     uses: int = 0
     skipped: bool = False
     resent: bool = False  # the server's memory went back, so everything here was sent again
+    # Why (``sync.resend_reason``): "went_back", or "unproven" (a first check after an update; nothing was lost).
+    resent_reason: str | None = None
     problem: str | None = None
     # What kind of problem: "unreachable" (no answer), "refused" (the server answered with an error), "data" (the
     # server sent something this computer could not use) or "store" (this computer's memory store failed).
@@ -200,8 +202,15 @@ class SyncReport:
             parts.append(f"{self.refused} refused by the server")
         if self.unresolved:
             parts.append(f"{self.unresolved} unresolved rejection(s); use `knowitall2 sync --rejections`")
-        again = (" The server's memory had gone back (a backup put back, or a new start), so this computer sent "
-                 "all its memories again.") if self.resent else ""
+        if not self.resent:
+            again = ""
+        elif self.resent_reason == "unproven":
+            again = (" This computer could not yet show that it and the server agree on what was synced (its first "
+                     "sync since an update), so it sent its memories once for the server to check; the server "
+                     "keeps one copy of each, and nothing was lost.")
+        else:
+            again = (" The server's memory had gone back (a backup put back, or a new start), so this computer sent "
+                     "all its memories again.")
         return "Synced with the KnowItAll2 server: " + ", ".join(parts) + "." + again
 
 
@@ -537,9 +546,13 @@ def sync_now(store: Store, *, agent: str | None = None, remote: RemoteClient | N
                             # before history, with every base kept; its epoch and newest change still show a
                             # database put back.
                             sync.forget_history(store)
-                        if sync.server_went_back(store, hello):
+                        reason = sync.resend_reason(store, hello)
+                        if reason is not None:
                             sync.send_everything_again(store, forget_before=_days_ago(30))
                             report.resent = True
+                            # One that went back in any round decides what the user is told.
+                            if report.resent_reason != "went_back":
+                                report.resent_reason = reason
                         sync.keep_epoch(store, hello)
                         # Mixed versions: what an older version here skipped is fetched again, and what went to an
                         # older server without its new columns is sent again.
@@ -563,7 +576,7 @@ def sync_now(store: Store, *, agent: str | None = None, remote: RemoteClient | N
                                               "later") from None
                     except HistoryChanged:
                         sync.send_everything_again(store, forget_before=_days_ago(30))
-                        report.resent = True
+                        report.resent, report.resent_reason = True, "went_back"
                         if recovery == ROUNDS - 1:
                             raise RemoteError("the server's history kept changing; sync will retry later") from None
             except RemoteError as exc:

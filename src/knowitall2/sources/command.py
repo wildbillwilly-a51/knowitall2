@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ..paths import database_path
 from ..store import Store, StoreError
-from . import (add, check_credential, connector, describe_links, describe_report, discover, link, links, poll_one,
+from . import (COMMAND_LINE, add, check_credential, connector, describe_links, describe_report, discover, link, links, poll_one,
                probe, remove, review_identifiers, set_credential, set_credential_source, set_plan, set_scope, test,
                export_link, handover, import_link, set_enabled)
 from .http import SourceError
@@ -105,6 +105,24 @@ def add_parser(commands: argparse._SubParsersAction) -> None:
     handing = actions.add_parser("handover", help="stop polling a link on this computer because its server polls "
                                                   "it now (nothing it reported is marked gone)")
     handing.add_argument("id")
+    checking = actions.add_parser(
+        "rights", help="show what a link's account may do; check it now, or record an agent's check of it",
+        description="Live reads work only on a link whose account is read-only. A system that can say (vCenter) is "
+                    "checked by KnowItAll2 itself, daily and whenever the link changes; --check asks it now. For a "
+                    "system that cannot (LibreNMS), an agent looks the account up on the system itself and records "
+                    "what it saw with --read-only or --can-change and --evidence.")
+    checking.add_argument("id")
+    said = checking.add_mutually_exclusive_group()
+    said.add_argument("--check", action="store_true", help="ask the system now (systems that can say only)")
+    said.add_argument("--read-only", action="store_true", help="record an agent's check: the account only reads")
+    said.add_argument("--can-change", action="store_true", help="record an agent's check: it can change things")
+    checking.add_argument("--evidence", default="", help="what was checked on the system itself, and where")
+    # Who made a change, shown with the link on the server's page: an agent running these commands names itself.
+    for parser in (adding, credential_options, linking, scoping, reviewing, importing, checking,
+                   *(actions.choices[name] for name in ("enable", "disable"))):
+        parser.add_argument("--by", default=COMMAND_LINE, help="who makes this change (an agent's name), shown with "
+                                                               "the link's recent changes; with credential "
+                                                               "--command, put it before --command")
 
 
 def _json(value: str, what: str = "plan") -> object:
@@ -137,7 +155,7 @@ def _credential(arguments: argparse.Namespace) -> int:
                   else {"from": "env", "name": arguments.env})
         if arguments.username:
             source["username"] = arguments.username
-        item = set_credential_source(arguments.id, source, check=True)
+        item = set_credential_source(arguments.id, source, check=True, by=arguments.by)
         if source["from"] == "env":
             print(f"The credential for {item['name']} is now {credentials.describe(item)}. The KnowItAll2 app "
                   "must see this variable: set it where the app starts, then restart the app.")
@@ -149,7 +167,7 @@ def _credential(arguments: argparse.Namespace) -> int:
     print(f"Type the read-only credential for {item['name']} (an API token, or user:password for basic "
           "or vcenter sign-in). It is not shown, and it is kept only in a file on this computer.")
     secret = getpass.getpass("Credential: ")
-    set_credential(arguments.id, secret)
+    set_credential(arguments.id, secret, by=arguments.by)
     print("Saved.")
     return 0
 
@@ -196,8 +214,22 @@ def run(arguments: argparse.Namespace) -> int:
         if action == "list":
             print(describe_links())
             return 0
+        if action == "rights":
+            from . import rights
+
+            if arguments.check:
+                record = rights.check(arguments.id, by=arguments.by)
+            elif arguments.read_only or arguments.can_change:
+                if arguments.by == COMMAND_LINE:
+                    raise SourceError("An agent's check needs its name: add --by <agent>.")
+                record = rights.attest(arguments.id, rights.READ_ONLY if arguments.read_only else rights.CAN_CHANGE,
+                                       arguments.evidence, by=arguments.by)
+            else:
+                record = rights.current(link(arguments.id))
+            print(f"{link(arguments.id)['name']}: {rights.describe(record)}")
+            return 0
         if action == "add":
-            item = add(arguments.type, arguments.url, arguments.name, _auth(arguments.auth))
+            item = add(arguments.type, arguments.url, arguments.name, _auth(arguments.auth), by=arguments.by)
             print(f"Added {item['name']} as {item['id']}.")
             if item["fingerprint"]:
                 print(f"Its certificate is self-signed; it is pinned as SHA-256 {item['fingerprint']}.")
@@ -218,13 +250,13 @@ def run(arguments: argparse.Namespace) -> int:
             print(json.dumps(export_link(arguments.id), indent=1, ensure_ascii=False))
             return 0
         if action == "import":
-            item = import_link(_json(arguments.file, "exported link"))
+            item = import_link(_json(arguments.file, "exported link"), by=arguments.by)
             print(f"Staged {item['name']} as {item['id']}, disabled. Next: set its credential "
                   f"(knowitall2 source credential {item['id']} ...), stop it on the computer that polls it now "
                   f"(knowitall2 source handover {item['id']}), then knowitall2 source enable {item['id']}.")
             return 0
         if action in ("enable", "disable"):
-            item = set_enabled(arguments.id, action == "enable")
+            item = set_enabled(arguments.id, action == "enable", by=arguments.by)
             state = "enabled: it is polled from the next check" if action == "enable" else "disabled"
             print(f"{item['name']} is {state}.")
             return 0
@@ -235,7 +267,7 @@ def run(arguments: argparse.Namespace) -> int:
             elif action == "link":
                 item = link(arguments.id)
                 plan = connector(item["type"]).suggested_plan() if arguments.suggested else _json(arguments.plan)
-                print(describe_report(set_plan(store, arguments.id, plan), linked=True))
+                print(describe_report(set_plan(store, arguments.id, plan, by=arguments.by), linked=True))
             elif action == "poll":
                 targets = [link(arguments.id)] if arguments.id else [item for item in links() if item.get("plan")]
                 if not targets:
@@ -252,11 +284,11 @@ def run(arguments: argparse.Namespace) -> int:
                 found = resolve.resolve(store)
                 print(resolve.as_json(found) if arguments.json else resolve.describe(found))
             elif action == "scope":
-                item = set_scope(arguments.id, arguments.scope)
+                item = set_scope(arguments.id, arguments.scope, by=arguments.by)
                 print(f"{item['name']} is now in network scope {item.get('scope') or '(none)'}; it shows from its "
                       "next poll.")
             elif action == "review":
-                print(review_identifiers(arguments.id, accept=arguments.accept))
+                print(review_identifiers(arguments.id, accept=arguments.accept, by=arguments.by))
             elif action == "handover":
                 print(handover(store, arguments.id))
         finally:
