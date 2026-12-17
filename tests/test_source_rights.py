@@ -26,6 +26,9 @@ from knowitall2.store import Store
 VI = "/sdk/vim25/8.0.3.0"
 READ_ONLY_ROLE = {"_typeName": "AuthorizationRole", "roleId": -2, "system": True, "name": "ReadOnly",
                   "privilege": ["System.Anonymous", "System.Read", "System.View"]}
+# As vCenter 8.0.3 answers it: VI/JSON leaves out the empty privilege list.
+NO_ACCESS_ROLE = {"_typeName": "AuthorizationRole", "roleId": -5, "system": True, "name": "NoAccess",
+                  "info": {"label": "No access"}}
 ADMIN_ROLE = {"_typeName": "AuthorizationRole", "roleId": -1, "system": True, "name": "Admin",
               "privilege": ["System.Anonymous", "System.Read", "System.View", "VirtualMachine.Interact.PowerOff",
                             "Datastore.Delete"]}
@@ -43,6 +46,7 @@ class RightsVCenter(FakeVCenter):
         self.networks = [{"network": "network-1", "name": "LAN", "type": "STANDARD_PORTGROUP"},
                          {"network": "dvportgroup-1", "name": "Storage", "type": "DISTRIBUTED_PORTGROUP"}]
         self.vi = True
+        self.extra_roles = []
         self.reads = []
         handler = self.server.RequestHandlerClass
         original = handler.do_GET
@@ -66,7 +70,7 @@ class RightsVCenter(FakeVCenter):
                     return request.reply(200, {"_typeName": "ServiceContent", "rootFolder": {
                         "_typeName": "ManagedObjectReference", "type": "Folder", "value": "group-d1"}})
                 if rest == "AuthorizationManager/AuthorizationManager/roleList":
-                    return request.reply(200, [READ_ONLY_ROLE, ADMIN_ROLE])
+                    return request.reply(200, [NO_ACCESS_ROLE, READ_ONLY_ROLE, ADMIN_ROLE, *outer.extra_roles])
                 if rest.endswith("/effectiveRole"):
                     found = outer.roles.get(rest[:-len("/effectiveRole")])
                     return request.reply(200, found) if found is not None else request.reply(404, {})
@@ -120,6 +124,18 @@ class VCenterCheckTests(unittest.TestCase):
                     fake.roles["Datastore/datastore-1"] = [7]   # a role the role list does not name
                 with self.assertRaises(SourceError):
                     rights.vcenter(HttpClient(fake.url, auth={"type": "none"}))
+
+    def test_a_role_listed_without_privileges_counts_only_if_it_is_no_access_or_not_held(self):
+        # vCenter's own NoAccess role comes without its (empty) list: that is a complete answer.
+        self.fake.extra_roles.append({"_typeName": "AuthorizationRole", "roleId": 1001, "system": False,
+                                      "name": "Custom"})
+        self.assertEqual(rights.READ_ONLY, self.check()["status"])
+        self.fake.roles["VirtualMachine/vm-2"] = [-5]
+        self.assertEqual(rights.READ_ONLY, self.check()["status"])
+        # A role the account holds whose privileges are not given is never taken as none.
+        self.fake.roles["VirtualMachine/vm-2"] = [1001]
+        with self.assertRaises(SourceError):
+            self.check()
 
     def test_an_incomplete_answer_with_status_200_is_never_read_only(self):
         broken = {

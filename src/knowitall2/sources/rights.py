@@ -45,6 +45,7 @@ MAX_EVIDENCE = 600
 VI = "/sdk/vim25/8.0.3.0"
 # vCenter's read-only system privileges (the ReadOnly role holds exactly these).
 VCENTER_READ_ONLY = frozenset({"System.Anonymous", "System.View", "System.Read"})
+NO_ACCESS = -5   # vCenter's system role with no privileges, which VI/JSON lists without its (empty) list
 # The objects the link reads, by the Automation API's list and the managed object type VI/JSON knows them by.
 _VCENTER_LISTS = (("/api/vcenter/vm", "vm", "VirtualMachine", "VMs"),
                   ("/api/vcenter/host", "host", "HostSystem", "hosts"),
@@ -206,14 +207,20 @@ def vcenter(client: Any) -> dict[str, Any]:
     root = (content or {}).get("rootFolder") if isinstance(content, dict) else None
     if not isinstance(root, dict) or not root.get("value"):
         raise SourceError("vCenter did not name its root folder")
-    privileges: dict[int, set[str]] = {}
+    # VI/JSON leaves out an empty list: vCenter's own NoAccess role (-5) comes without "privilege". A role
+    # without its list is accepted only as that role, or when the account holds it nowhere (checked below).
+    privileges: dict[int, set[str] | None] = {}
     names: dict[int, str] = {}
     for role in _list(_get(client, f"{VI}/AuthorizationManager/AuthorizationManager/roleList"), "role list"):
         held = role.get("privilege")
-        if (not isinstance(role.get("roleId"), int) or isinstance(role.get("roleId"), bool)
-                or not isinstance(held, list) or not all(isinstance(found, str) for found in held)):
-            raise SourceError("vCenter's role list holds a role without its id or privileges")
-        privileges[role["roleId"]] = set(held)
+        if not isinstance(role.get("roleId"), int) or isinstance(role.get("roleId"), bool):
+            raise SourceError("vCenter's role list holds a role without its id")
+        if held is None:
+            privileges[role["roleId"]] = set() if role["roleId"] == NO_ACCESS and role.get("system") is True                 else None
+        elif isinstance(held, list) and all(isinstance(found, str) for found in held):
+            privileges[role["roleId"]] = set(held)
+        else:
+            raise SourceError("vCenter's role list holds a role whose privileges are not a list of names")
         names[role["roleId"]] = str(role.get("name") or role["roleId"])
     objects: list[tuple[str, str]] = [(str(root.get("type") or "Folder"), str(root["value"]))]
     counts: dict[str, int] = {}
@@ -238,6 +245,10 @@ def vcenter(client: Any) -> dict[str, Any]:
     unknown_roles = sorted(role for role in held if role not in privileges)
     if unknown_roles:
         raise SourceError(f"vCenter's role list does not name role {unknown_roles[0]}")
+    unlisted = sorted(role for role in held if privileges[role] is None)
+    if unlisted:
+        raise SourceError(f"vCenter's role list does not give the privileges of role {names[unlisted[0]]}, which "
+                          "the account holds")
     granted = set().union(*(privileges[role] for role in held)) if held else set()
     extra = sorted(granted - VCENTER_READ_ONLY)
     covered = "the root folder and " + ", ".join(f"{count} {label}" for label, count in counts.items()) \

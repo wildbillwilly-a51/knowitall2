@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.22.1 (2026-12-17)
+
+- **vCenter's account check works on a real vCenter.** It no longer stops
+  at vCenter's built-in NoAccess role, which vCenter lists without
+  privileges (an empty list is left out). A
+  role without its list is accepted only as that role, or when the
+  account holds it nowhere; a held role whose privileges are not given
+  still leaves the rights unknown.
+
 ## 0.22.0 (2026-12-17)
 
 - **What a linked system's account may do is known before live reads.**
