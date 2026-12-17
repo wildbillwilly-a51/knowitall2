@@ -2378,6 +2378,7 @@ class Store:
         self,
         *,
         kinds: Sequence[str] = (),
+        exclude_kinds: Sequence[str] = (),
         outcome: str | None = None,
         run_id: str | None = None,
         record_id: str | None = None,
@@ -2395,6 +2396,9 @@ class Store:
         if kinds:
             clauses.append(f"e.kind IN ({', '.join('?' * len(kinds))})")
             parameters.extend(kinds)
+        if exclude_kinds:
+            clauses.append(f"e.kind NOT IN ({', '.join('?' * len(exclude_kinds))})")
+            parameters.extend(exclude_kinds)
         for column, value in (("e.outcome", outcome), ("e.run_id", run_id)):
             if value is not None:
                 clauses.append(f"{column} = ?")

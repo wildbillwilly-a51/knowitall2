@@ -347,6 +347,214 @@ class ProfileTests(CatalogTestCase):
         self.assertEqual("signin", self.store.notes_for([result.record.id])[result.record.id]["facet"])
 
 
+class CatalogGuardTests(CatalogTestCase):
+    """The catalog guard (docs/source-identity-design.md): machines and the software on them stay apart, and
+    software is never given a name or address that identifies a machine."""
+
+    def add_machine(self, name, address, *, key="1", fqdn=True, site=""):
+        from knowitall2.sources import identity
+
+        now = self.clock()
+        link, observation = "src-test", f"obs-test{key}"
+        binding = identity.binding_id(link, "vms", key, 1)
+        with self.store.transaction():
+            data = {"fields": {"ip": address}, "kind": "server", **({"site": site} if site else {})}
+            self.store.put_observation(observation_id=observation, source="http", origin=link, name=name,
+                                       system_id=None, data=json.dumps(data), changed_at=now, seen_at=now)
+            identity._upsert(self.store, "source_bindings", {
+                "id": binding, "link_id": link, "record_set": "vms", "native_key": key, "generation": 1,
+                "revision": "", "observation_id": observation, "system_id": None, "decision": None, "reason": "",
+                "first_seen_at": now, "inactive_at": None, "updated_at": now})
+            for kind, value in (("name", name), ("fqdn", f"{name}.example.test"), ("ip", address)):
+                if kind == "fqdn" and not fqdn:
+                    continue
+                identity._upsert(self.store, "identifiers", {
+                    "id": identity.identifier_id(binding, kind, value, ""), "binding_id": binding, "type": kind,
+                    "value": value, "carried": "", "part": "", "first_seen_at": now, "suspended_at": None,
+                    "gone_at": None, "updated_at": now})
+        return binding
+
+    def software(self, name="Frigate", aliases=("Frigate NVR",)):
+        system_id = catalog.system_id_for(name)
+        self.store.upsert_system(system_id=system_id, name=name, area="Home, cameras, and media", kind="software",
+                                 aliases=list(aliases), now=self.clock())
+        return system_id
+
+    def test_a_machine_named_like_the_software_on_it_gets_its_own_system(self) -> None:
+        frigate = self.software()
+        record = self.save("The Frigate VM has 8 vCPUs and a passed-through GPU.", source="observed")
+        engine = FakeEngine(file=[{"notes": [note(record, "The Frigate VM's hardware", name="Frigate",
+                                                  area="Servers and virtual machines", kind="server",
+                                                  aliases=["Frigate NVR", "nvr01"], facet="about")]}])
+        report = self.run_catalog(engine)
+        self.assertEqual(1, report.new_systems)
+        filed = self.store.notes_for([record.id])[record.id]["system_id"]
+        self.assertNotEqual(frigate, filed)
+        self.assertEqual("server", self.store.system(filed)["kind"])
+        self.assertEqual("software", self.store.system(frigate)["kind"])   # never replaced through its id
+        self.assertEqual(["Frigate NVR"], self.store.system(frigate)["aliases"])
+
+    def test_software_is_never_given_a_machines_name_or_address(self) -> None:
+        self.add_machine("nvr01", "198.51.100.38")
+        record = self.save("Frigate on nvr01 (198.51.100.38) records the cameras.", source="observed")
+        later = self.save("Frigate keeps 14 days of recordings.", source="observed")
+        engine = FakeEngine(file=[{"notes": [
+            note(record, "Frigate records the cameras", name="Frigate", area="Home, cameras, and media",
+                 kind="software", aliases=["nvr01", "NVR01.example.test", "198.51.100.38", "Frigate NVR"]),
+            note(later, "Frigate keeps two weeks", name="Frigate", kind="software",
+                 aliases=["nvr01.example.test", "2001:db8::38", "frigate-app"]),
+        ]}])
+        self.run_catalog(engine)
+        [system] = [system for system in self.store.systems_list() if system["name"] == "Frigate"]
+        self.assertEqual(["Frigate NVR", "frigate-app"], system["aliases"])
+        self.assertTrue(catalog.machine_alias("nvr01.lan.example", catalog.machine_names(self.store)))
+        self.assertFalse(catalog.machine_alias("frigate.example.test", catalog.machine_names(self.store)))
+
+    def test_a_machine_keeps_its_own_names_and_addresses(self) -> None:
+        self.add_machine("nvr01", "198.51.100.38")
+        record = self.save("nvr01 is at 198.51.100.38.", source="observed")
+        engine = FakeEngine(file=[{"notes": [note(record, "Where nvr01 is", name="nvr01", kind="server",
+                                                  aliases=["198.51.100.38", "nvr01.example.test"], facet="where")]}])
+        self.run_catalog(engine)
+        [system] = [system for system in self.store.systems_list() if system["name"] == "nvr01"]
+        self.assertEqual(["198.51.100.38", "nvr01.example.test"], system["aliases"])
+
+    def test_a_chosen_system_must_have_been_shown_and_still_exist(self) -> None:
+        record = self.save("The cameras record to the NAS.", source="observed")
+        other = self.save("The NAS has four disks.", source="observed")
+        gone = self.software("Old NAS", aliases=())
+        late = catalog.system_id_for("Late system")
+
+        def meanwhile():
+            self.store.connection.execute("DELETE FROM systems WHERE id = ?", (gone,))
+            self.store.upsert_system(system_id=late, name="Late system", area="Other", kind="other", aliases=[],
+                                     now=self.clock())
+
+        engine = FakeEngine(file=[{"notes": [note(record, "Where the cameras record", system_id=gone),
+                                             note(other, "The NAS disks", system_id=late)]}],
+                            during={"file": meanwhile})
+        self.run_catalog(engine)
+        notes = self.store.notes_for([record.id, other.id])
+        self.assertIsNone(notes[record.id]["system_id"])   # removed while the model worked
+        self.assertIsNone(notes[other.id]["system_id"])    # never shown to it
+
+    def test_aliases_that_point_to_two_systems_join_neither(self) -> None:
+        first = self.software("Grafana", aliases=("dash",))
+        second = self.software("Prometheus", aliases=("metrics",))
+        record = self.save("The monitoring stack has dash and metrics.", source="observed")
+        engine = FakeEngine(file=[{"notes": [note(record, "The monitoring stack", name="Monitoring stack",
+                                                  kind="software", aliases=["dash", "metrics"])]}])
+        self.run_catalog(engine)
+        filed = self.store.notes_for([record.id])[record.id]["system_id"]
+        self.assertNotIn(filed, (first, second))
+        self.assertEqual("Monitoring stack", self.store.system(filed)["name"])
+
+    def test_describing_software_keeps_an_old_machine_alias_but_adds_none_and_keeps_new_ones(self) -> None:
+        self.add_machine("nvr01", "198.51.100.38")
+        frigate = self.software(aliases=("nvr01", "Frigate NVR"))
+        record = self.save("Frigate detects people.", source="observed")
+        self.store.set_note(record.id, headline="Frigate detects people", system_id=frigate, facet="about",
+                            written_by="catalog", now=self.clock())
+        engine = FakeEngine(
+            profile=[{"systems": [{"id": frigate, "summary": "Camera recorder.", "gaps": [],
+                                   "aliases": ["nvr01", "198.51.100.38", "nvr01.example.test", "Frigate NVR"]}]}],
+            during={"profile": lambda: self.store.upsert_system(
+                system_id=frigate, name="Frigate", area="Home, cameras, and media", kind="software",
+                aliases=["frigate-app"], now=self.clock())})
+        self.run_catalog(engine)
+        self.assertEqual(["nvr01", "Frigate NVR", "frigate-app"], self.store.system(frigate)["aliases"])
+
+    def test_a_name_two_systems_share_files_under_neither(self) -> None:
+        first = self.software("Grafana", aliases=("dash",))
+        second = self.software("Prometheus", aliases=("dash",))
+        record = self.save("dash shows the graphs.", source="observed")
+        engine = FakeEngine(file=[{"notes": [note(record, "The dash", name="dash", kind="software")]}])
+        self.run_catalog(engine)
+        self.assertNotIn(self.store.notes_for([record.id])[record.id]["system_id"], (first, second))
+
+    def test_a_machines_name_on_software_never_decides_where_a_memory_is_filed(self) -> None:
+        self.add_machine("nvr01", "198.51.100.38")
+        frigate = self.software(aliases=("nvr01", "Frigate NVR"))
+        record = self.save("nvr01 has 32 GB of memory.", source="observed")
+        engine = FakeEngine(file=[{"notes": [note(record, "nvr01's memory", name="Recorder", kind="software",
+                                                  aliases=["nvr01"])]}])
+        self.run_catalog(engine)
+        self.assertNotEqual(frigate, self.store.notes_for([record.id])[record.id]["system_id"])
+        [shown] = [text for step, text in engine.inputs if step == "file"]
+        self.assertIn("Frigate (software, Home, cameras, and media); also called Frigate NVR\n", shown)
+
+    def test_a_machine_named_by_its_host_name_is_filed_under_the_known_machine(self) -> None:
+        from knowitall2.sources import resolve
+
+        self.add_machine("nvr01", "198.51.100.38")
+        known = catalog.system_id_for("nvr01")
+        self.store.upsert_system(system_id=known, name="nvr01", area="Servers and virtual machines", kind="server",
+                                 aliases=[], now=self.clock())
+        resolve.forget_cached()
+        record = self.save("nvr01.example.test has a GPU passed through.", source="observed")
+        engine = FakeEngine(file=[{"notes": [note(record, "The GPU", name="nvr01.example.test", kind="server",
+                                                  area="Servers and virtual machines")]}])
+        report = self.run_catalog(engine)
+        self.assertEqual((known, 0), (self.store.notes_for([record.id])[record.id]["system_id"], report.new_systems))
+
+    def test_one_batch_naming_a_source_machine_two_ways_makes_one_system_in_either_order(self) -> None:
+        from knowitall2.sources import resolve
+
+        for fqdn, order in ((True, (0, 1)), (True, (1, 0)), (False, (0, 1)), (False, (1, 0))):
+            with self.subTest(fqdn=fqdn, order=order):
+                self.store.connection.execute("DELETE FROM identifiers")
+                self.add_machine("nvr01", "198.51.100.38", fqdn=fqdn)   # without it, only its short name is known
+                for system in self.store.systems_list():
+                    self.store.connection.execute("DELETE FROM systems WHERE id = ?", (system["id"],))
+                resolve.forget_cached()
+                records = [self.save(f"nvr01 note {fqdn} {order} one.", source="observed"),
+                           self.save(f"nvr01.example.test note {fqdn} {order} two.", source="observed")]
+                proposals = [note(records[0], "nvr01", name="nvr01", kind="server"),
+                             note(records[1], "nvr01 by host name", name="nvr01.example.test", kind="server")]
+                self.run_catalog(FakeEngine(file=[{"notes": [proposals[index] for index in order]}]))
+                filed = self.store.notes_for([record.id for record in records])
+                self.assertEqual(1, len({filed[record.id]["system_id"] for record in records}))
+                self.assertEqual(1, len(self.store.systems_list()))
+
+    def test_a_short_name_never_files_a_machine_under_one_at_another_site(self) -> None:
+        from knowitall2.sources import resolve
+
+        self.add_machine("nvr01", "198.51.100.38", key="1", fqdn=False, site="Site A")
+        known = catalog.system_id_for("nvr01")
+        self.store.upsert_system(system_id=known, name="nvr01", area="Servers and virtual machines", kind="server",
+                                 aliases=[], now=self.clock())
+        self.add_machine("nvr01.b.test", "203.0.113.38", key="2", fqdn=False, site="Site B")
+        resolve.forget_cached()
+        self.assertIsNone(resolve.work(self.store).machine("obs-test2").system)   # the resolver keeps it apart
+        for aliases in ([], ["nvr01"]):
+            with self.subTest(aliases=aliases):
+                self.store.connection.execute("DELETE FROM systems WHERE id != ?", (known,))
+                record = self.save(f"nvr01.b.test is the recorder at site B {aliases}.", source="observed")
+                self.run_catalog(FakeEngine(file=[{"notes": [note(record, "Site B's recorder", name="nvr01.b.test",
+                                                                  kind="server", aliases=aliases)]}]))
+                filed = self.store.notes_for([record.id])[record.id]["system_id"]
+                self.assertNotEqual(known, filed)
+                resolve.forget_cached()
+                self.assertEqual(filed, resolve.work(self.store).machine("obs-test2").system["id"])
+
+    def test_a_machine_is_never_confirmed_as_software(self) -> None:
+        from knowitall2.sources import assertions, identity, resolve
+
+        binding = self.add_machine("nvr01", "198.51.100.38")
+        frigate = self.software()
+        with self.assertRaises(assertions.AssertionError_):
+            assertions.say(self.store, "same_as", binding, frigate, by="codex", now=self.clock())
+        # One written before this check (or by an older computer) is not followed.
+        with self.store.transaction():
+            identity._upsert(self.store, "assertions", {
+                "id": "as-legacy", "kind": "same_as", "subject": frigate, "object": binding, "by_whom": "codex",
+                "reason": "", "evidence": "[]", "created_at": self.clock(), "withdrawn_at": None,
+                "updated_at": self.clock()})
+        resolve.forget_cached()
+        machine = resolve.work(self.store).machine(binding)
+        self.assertTrue(machine is None or machine.system is None or machine.system["id"] != frigate)
+
+
 class QuestionFlowTests(CatalogTestCase):
     def setUp(self) -> None:
         super().setUp()

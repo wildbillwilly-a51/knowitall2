@@ -588,6 +588,8 @@ def _resolve(store: Store, *, now: datetime | None = None) -> Resolution:
     for (first, second), row in effective.items():
         for binding, system_id in ((first, second), (second, first)):
             if binding in records and system_id in system_by_id:
+                if system_by_id[system_id]["kind"] in NOT_MACHINES:
+                    continue   # a machine is never confirmed as software or a service (the catalog guard)
                 if row["kind"] == "same_as":
                     told[binding] = system_id
                 else:

@@ -2592,6 +2592,275 @@ class TwoPassTests(LearningTestCase):
         self.assertEqual(1, report.outcomes["kept (repeat would lose details)"])
         kept = self.store.get(lesson.id)
         self.assertEqual({}, self.store.reviewed([member_key(kept)]))
+        [check] = self.repeat_checks()
+        self.assertEqual(("review", "k-0000000000", None, False, ["no target"]),
+                         (check["details"]["path"], check["details"]["named"], check["details"]["target"],
+                          check["details"]["shown"], check["details"]["refused"]))
+        self.assertEqual("kept (repeat would lose details)", check["outcome"])
+
+    # The journal says which memory a repeat was called a repeat of, and why it was or was not folded (2026-12-16:
+    # 1,864 near-repeats kept beside what they repeat in 17 days, with neither recorded). Nothing it records
+    # changes what the pass decides.
+
+    def repeat_checks(self) -> list[dict]:
+        return self.store.events(kinds=["repeat_check"], oldest_first=True)
+
+    def test_a_kept_near_repeat_records_its_target_and_why_without_any_text(self) -> None:
+        self.sample_log().write(self.log_path, idle=False)
+        known = self.memory.remember("On the homelab router, dnsmasq needs a restart.",
+                                     subjects=["router", "dnsmasq"]).record
+        self.learn(FakeEngine([[self.DNSMASQ]]), quick=True)
+        [lesson] = self.provisional()
+        quiet_longer(self.log_path)
+        report = self.learn(FakeEngine(finals=[{"reviews": [review("p1", "retire", retire_reason="repeat",
+                                                                   repeat_of=known.id)], "memories": []}]))
+        self.assertEqual({"kept (repeat would lose details)": 1}, dict(report.outcomes))
+        [check] = self.repeat_checks()
+        details = check["details"]
+        self.assertEqual("kept (repeat would lose details)", check["outcome"])
+        self.assertEqual([lesson.id, known.id], check["record_ids"])
+        from knowitall2.learning.maintenance import member_key
+        self.assertEqual(("review", known.id, known.id, True, member_key(known), "active"),
+                         (details["path"], details["named"], details["target"], details["shown"],
+                          details["target_version"], details["target_status"]))
+        # The path /etc/config/dhcp and the word "editing" are what the known memory lacks.
+        self.assertFalse(details["hard_details_kept"])
+        self.assertLess(details["word_share"], 1.0)
+        self.assertIn("hard details missing", details["refused"])
+        self.assertIn("words missing", details["refused"])
+        self.assertEqual((True, False, False), (details["same_filing"], details["users_words"],
+                                                details["shadow_fold"]))
+        self.assertNotIn("dnsmasq", json.dumps(check["details"]))   # no memory's words in the journal
+        self.assertEqual("active", self.store.get(lesson.id).status)
+
+    def test_a_repeat_the_checks_fold_is_recorded_as_folded(self) -> None:
+        self.sample_log().write(self.log_path, idle=False)
+        known = self.memory.remember("OpenWrt 23.05.3 runs on the homelab router.", subjects=["router"],
+                                     source="observed").record
+        self.learn(FakeEngine([[self.ROUTER]]), quick=True)
+        [router] = self.provisional()
+        quiet_longer(self.log_path)
+        self.learn(FakeEngine(finals=[{"reviews": [review("p1", "confirm")], "memories": []}],
+                              checks=[{"decisions": [{"index": 0, "action": "repeat", "known_id": known.id,
+                                                      "text": "", "reason": "same"}]}]))
+        self.assertEqual("superseded", self.store.get(router.id).status)
+        [check] = self.repeat_checks()
+        self.assertEqual(("reconcile", known.id, [], True), (check["details"]["path"], check["details"]["target"],
+                                                              check["details"]["refused"],
+                                                              check["details"]["hard_details_kept"]))
+        self.assertEqual("retired", check["outcome"])
+
+    def test_a_repeat_the_reconciliation_names_that_would_lose_details_is_recorded_as_kept(self) -> None:
+        self.sample_log().write(self.log_path, idle=False)
+        known = self.memory.remember("On the homelab router, dnsmasq needs a restart.",
+                                     subjects=["router", "dnsmasq"]).record
+        self.learn(FakeEngine([[self.DNSMASQ]]), quick=True)
+        [lesson] = self.provisional()
+        quiet_longer(self.log_path)
+        report = self.learn(FakeEngine(finals=[{"reviews": [review("p1", "confirm")], "memories": []}],
+                                       checks=[{"decisions": [{"index": 0, "action": "repeat", "known_id": known.id,
+                                                               "text": "", "reason": "same"}]}]))
+        self.assertEqual({"confirmed": 1}, dict(report.outcomes))   # decided as before: it stands
+        [check] = self.repeat_checks()
+        self.assertEqual(("reconcile", known.id, "confirmed"),
+                         (check["details"]["path"], check["details"]["target"], check["outcome"]))
+        self.assertIn("words missing", check["details"]["refused"])
+        self.assertEqual("active", self.store.get(lesson.id).status)
+
+    def test_a_repeat_of_an_earlier_candidate_is_recorded_without_a_record(self) -> None:
+        self.sample_log().write(self.log_path, idle=False)
+        self.learn(FakeEngine([[self.DNSMASQ]]), quick=True)
+        [lesson] = self.provisional()
+        quiet_longer(self.log_path)
+        again = {**self.DNSMASQ, "text": "After editing /etc/config/dhcp on the homelab router, restart dnsmasq."}
+        self.learn(FakeEngine(finals=[{"reviews": [review("p1", "confirm")], "memories": [again]}],
+                              checks=[{"decisions": [
+                                  {"index": 0, "action": "new", "known_id": "", "text": "", "reason": ""},
+                                  {"index": 1, "action": "repeat", "known_id": "c0", "text": "", "reason": "same"}]}]))
+        [check] = self.repeat_checks()
+        self.assertEqual(("reconcile earlier candidate", "c0", lesson.id, "rejected (repeat)"),
+                         (check["details"]["path"], check["details"]["named"], check["details"]["target"],
+                          check["outcome"]))
+        self.assertEqual([lesson.id], check["record_ids"])   # the candidate had no record of its own
+        self.assertIsNone(check["details"]["same_filing"])
+
+    def test_a_correction_said_to_repeat_a_memory_records_that_memory(self) -> None:
+        self.sample_log().write(self.log_path, idle=False)
+        known = self.memory.remember("On the homelab router, dnsmasq needs a restart after editing /etc/config/dhcp.",
+                                     kind="lesson", subjects=["router", "dnsmasq"]).record
+        self.learn(FakeEngine([[{**self.DNSMASQ, "text": "dnsmasq on the homelab router needs a restart."}]]),
+                   quick=True)
+        [lesson] = self.provisional()
+        quiet_longer(self.log_path)
+        merged = known.text.rstrip(".") + " and after a firmware upgrade."
+        correction = review("p1", "correct", text=merged, kind="lesson", scope="global", subjects=["dnsmasq"],
+                            evidence="dnsmasq needed a restart after editing /etc/config/dhcp", repeat_of=known.id)
+        self.learn(FakeEngine(finals=[{"reviews": [correction], "memories": []}]))
+        checks = [event for event in self.repeat_checks() if event["details"]["path"] == "review correction"]
+        self.assertEqual([known.id], [event["details"]["target"] for event in checks])
+        self.assertEqual([lesson.id, known.id], checks[0]["record_ids"])
+
+    def test_a_repeat_of_a_sibling_found_wrong_is_recorded_against_it_as_it_now_is(self) -> None:
+        # The sibling's row from before the pass looked active and foldable.
+        self.sample_log().write(self.log_path, idle=False)
+        again = {**self.DNSMASQ, "text": "dnsmasq on the homelab router needs a restart after /etc/config/dhcp edits."}
+        self.learn(FakeEngine([[self.DNSMASQ, again]]), quick=True)
+        first, second = self.provisional()
+        quiet_longer(self.log_path)
+        self.learn(FakeEngine(finals=[{"reviews": [review("p1", "retire", retire_reason="overturned"),
+                                                   review("p2", "retire", retire_reason="repeat", repeat_of="p1")],
+                                       "memories": []}]))
+        [check] = self.repeat_checks()
+        details = check["details"]
+        self.assertEqual(("review sibling", "p1", first.id, "retired"),
+                         (details["path"], details["named"], details["target"], details["target_status"]))
+        # The decision compares with a sibling that did not stand whatever became of it: being retired is not why
+        # it would refuse. It is still never a fold into what is gone.
+        self.assertNotIn("target not active", details["refused"])
+        self.assertFalse(details["shadow_fold"])
+        self.assertEqual([second.id, first.id], check["record_ids"])
+
+    def test_a_repeat_of_a_sibling_that_stands_keeps_the_key_it_named(self) -> None:
+        self.sample_log().write(self.log_path, idle=False)
+        again = {**self.DNSMASQ, "text": "dnsmasq on the homelab router needs a restart after /etc/config/dhcp edits."}
+        self.learn(FakeEngine([[self.DNSMASQ, again]]), quick=True)
+        first, second = self.provisional()
+        quiet_longer(self.log_path)
+        self.learn(FakeEngine(finals=[{"reviews": [review("p1", "confirm"),
+                                                   review("p2", "retire", retire_reason="repeat", repeat_of="p1")],
+                                       "memories": []}]))
+        [check] = self.repeat_checks()
+        self.assertEqual(("review sibling", "p1", first.id, "retired"),
+                         (check["details"]["path"], check["details"]["named"], check["details"]["target"],
+                          check["outcome"]))
+
+    def test_a_reference_that_is_not_an_id_is_never_journaled(self) -> None:
+        self.sample_log().write(self.log_path, idle=False)
+        self.learn(FakeEngine([[self.DNSMASQ]]), quick=True)
+        quiet_longer(self.log_path)
+        self.learn(FakeEngine(finals=[{"reviews": [review("p1", "retire", retire_reason="repeat",
+                                                          repeat_of="the one about the router password hunter2")],
+                                       "memories": []}]))
+        [check] = self.repeat_checks()
+        self.assertEqual("invalid", check["details"]["named"])
+        self.assertNotIn("hunter2", json.dumps(check))
+
+    def test_a_new_candidate_refused_as_a_repeat_is_recorded_under_the_memory_it_was_saved_as(self) -> None:
+        self.sample_log().write(self.log_path, idle=False)
+        known = self.memory.remember("On the homelab router, dnsmasq needs a restart.",
+                                     subjects=["router", "dnsmasq"]).record
+        quiet_longer(self.log_path)
+        self.learn(FakeEngine(finals=[{"reviews": [], "memories": [self.DNSMASQ]}],
+                              checks=[{"decisions": [{"index": 0, "action": "repeat", "known_id": known.id,
+                                                      "text": "", "reason": "same"}]}]))
+        [check] = self.repeat_checks()
+        [saved] = [row for row in self.store.list_active(project_id=None, scope="all", limit=10)
+                   if row.text == self.DNSMASQ["text"]]
+        self.assertEqual(("reconcile", "saved"), (check["details"]["path"], check["outcome"]))
+        self.assertEqual([saved.id, known.id], check["record_ids"])
+
+    def test_a_preference_published_again_into_a_rule_records_the_rule(self) -> None:
+        # The final pass publishes a provisional preference again; one of the user's rules already holds it in
+        # nearly the same words, so it stands beside the rule ("kept (repeat would lose details)").
+        said = "Always squash the commits before merging."
+        LogBuilder(self.project).user(said).assistant(text("Noted.")).write(self.log_path, idle=False)
+        rule = self.memory.remember("Always squash commits before merging.", kind="rule", source="user",
+                                    session="chat-0").record
+        candidate = {"text": said, "kind": "preference", "subjects": ["git"], "scope": "global", "project": "",
+                     "evidence": said.rstrip("."), "relation": "new", "known_id": ""}
+        self.learn(FakeEngine([[candidate]]), quick=True)
+        [preference] = self.provisional()
+        quiet_longer(self.log_path)
+        report = self.learn(FakeEngine(finals=[{"reviews": [review("p1", "confirm")], "memories": []}]))
+        self.assertEqual({"kept (repeat would lose details)": 1}, dict(report.outcomes))
+        [check] = self.repeat_checks()
+        self.assertEqual(("publication", rule.id, rule.id, "kept (repeat would lose details)"),
+                         (check["details"]["path"], check["details"]["named"], check["details"]["target"],
+                          check["outcome"]))
+        self.assertEqual([preference.id, rule.id], check["record_ids"])
+        self.assertTrue(check["details"]["users_words"])
+
+    def test_a_failed_lookup_is_recorded_as_a_failure_not_as_no_target(self) -> None:
+        from knowitall2.learning.settle import _check_repeat, _Item, _looked_up
+
+        copy = self.memory.remember("On the homelab router, dnsmasq needs a restart.", subjects=["dnsmasq"]).record
+        with mock.patch.object(self.store, "get", side_effect=sqlite3.OperationalError("locked")):
+            row, failed = _looked_up(self.memory, "k-0123456789")
+        self.assertEqual((None, "OperationalError"), (row, failed))
+        item = _Item("p1", {"text": copy.text}, record=copy)
+        _check_repeat(item, "k-0123456789", row, shown=True, text=copy.text, failed=failed)
+        [entry] = item.repeat_checks
+        self.assertEqual("OperationalError", entry["failed"])
+        self.assertNotIn("refused", entry)
+
+    def test_a_repeat_of_another_kind_is_never_a_shadow_fold(self) -> None:
+        from knowitall2.learning.settle import _check_repeat, _Item
+
+        text = ("The nightly NAS backup copies /srv/data to nas01 over rsync at 02:00, keeps fourteen snapshots, "
+                "mails the operator a summary and checks free space first.")
+        known = self.memory.remember(text, kind="procedure", subjects=["backup"]).record
+        copy = self.memory.remember(text.replace("over rsync", "over encrypted rsync"), subjects=["backup"]).record
+        item = _Item("p1", {"text": copy.text}, record=copy)
+        _check_repeat(item, known.id, known, shown=True, text=copy.text)
+        [entry] = item.repeat_checks
+        self.assertEqual((False, False), (entry["same_kind"], entry["shadow_fold"]))
+
+    def test_a_fact_the_user_stated_is_never_a_shadow_fold(self) -> None:
+        from knowitall2.learning.settle import _check_repeat, _Item
+
+        stated = self.memory.remember("The nightly NAS backup copies /srv/data to nas01 over rsync at 02:00, keeps "
+                                      "fourteen snapshots, mails the operator a summary and checks free space first.",
+                                      subjects=["backup"], source="user").record
+        copy = self.memory.remember(stated.text.replace("over rsync", "over encrypted rsync"),
+                                    subjects=["backup"]).record
+        item = _Item("p1", {"text": copy.text}, record=copy)
+        _check_repeat(item, stated.id, stated, shown=True, text=copy.text)
+        [entry] = item.repeat_checks
+        self.assertEqual((True, False), (entry["users_words"], entry["shadow_fold"]))
+
+    def test_the_users_words_are_never_a_shadow_fold(self) -> None:
+        from knowitall2.learning.settle import _check_repeat, _Item
+
+        said = self.memory.remember("Always restart dnsmasq on the homelab router after editing the dhcp file.",
+                                    kind="note", tags=["preference"], source="user").record
+        copy = self.memory.remember("Restart dnsmasq on the homelab router after editing the dhcp file.",
+                                    kind="note", subjects=["dnsmasq"]).record
+        item = _Item("p1", {"text": copy.text}, record=copy)
+        _check_repeat(item, said.id, said, shown=True, text=copy.text)
+        [entry] = item.repeat_checks
+        self.assertTrue(entry["users_words"])
+        self.assertFalse(entry["shadow_fold"])
+
+    def test_a_shadow_fold_is_only_measured(self) -> None:
+        # The study's cleanest proxy rule (every hard detail, 90% of the words) is recorded, never applied: it can
+        # lose a single qualifier such as "encrypted" in a long memory (Codex, 2026-12-16).
+        from knowitall2.learning.settle import _check_repeat, _Item
+
+        known = self.memory.remember("The nightly NAS backup copies /srv/data to nas01 over rsync at 02:00, keeps "
+                                     "fourteen snapshots, mails the operator a summary and checks free space first.",
+                                     subjects=["backup"]).record
+        copy = self.memory.remember("The nightly NAS backup copies /srv/data to nas01 over encrypted rsync at 02:00, "
+                                    "keeps fourteen snapshots, mails the operator a summary and checks free space "
+                                    "first.", subjects=["backup"]).record
+        item = _Item("p1", {"text": copy.text}, record=copy)
+        _check_repeat(item, known.id, known, shown=True, text=copy.text)
+        [entry] = item.repeat_checks
+        self.assertTrue(entry["shadow_fold"])
+        self.assertIn("words missing", entry["refused"])
+        self.assertGreaterEqual(entry["word_share"], 0.9)
+
+    def test_a_failing_measurement_never_stops_the_final_pass(self) -> None:
+        self.sample_log().write(self.log_path, idle=False)
+        known = self.memory.remember("On the homelab router, dnsmasq needs a restart.",
+                                     subjects=["router", "dnsmasq"]).record
+        self.learn(FakeEngine([[self.DNSMASQ]]), quick=True)
+        quiet_longer(self.log_path)
+        with mock.patch("knowitall2.learning.settle._measure_repeat", side_effect=RuntimeError("boom")):
+            report = self.learn(FakeEngine(finals=[{"reviews": [review("p1", "retire", retire_reason="repeat",
+                                                                       repeat_of=known.id)], "memories": []}]))
+        self.assertEqual({"kept (repeat would lose details)": 1}, dict(report.outcomes))
+        [check] = self.repeat_checks()
+        self.assertEqual("RuntimeError", check["details"]["failed"])
 
     def test_a_correction_that_drops_an_undisputed_never_stands_beside_the_original(self) -> None:
         # F-07b's sample on the store: "never" and "not" dropped from a lesson (k-bc2b405665 to k-315d1df338).

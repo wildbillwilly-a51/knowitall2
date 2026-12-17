@@ -18,6 +18,7 @@ memories were mostly retired or corrected.
 from __future__ import annotations
 
 import dataclasses
+import re
 import copy
 from contextlib import nullcontext
 from collections import Counter
@@ -27,7 +28,8 @@ from typing import Any
 
 from .. import journal
 from ..commands import RULE_TAG
-from ..memory import PREFERENCE_TAG, PROVISIONAL_TAG, VERIFICATION_STRENGTH, Memory, significant_words
+from ..memory import (PREFERENCE_TAG, PROVISIONAL_TAG, VERIFICATION_STRENGTH, Memory, _stem, in_users_words,
+                      significant_words)
 from ..quotes import nearly_quoted_in, quoted_in, short_quote_in
 from ..store import RecordRow
 from .dossier import Dossier, _render
@@ -62,6 +64,11 @@ class _Item:
     corrected: bool = False
     disputed: str = ""                # the part of the original a correction named as wrong (its quote)
     compared: bool = False            # kept beside the active memory it was compared with (see ``_apply_all``)
+    correction_of: str = ""           # the memory a correction said it repeats while adding to it (diagnostics only)
+    repeat_path: str = "review"       # which decision called it a repeat, for ``_check_repeat``
+    repeat_checks: list[dict[str, Any]] = field(default_factory=list)   # see ``_check_repeat``
+    outcome: str = ""                 # what the pass did with it, as the report counts it
+    outcome_ids: list[str] = field(default_factory=list)   # the memories that outcome names, saved one first
 
 
 @dataclass
@@ -323,6 +330,7 @@ def _review(items: list[_Item], reviews: list[Any], number: int) -> None:
             item.status, item.part = "corrected", number
             item.corrected = True
             item.disputed = str(review.get("disputed") or "").strip()
+            item.correction_of = str(review.get("repeat_of") or "").strip().strip("[]")
         elif action in ("confirm", "retire"):
             if item.status != "corrected":
                 item.status = "confirmed"
@@ -411,6 +419,7 @@ def _apply_all(memory: Memory, items: list[_Item], kept: list[_Item], decisions:
     dispositions: dict[str, str] = {}
 
     def note(outcome: str, item: _Item, ids: list[str]) -> None:
+        item.outcome, item.outcome_ids = outcome, list(ids)
         report.outcomes[outcome] += 1
         report.results.append({"outcome": outcome, "ids": ids, "text": result_text(outcome, item.candidate)})
         if ids:
@@ -421,6 +430,14 @@ def _apply_all(memory: Memory, items: list[_Item], kept: list[_Item], decisions:
         note(outcome, item, [item.record.id])
         return outcome == "retired"
 
+    for item in items:
+        if item.correction_of and item.record is not None:
+            # A correction that says it repeats a memory while adding to it: measured against that memory as it
+            # is before anything changes here, and recorded; never acted on.
+            item.repeat_path = "review correction"
+            named, failed = _looked_up(memory, item.correction_of)
+            _check_repeat(item, item.correction_of, named, shown=item.correction_of in item.shown,
+                          text=str(item.candidate.get("text") or ""), failed=failed)
     siblings = {item.key: item for item in items if item.record is not None}
     repeats: list[tuple[_Item, _Item]] = []   # repeats of another provisional memory, decided after it is
     for item in items:
@@ -440,6 +457,8 @@ def _apply_all(memory: Memory, items: list[_Item], kept: list[_Item], decisions:
         if action == "repeat" and earlier is not None:
             target = _standing(memory, standing.get(earlier))
             row = memory.store.get(target) if target else None
+            item.repeat_path = "reconcile earlier candidate"
+            _check_repeat(item, f"c{earlier}", row, shown=True, text=str(item.candidate.get("text") or ""))
             if row is not None and _repeat_preserves(item.candidate, row, _dedup_record(item)):
                 if item.record is not None and target != item.record.id:
                     item.reason, item.repeat_of = "repeat", target
@@ -460,6 +479,9 @@ def _apply_all(memory: Memory, items: list[_Item], kept: list[_Item], decisions:
             denied_repeat = True
         if action == "repeat":
             known = _shown(shown, decision, memory=memory, resolve=True)
+            item.repeat_path = "reconcile"
+            _check_repeat(item, str(decision.get("known_id") or "").strip().strip("[]"), known, shown=True,
+                          text=str(item.candidate.get("text") or ""))
             if not _repeat_preserves(item.candidate, known, _dedup_record(item)):
                 # An incomplete duplicate is ordinary knowledge, not permission to discard its details.
                 decision, action = {"action": "new"}, "new"
@@ -534,6 +556,8 @@ def _apply_all(memory: Memory, items: list[_Item], kept: list[_Item], decisions:
             target = memory.store.get(ids[0])
             if item.status == "confirmed" and not _repeat_preserves(
                     {"text": item.record.text}, target, item.record):
+                item.repeat_path = "publication"   # publishing it again found it already held by another memory
+                _check_repeat(item, ids[0], target, shown=ids[0] in item.shown, text=item.record.text)
                 _confirm(memory, item.record)
                 item.compared = target is not None and target.status == "active"
                 note("kept (repeat would lose details)", item, [item.record.id])
@@ -574,6 +598,13 @@ def _apply_all(memory: Memory, items: list[_Item], kept: list[_Item], decisions:
         # wrong, overturned, or not lasting, and what repeats it goes the same way (the third replay, 2026-10-14:
         # a repeat of a memory retired as overturned came back as a work record).
         target = _standing(memory, sibling.record.id)
+        # Measured against what stands for the sibling now, or the sibling as it now is when nothing does.
+        # When nothing stands for it, the decision below compares with the sibling whatever became of it, and an
+        # inactive sibling is no reason for it to refuse.
+        item.repeat_path = "review sibling"
+        now_row, failed = _looked_up(memory, target or sibling.record.id)
+        _check_repeat(item, sibling.key, now_row, shown=True, text=_dedup_record(item).text,
+                      require_active=target is not None, failed=failed)
         if target == item.record.id:
             _confirm(memory, item.record)
             note("confirmed", item, [item.record.id])
@@ -606,6 +637,7 @@ def _apply_all(memory: Memory, items: list[_Item], kept: list[_Item], decisions:
         from .maintenance import mark_reviewed
 
         mark_reviewed(memory, [record for record in map(memory.store.get, compared) if record])
+    _record_repeat_checks(memory, items, run=run, session=parts[0].session_id if parts else None)
     from .maintenance import record_review_dispositions
 
     records = [(record, outcome) for record_id, outcome in dispositions.items()
@@ -690,6 +722,108 @@ def _repeat_preserves(candidate: dict[str, Any], target: RecordRow | None, recor
     return keeps_everything([str(candidate.get("text") or "")], target.text, minimum_word_share=1.0)
 
 
+# Shadow measurement only: the fold the 2026-12-15 study found cleanest on proxy pairs (every hard detail of the
+# repeat in its target, and 90% of its words), which no decision uses (``_check_repeat``).
+SHADOW_WORD_SHARE = 0.9
+# What a decision may name: a memory id, or a key of this pass (p1, n2, c0).
+_REFERENCE = re.compile(r"k-[0-9a-f]{10}|[pnc][0-9]{1,4}")
+
+
+def _check_repeat(item: _Item, named: str, target: RecordRow | None, *, shown: bool, text: str,
+                  require_active: bool = True, failed: str | None = None) -> None:
+    """Note, for the journal, a decision that called ``item`` a repeat of ``named``: what it resolved to and what
+    each repeat check found, without any memory's text. Nothing is decided here.
+
+    Measured because the journal could not say which memory a kept near-repeat repeated, nor why it was kept
+    (2026-12-16: 1,864 kept beside what they repeat in 17 days, 1,822 still active), so neither a cleanup nor a
+    change to the checks could be measured on real pairs. Recorded by ``_record_repeat_checks`` once the item's
+    outcome is known. A measurement never stops the pass: a check that fails is noted as failed."""
+
+    # The reference is the model's own words: only a well-formed id or key is kept, never other text.
+    named = named.strip()
+    entry: dict[str, Any] = {"path": item.repeat_path,
+                             "named": named if _REFERENCE.fullmatch(named) else ("" if not named else "invalid"),
+                             "shown": shown, "target": target.id if target is not None else None}
+    if failed:
+        entry["failed"] = failed   # the lookup failed: not the same as finding no target
+        item.repeat_checks.append(entry)
+        return
+    try:
+        _measure_repeat(entry, item, target, shown=shown, text=text, require_active=require_active)
+    except Exception as exc:   # diagnostics only
+        entry["failed"] = type(exc).__name__
+    item.repeat_checks.append(entry)
+
+
+def _looked_up(memory: Memory, record_id: str) -> tuple[RecordRow | None, str | None]:
+    """A record for a measurement, and the error's name when looking it up failed."""
+
+    try:
+        return memory.store.get(record_id), None
+    except Exception as exc:   # diagnostics only
+        return None, type(exc).__name__
+
+
+def _measure_repeat(entry: dict[str, Any], item: _Item, target: RecordRow | None, *, shown: bool, text: str,
+                    require_active: bool) -> None:
+    from .maintenance import _share_kept, keeps_everything, may_merge, member_key
+
+    record = _dedup_record(item)
+    if target is None:
+        entry["refused"] = ["no target"]
+        return
+    entry.update(target_version=member_key(target), target_status=target.status)
+    hard = keeps_everything([text], target.text, minimum_word_share=0.0)
+    share = round(_share_kept(text, {_stem(word) for word in significant_words(target.text)}), 3)
+    refused = []
+    if require_active and target.status != "active":
+        refused.append("target not active")
+    if not shown:
+        refused.append("target not shown")
+    if record is not None and target.id == record.id:
+        refused.append("itself")
+    if record is not None:
+        if VERIFICATION_STRENGTH[record.verification] > VERIFICATION_STRENGTH[target.verification]:
+            refused.append("stronger evidence than the target")
+        if record.kind == "rule" and target.kind != "rule":
+            refused.append("a rule")
+        if not may_merge(record, target):
+            refused.append("not mergeable")
+        same_filing = (record.scope, record.project_id) == (target.scope, target.project_id)
+        same_kind = record.kind == target.kind
+        # Anything the user stated, not only a choice in the user's own words: never a candidate for a fold here.
+        users = any(row.verification == "user_stated" or in_users_words(row) for row in (record, target))
+    else:
+        same_filing = same_kind = users = None   # a candidate with no record yet: only its text is compared
+    if not hard:
+        refused.append("hard details missing")
+    if share < 1.0:
+        refused.append("words missing")
+    entry.update(hard_details_kept=hard, word_share=share, same_filing=same_filing, same_kind=same_kind,
+                 users_words=users, refused=refused)
+    # The study's rule as it measured it: every hard detail, 90% of the words, the same kind, scope and project.
+    entry["shadow_fold"] = bool(
+        hard and share >= SHADOW_WORD_SHARE and same_filing and same_kind and not users and shown
+        and record is not None
+        and target.id != record.id and target.status == "active"
+        and not {"stronger evidence than the target", "a rule"} & set(refused))
+
+
+def _record_repeat_checks(memory: Memory, items: list[_Item], *, run: str | None, session: str | None) -> None:
+    """Journal each repeat check with the outcome of the item it was made for (``_check_repeat``)."""
+
+    for item in items:
+        for entry in item.repeat_checks:
+            if item.record is not None:
+                own = item.record.id
+            else:   # a candidate saved by this pass: the memory it was saved as, when it was
+                own = next((record_id for record_id in item.outcome_ids[:1] if record_id != entry.get("target")), "")
+            ids = [own, entry.get("target") or ""]
+            journal.record(memory.store, "repeat_check", "Checked a repeat", outcome=item.outcome or item.status,
+                           agent=memory.agent, project_id=item.record.project_id if item.record else None,
+                           session=session, run=run, record_ids=ids, details=entry, at=memory.now())
+
+
 def _correction_loses(item: _Item, target: RecordRow | None) -> bool:
     """Whether the memory standing for a corrected one (``target``) drops a hard detail of the original that the
     review did not name as wrong: a name, number or polarity word of the original missing from the target and
@@ -722,6 +856,8 @@ def _retire(memory: Memory, item: _Item, run: str | None) -> str:
     target_id = _standing(memory, item.repeat_of) if item.repeat_of else None
     target = memory.store.get(target_id) if target_id else None
     source = _dedup_record(item)
+    if item.reason == "repeat" and not item.repeat_checks:
+        _check_repeat(item, item.repeat_of, target, shown=item.repeat_of in item.shown, text=source.text)
     if item.reason == "repeat" and (item.repeat_of not in item.shown or target_id == record.id or
             not _repeat_preserves({"text": source.text}, target, source)):
         if item.corrected:

@@ -697,6 +697,28 @@ def ask_identity(memory: Memory, check: dict[str, Any], facet: str) -> str:
     return task_id
 
 
+def ask_placement(memory: Memory, candidate: dict[str, Any], facet: str) -> str:
+    """Ask agents whether software runs on a machine (``sources.placement``); returns the task id."""
+
+    task_id = "t-" + uuid.uuid4().hex[:8]
+    software, machine = candidate["software"], candidate["machine"]
+    quote = candidate["quotes"][0] if candidate["quotes"] else ""
+    prompt = (
+        f"KnowItAll2's notes say {software['name']} ({software['kind']}) runs on the machine {machine['name']}: "
+        f"\"{candidate['value'][:160]}\"" + (f", from a memory saying \"{quote[:160]}\"" if quote else "") + ". "
+        "If you can check quickly without changing anything (for example its container, service or process on "
+        f"that machine), call settle with task {task_id}, choice runs_on or does_not_run_on, and what you saw. "
+        "Otherwise ignore it; nothing waits on it."
+    )
+    now = memory.now()
+    with memory.store.transaction():
+        memory.store.add_task(task_id=task_id, kind="runs_on", system_id=software["id"], facet=facet,
+                              prompt=prompt[:1200], now=now)
+        journal.record(memory.store, "task", f"Asked agents whether {software['name']} runs on {machine['name']}",
+                       outcome="placement check", agent=memory.agent, details={"task": task_id}, at=now)
+    return task_id
+
+
 def escalate(memory: Memory, question_id: str, *, finding: str | None, reason: str | None = None,
              plain: str | None = None, labels: dict[str, str] | None = None) -> bool:
     """Hand a question to the user, with what was found so far; False when it no longer applies (closed)."""
@@ -744,6 +766,10 @@ def settle_task(memory: Memory, task_id: str, *, choice: str, found: str, certai
         from .sources import checks
 
         return checks.settle(memory, task, choice=choice, found=redact(found)[:600], certain=certain)
+    if task["kind"] == "runs_on":
+        from .sources import placement
+
+        return placement.settle(memory, task, choice=choice, found=redact(found)[:600], certain=certain)
     if task["kind"] == "find_out":
         return _found_out(memory, task, found[:600], certain)  # saved through remember, which refuses a secret
     # What an agent reports is kept as a finding, which every computer and the Questions screen show: any secret
@@ -855,8 +881,9 @@ def offer_tasks(store: Store, *, project_id: str | None, record_ids: list[str] |
             relevant = bool(wanted.intersection(question["record_ids"]))
         if task["kind"] == "find_out" and not relevant:
             relevant = task["system_id"] in systems
-        if task["kind"] == "same_machine":
-            # A machine check fits any agent who can look; it is offered only when nothing closer to the work waits.
+        if task["kind"] in ("same_machine", "runs_on"):
+            # A machine or placement check fits any agent who can look; it is offered only when nothing closer to
+            # the work waits.
             if task["system_id"] in systems:
                 relevant_tasks.append(task)
             else:

@@ -288,6 +288,7 @@ def home(store: Store) -> dict[str, Any]:
                 if usage.get(system["id"], (0, 0))[0] or system["id"] in seen.by_system]
         rows += [_machine_row(machine, observed, seen.beats) for machine, observed in seen.machines]
         rows += [_device_row(row) for row in seen.alone]
+        _checked_runs_on(store, seen, rows)
     rows.sort(key=lambda row: row["name"].casefold())
     shelves = [{"id": key, "title": title, "count": sum(row["shelf"] == key for row in rows)}
                for key, title, _ in SHELVES]
@@ -553,7 +554,24 @@ def _record(store: Store, system_id: str, elsewhere: dict[str, list[dict[str, An
                           "sources": notes(row.get("cite") or [])} for row in asset.get(table) or []]
     systems = _systems(store)
     names = [system["name"], *system["aliases"]]
-    # What runs on this one, and where this one is installed: other records that name it.
+    # Where software runs, and what runs on a machine, as agents checked it (sources.placement), first; then what
+    # agents' notes say runs on this one, unchecked: a record whose "Runs on" names this machine first ("nvr VM on
+    # host hv1" runs on the VM, not on hv1), never one checked and said not to run here, nor one checked already.
+    placements = _placements(store, seen)
+    placed_on = placements.get(f"on:{system['id']}", [])
+    placed_here = placements.get(f"here:{system['id']}", [])
+    left_out = {entry["id"] for entry in placed_here + placements.get(f"not:{system['id']}", [])}
+    from ..sources import placement
+
+    machines = placement.targets(store, seen.resolution)
+    off = {entry["id"] for entry in placements.get(f"off:{system['id']}", [])}
+    for panel in panels:
+        for row in panel["rows"]:
+            first = placement.first_target(row["value"], machines) if row["key"] == "runs_on" else None
+            if first is not None and first["id"] in off:
+                # An agent checked it does not run there: the note is shown as outdated, never as fact.
+                row["value"] = f"{row['value']} (an agent checked: it does not run on {first['name']})"
+                row["refuted"] = True
     hosts, installed = [], []
     for other in systems:
         other_asset = _record_of(other)
@@ -561,7 +579,9 @@ def _record(store: Store, system_id: str, elsewhere: dict[str, list[dict[str, An
             continue
         runs_on = ((other_asset.get("fields") or {}).get("runs_on") or {}).get("value", "")
         if runs_on and _names_in(runs_on, [system], ""):
-            hosts.append({"id": other["id"], "name": other["name"], "summary": other_asset.get("summary", "")})
+            first = placement.first_target(runs_on, machines)
+            if other["id"] not in left_out and first is not None and first["id"] == system["id"]:
+                hosts.append({"id": other["id"], "name": other["name"], "summary": other_asset.get("summary", "")})
         elif any(_names_in(row["name"], [system], "") for row in other_asset.get("software") or []):
             installed.append({"id": other["id"], "name": other["name"], "summary": other_asset.get("summary", "")})
     text = " ".join([*(row["value"] for panel in panels for row in panel["rows"]),
@@ -573,7 +593,8 @@ def _record(store: Store, system_id: str, elsewhere: dict[str, list[dict[str, An
         "summary": asset.get("summary") or system.get("summary") or "",
         "filled": bool(kept), "unsupported": bool(stored) and not kept, "filled_at": asset.get("filled_at"),
         "memories": asset.get("memories") or len(store.system_records(system_id)),
-        "panels": panels, **tables, "hosts": hosts, "installed_on": installed,
+        "panels": panels, **tables, "hosts": hosts, "installed_on": installed, "placed_on": placed_on,
+        "placed_here": placed_here,
         "links": _names_in(text, systems, system["id"]), "sources": notes.sources(store),
         "monitored": monitored(observed, store), **_identity(seen, machine, system["id"]),
     }
@@ -629,8 +650,39 @@ def _machine_page(store: Store, seen: _Observed, machine: Any) -> dict[str, Any]
         "panels": [], "software": [], "access": [], "changes": [], "facts": [], "hosts": [], "installed_on": [],
         "links": [], "sources": [], "monitored": monitored(observed, store), "status": shown["status"],
         "status_since": shown["status_since"], "status_stale_since": shown["status_stale_since"],
+        "placed_on": [], "placed_here": _placements(store, seen).get(f"here:{machine.id}", []),
         **_identity(seen, machine),
     }
+
+
+def _checked_runs_on(store: Store, seen: _Observed, rows: list[dict[str, Any]]) -> None:
+    """The list's Runs on column agrees with each page: what an agent checked comes first, and a note an agent
+    checked is wrong is not shown."""
+
+    from ..sources import placement
+
+    placements = _placements(store, seen)
+    if not placements:
+        return
+    machines = placement.targets(store, seen.resolution)
+    for row in rows:
+        on = placements.get(f"on:{row['id']}", [])
+        if on:
+            row["runs_on"] = ", ".join(entry["name"] for entry in on)
+            continue
+        off = {entry["id"] for entry in placements.get(f"off:{row['id']}", [])}
+        first = placement.first_target(row.get("runs_on") or "", machines) if off else None
+        if first is not None and first["id"] in off:
+            row["runs_on"] = ""
+
+
+def _placements(store: Store, seen: _Observed) -> dict[str, list[dict[str, Any]]]:
+    from ..sources import placement
+
+    try:
+        return placement.placed(store, seen.resolution)
+    except Exception:   # never stops a page
+        return {}
 
 
 def project_record(store: Store, system: dict[str, Any]) -> dict[str, Any]:

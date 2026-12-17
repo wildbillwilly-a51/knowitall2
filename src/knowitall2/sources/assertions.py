@@ -65,6 +65,11 @@ def say(store: Store, kind: str, first: str, second: str, *, by: str, reason: st
         raise AssertionError_("Both sides are the same record.")
     if subject.startswith("sys-") and obj.startswith("sys-"):
         raise AssertionError_("Two known systems are merged by agents' memories, not here.")
+    for value in (subject, obj):
+        known = store.system(value) if value.startswith("sys-") else None
+        if known is not None and known["kind"] in ("software", "service", "project", "practice"):
+            raise AssertionError_(f"{known['name']} is {known['kind']}, not a machine: what runs on a machine is "
+                                  "never the same as it.")
     reason = redact(" ".join(str(reason or "").split()))[:600]
     seen = [redact(" ".join(str(item).split()))[:300] for item in (evidence or []) if str(item).strip()][:6]
     row = {"id": "as-" + uuid.uuid4().hex[:12], "kind": kind, "subject": subject, "object": obj,

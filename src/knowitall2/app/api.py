@@ -336,7 +336,7 @@ def activity(query, body, match) -> dict[str, Any]:
     with open_store() as store:
         events = store.events(
             kinds=() if _one(query, "run") or _one(query, "memory") else ACTIVITY_GROUPS[group],
-            run_id=_one(query, "run"), record_id=_one(query, "memory"), before=_integer(query, "before"),
+            exclude_kinds=journal.DIAGNOSTIC_KINDS, run_id=_one(query, "run"), record_id=_one(query, "memory"), before=_integer(query, "before"),
             limit=limit + 1,
         )
     more = len(events) > limit

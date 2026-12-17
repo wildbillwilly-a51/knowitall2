@@ -3011,7 +3011,9 @@ async function inventoryRecord(id, params, token) {
       <td>${row.method}</td><td><div class="asset-command"><code>${row.detail}</code><button type="button" class="btn small" data-copy="${row.detail}">Copy</button></div></td>
       <td class="small">${row.notes}${sourceMarks(row.sources)}</td>`)}
     <div class="asset-relations">
-      ${assetRelations('Runs here', data.hosts)}
+      ${assetRelations('Runs on (checked)', data.placed_on || [])}
+      ${assetRelations('Runs here (checked)', data.placed_here || [])}
+      ${assetRelations("Runs here, from agents' notes (not checked)", data.hosts)}
       ${assetRelations('Installed on', data.installed_on)}
     </div>
     ${assetTable('Recent changes', 'changes', ['Date', 'Change'], data.changes, (row) => html`

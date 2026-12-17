@@ -326,11 +326,13 @@ TOOLS: list[dict[str, Any]] = [
                 "task": {"type": "string", "description": "The task id, for example t-1a2b3c4d."},
                 "choice": {
                     "type": "string",
-                    "enum": ["use_new", "keep_mine", "keep_both", "found", "same_machine", "different_machines"],
+                    "enum": ["use_new", "keep_mine", "keep_both", "found", "same_machine", "different_machines", "runs_on",
+                             "does_not_run_on"],
                     "description": (
                         "For two disagreeing memories: use_new (the second is right), keep_mine (the first is "
                         "right), or keep_both (both hold). For a request to find something out: found. For a "
-                        "machine check: same_machine or different_machines."
+                        "machine check: same_machine or different_machines. For a check of where software runs: runs_on "
+                        "or does_not_run_on."
                     ),
                 },
                 "what_you_saw": {

@@ -328,6 +328,8 @@ class ScreenTests(AppTestCase):
             for number in range(5):
                 memory.remember(f"Host number {number} is server{number}.")
             journal.record(store, "candidate", "From one run.", outcome="saved", run="r-9")
+            # A measurement of the run is not activity: it never takes a candidate's place in the run's list.
+            journal.record(store, "repeat_check", "Checked a repeat", outcome="saved", run="r-9")
         finally:
             store.close()
         status, first, _ = self.request("GET", "/api/activity?limit=3")

@@ -100,16 +100,103 @@ def system_id_for(name: str) -> str:
     return "sys-" + hashlib.sha256(normalize_name(name).encode("utf-8")).hexdigest()[:12]
 
 
-def find_system(systems: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
-    """The system called ``name`` or known by it as an alias."""
+def find_system(systems: list[dict[str, Any]], name: str, *, kind: str | None = None) -> dict[str, Any] | None:
+    """The system called ``name`` or known by it as an alias; with ``kind``, only one of a fitting kind
+    (``kinds_fit``), so a machine never joins the software running on it."""
 
     wanted = normalize_name(name)
     if not wanted:
         return None
     for system in systems:
+        if kind is not None and not kinds_fit(kind, system["kind"]):
+            continue
         if wanted == normalize_name(system["name"]) or wanted in (normalize_name(alias) for alias in system["aliases"]):
             return system
     return None
+
+
+def find_systems(systems: list[dict[str, Any]], name: str, *, kind: str,
+                 machine_names: set[str] = frozenset()) -> list[dict[str, Any]]:
+    """Every system of a fitting kind called ``name``, then every one known by it as an alias (the catalog guard).
+    For software, a service, a project or a practice, an alias that identifies a machine (``machine_alias``) is
+    only a word to search by: it never decides where a memory is filed."""
+
+    wanted = normalize_name(name)
+    if not wanted:
+        return []
+    named, aliased = [], []
+    for system in systems:
+        if not kinds_fit(kind, system["kind"]):
+            continue
+        if wanted == normalize_name(system["name"]):
+            named.append(system)
+            continue
+        guarded = not is_machine(system["kind"]) and system["kind"] != "other"
+        if any(wanted == normalize_name(alias) for alias in system["aliases"]
+               if not (guarded and machine_alias(alias, machine_names))):
+            aliased.append(system)
+    return named + aliased
+
+
+# The catalog guard (docs/source-identity-design.md, "Catalog guard"). Machines (servers and devices) and what runs
+# on them or is worked on (software, services, projects, practices) are different things: the model may propose a
+# filing, but code keeps them apart, and never gives software a name or address that identifies a machine.
+MACHINE_KINDS = ("server", "device")
+
+
+def is_machine(kind: str) -> bool:
+    return kind in MACHINE_KINDS
+
+
+def kinds_fit(first: str, second: str) -> bool:
+    """Whether a system of one kind may be filed as, or join, one of the other: never a machine with software, a
+    service, a project or a practice. ``other`` (not yet known) fits either."""
+
+    return "other" in (first, second) or is_machine(first) == is_machine(second)
+
+
+def machine_names(store: Store) -> set[str]:
+    """The names and addresses that identify machines linked sources report now (normalized, with the short form of
+    each host name), for ``machine_alias``."""
+
+    found: set[str] = set()
+    for (value,) in store.connection.execute(
+            "SELECT DISTINCT i.value FROM identifiers i JOIN source_bindings b ON b.id = i.binding_id "
+            "WHERE i.type IN ('name', 'sysname', 'fqdn', 'ip') AND i.gone_at IS NULL AND b.inactive_at IS NULL"):
+        text = str(value or "")
+        found.add(normalize_name(text))
+        short = text.split(".")[0]
+        if "." in text and len(short) >= 3 and not _ADDRESS.match(text):
+            found.add(normalize_name(short))
+    found.discard("")
+    return found
+
+
+_ADDRESS = re.compile(r"^\s*(\d{1,3}(\.\d{1,3}){3}|[0-9a-f]*:[0-9a-f:]+)(/\d+)?\s*$", re.IGNORECASE)
+
+
+def machine_alias(alias: str, names: set[str]) -> bool:
+    """Whether an alias identifies a machine: an IP address, or a name (or host name) a linked source reports for
+    one. Such an alias is not given to software, a service, a project or a practice."""
+
+    text = str(alias or "").strip()
+    if _ADDRESS.match(text):
+        return True
+    if normalize_name(text) in names:
+        return True
+    short = text.split(".")[0]
+    return "." in text and len(short) >= 3 and normalize_name(short) in names
+
+
+def fresh_system_id(store: Store, name: str, kind: str) -> str:
+    """The id for a new system: from its name, as always, unless a system of a kind that does not fit already holds
+    that id (a VM named like the software it runs); then from its name and kind, so neither replaces the other."""
+
+    system_id = system_id_for(name)
+    existing = store.system(system_id)
+    if existing is None or kinds_fit(kind, existing["kind"]):
+        return system_id
+    return "sys-" + hashlib.sha256(f"{normalize_name(name)}\x1f{kind}".encode("utf-8")).hexdigest()[:12]
 
 
 def profile_fingerprint(records: list[dict[str, Any]], elsewhere: list[dict[str, Any]] = ()) -> str:

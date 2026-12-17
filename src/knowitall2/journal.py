@@ -31,6 +31,8 @@ EVENT_KINDS = (
     "briefing", "recall", "context", "remember", "forget", "restore", "confirm", "question", "answer", "settle", "task",
     "settings", "learning", "candidate", "change", "maintenance", "catalog", "move", "sync",
 )
+# Measurements kept for analysis, not activity: left out of the app's lists (a run's or a memory's own too).
+DIAGNOSTIC_KINDS = ("repeat_check",)
 EVENTS_KEPT_DAYS = 90
 # Each briefing's and recall's own row (usage) is kept this long; older ones live on as per-memory totals.
 USAGE_KEPT_DAYS = 365

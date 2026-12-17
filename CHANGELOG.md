@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.21.0 (2026-12-16)
+
+- **Machines and the software on them stay apart when memories are filed
+  (the catalog guard).** The model only proposes where a memory belongs; code
+  now checks it as it is stored. A virtual machine is never filed as the
+  software it runs (or the other way round), a name two systems share decides
+  nothing, and a machine named by its host name is filed under the machine
+  linked sources already tie it to, at the same site only. Software is no
+  longer given a machine's name or address as another name; those it already
+  has stay as words to search by and never decide where anything is filed.
+  A machine can no longer be confirmed as software.
+- **Agents check what software runs on.** A software or service record whose
+  "Runs on" note names a machine, backed by a memory that names it too,
+  becomes an optional look-only request to the next agent that can check
+  (two at a time; never the owner's). The answer is recorded, every computer
+  shows it as "Runs on (checked)" and on the machine as "Runs here
+  (checked)", and a note an agent found wrong is marked as such. A machine
+  replaced under the same name does not inherit what was checked about the
+  old one. `knowitall2 source runs-on` and `not-runs-on` correct one.
+- When learning calls a new memory a repeat of an older one, the reasons for
+  keeping or folding it are now recorded for analysis. Nothing kept changes,
+  and these records stay out of the app's activity lists.
+
 ## 0.20.1 (2026-12-16)
 
 - **ESXi hosts are known by their serials, so a hypervisor joins its monitor's

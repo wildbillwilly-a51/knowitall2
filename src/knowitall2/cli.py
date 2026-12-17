@@ -495,7 +495,8 @@ def _format_activity(store: Store, arguments: argparse.Namespace) -> str:
         lines = ["Recorded problems, newest first:"]
         lines.extend(f"{_local_time(item['at'])}  {item.get('source', '?')}: {item.get('message', '')}" for item in problems)
         return "\n".join(lines)
-    events = store.events(kinds=arguments.kinds, run_id=arguments.run, limit=arguments.limit)
+    events = store.events(kinds=arguments.kinds, exclude_kinds=journal.DIAGNOSTIC_KINDS, run_id=arguments.run,
+                          limit=arguments.limit)
     if not events:
         return "Nothing has been recorded yet." if not (arguments.kinds or arguments.run) else "No matching activity."
     lines = ["Activity, newest first:"]

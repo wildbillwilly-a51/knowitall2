@@ -80,6 +80,13 @@ def add_parser(commands: argparse._SubParsersAction) -> None:
         saying.add_argument("second")
         saying.add_argument("--reason", required=True, help="what you saw that shows it, such as the MAC on the "
                                                             "machine")
+    for name, words in (("runs-on", "say software or a service runs on a machine"),
+                        ("not-runs-on", "say software or a service does not run on a machine")):
+        placing = actions.add_parser(name, help=words + " (replaces what was said about the two before)")
+        placing.add_argument("software", help="the software or service (sys-...)")
+        placing.add_argument("machine", help="a record (obs-...), its binding (sb-...), or a machine (sys-...)")
+        placing.add_argument("--reason", required=True, help="what you saw that shows it, such as its container "
+                                                            "on the machine")
     scoping = actions.add_parser("scope", help="say which network a source's addresses belong to (sources mapped "
                                                "to one scope may corroborate each other's MAC addresses)")
     scoping.add_argument("id")
@@ -170,6 +177,21 @@ def run(arguments: argparse.Namespace) -> int:
             finally:
                 store.close()
             print(f"Recorded {row['id']}: {assertions.describe(row)}. Every computer reads it after its next sync.")
+            return 0
+        if action in ("runs-on", "not-runs-on"):
+            from . import placement
+
+            store = Store.open(database_path())
+            try:
+                row = placement.say(store, "runs_on" if action == "runs-on" else "not_runs_on", arguments.software,
+                                    arguments.machine, by="command line", reason=arguments.reason,
+                                    evidence=[arguments.reason], now=_now())
+            except placement.PlacementError as exc:
+                raise SourceError(str(exc)) from None
+            finally:
+                store.close()
+            print(f"Recorded {row['id']}: {row['subject']} {'runs on' if row['kind'] == 'runs_on' else 'does not run on'} "
+                  f"{row['object']}. Every computer reads it after its next sync.")
             return 0
         if action == "list":
             print(describe_links())
