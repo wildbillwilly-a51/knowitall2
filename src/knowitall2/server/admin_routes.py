@@ -207,6 +207,45 @@ def _linked_sources() -> list[dict[str, Any]]:
         return []
 
 
+def _source_reads(handler: Any, query: dict[str, list[str]], body: dict[str, Any]) -> None:
+    """Older live reads of one link, for the page's "show older" (newest first, before a time)."""
+
+    def work(store: Store) -> tuple[Any, None]:
+        _signed_in(handler, store, change=False)
+        from ..sources import reads
+
+        link = (query.get("link") or [""])[0]
+        try:
+            skip = max(0, int((query.get("skip") or ["0"])[0]))
+        except ValueError:
+            skip = 0
+        try:
+            limit = max(1, min(200, int((query.get("limit") or ["50"])[0])))
+        except ValueError:
+            limit = 50
+        return {"reads": reads.recent(link or None, limit=limit, skip=skip)}, None
+
+    _run(handler, work)
+
+
+def _source_lookup(handler: Any, query: dict[str, list[str]], body: dict[str, Any]) -> None:
+    """The owner's control of a link's lookup: off or on, or allowed on an account not known to be read-only."""
+
+    def work(store: Store) -> tuple[Any, None]:
+        found = _signed_in(handler, store, change=True)
+        from ..sources import lookups
+        from ..sources.http import SourceError
+
+        try:
+            item = lookups.set_state(str(body.get("link") or ""), str(body.get("lookup") or ""),
+                                     str(body.get("action") or ""), by=f"{found['username']} (server page)")
+        except SourceError as exc:
+            raise _error(HTTPStatus.BAD_REQUEST, str(exc)) from None
+        return {"lookups": lookups.offered(item)}, None
+
+    _run(handler, work)
+
+
 def _overview(handler: Any, query: dict[str, list[str]], body: dict[str, Any]) -> None:
     def work(store: Store) -> tuple[Any, None]:
         found = _signed_in(handler, store, change=False)
@@ -294,4 +333,6 @@ ROUTES: dict[tuple[str, str], Callable[[Any, dict[str, list[str]], dict[str, Any
     ("POST", "/admin/api/password"): _password,
     ("POST", "/admin/api/recovery-code"): _recovery_code,
     ("GET", "/admin/api/backup"): _backup,
+    ("GET", "/admin/api/sources/reads"): _source_reads,
+    ("POST", "/admin/api/sources/lookup"): _source_lookup,
 }

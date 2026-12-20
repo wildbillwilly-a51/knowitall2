@@ -312,6 +312,10 @@ function sourcesCard(data) {
           el("span", { class: `pill ${tone}` }, label)))),
       el("p", { class: "hint" }, sentence(link.rights.words)),
       settle,
+      el("h4", {}, "What agents can ask it live"),
+      lookupsTable(link),
+      el("h4", {}, "Live reads"),
+      readsTable(link),
       el("h4", {}, "Recent changes"),
       changes);
   }) : [el("p", { class: "empty" }, "No systems are linked to this server.")];
@@ -320,6 +324,70 @@ function sourcesCard(data) {
       el("p", { class: "lead" }, "Systems this server reads for every agent. Agents set them up. Live questions "
         + "will be asked only of a system whose account is read-only, unless you allow a specific one.")),
     el("div", { id: "sources" }, ...list));
+}
+
+function lookupsTable(link) {
+  const box = errorBox();
+  const act = async (lookup, action) => {
+    box.hidden = true;
+    try {
+      await api("POST", "sources/lookup", { link: link.id, lookup: lookup.lookup, action });
+      toast(`${lookup.lookup}: done.`);
+      refresh(false);
+    } catch (error) { fail(box, error); }
+  };
+  if (!link.lookups || !link.lookups.length) return el("p", { class: "empty" }, "Nothing yet.");
+  const readOnly = link.rights.status === "read_only";
+  return el("div", {}, el("div", { class: "table-wrap" }, el("table", {},
+    el("thead", {}, el("tr", {}, ["Question", "What it reads", "Now", ""].map((title) => el("th", {}, title)))),
+    el("tbody", {}, link.lookups.map((lookup) => el("tr", {},
+      el("td", {}, lookup.lookup),
+      el("td", {}, lookup.summary),
+      el("td", {}, el("span", { class: `pill ${lookup.runs ? "ok" : "warn"}` }, lookup.runs ? "Works" : "Off"),
+        el("div", { class: "hint" }, sentence(lookup.why))),
+      el("td", { class: "actions" },
+        el("button", { type: "button", class: "button quiet", onclick: () => act(lookup, lookup.off ? "on" : "off") },
+          lookup.off ? "Turn on" : "Turn off"),
+        !readOnly && !lookup.off ? el("button", { type: "button", class: "button quiet",
+          onclick: () => act(lookup, lookup.allowed ? "disallow" : "allow") },
+          lookup.allowed ? "Stop allowing" : "Allow anyway") : null)))))), box);
+}
+
+function readRows(entries) {
+  return entries.map((read) => el("tr", {},
+    el("td", { title: read.at }, when(read.at)),
+    el("td", {}, [read.connection || read.agent || "—", read.computer ? ` · ${read.computer}` : ""].join("")),
+    el("td", {}, read.lookup || "—"),
+    el("td", {}, read.outcome === "ok" ? `${read.items ?? 0} found` : `${read.outcome}${read.stage ? ` (${read.stage})` : ""}`),
+    el("td", {}, read.ms != null ? `${(read.ms / 1000).toFixed(1)} s` : "—")));
+}
+
+function readsTable(link) {
+  state.shownReads = state.shownReads || {};
+  const reads = link.reads || [];
+  if (!reads.length) return el("p", { class: "empty" }, "No live reads yet.");
+  const body = el("tbody", {}, readRows(reads));
+  const counts = Object.entries(link.read_counts || {}).map(([outcome, count]) => `${count} ${outcome}`).join(", ");
+  // Shown so far is reloaded whole, newest first: a read that arrived meanwhile never pushes one out or repeats one.
+  const load = async (count) => {
+    const found = await api("GET", `sources/reads?link=${encodeURIComponent(link.id)}&skip=0&limit=${count}`);
+    body.replaceChildren(...readRows(found.reads));
+    state.shownReads[link.id] = found.reads.length;
+    more.hidden = found.reads.length < count;
+  };
+  const more = el("button", { type: "button", class: "button quiet", onclick: async () => {
+    try { await load(Math.min(200, body.children.length + 50)); }
+    catch (error) { toast(error.message || "Could not load older reads."); }
+  } }, "Show older");
+  if ((state.shownReads[link.id] || 0) > reads.length) {
+    load(state.shownReads[link.id]).catch(() => {});
+  }
+  return el("div", {},
+    el("div", { class: "table-wrap" }, el("table", {},
+      el("thead", {}, el("tr", {}, ["When", "Who", "Question", "Result", "Took"].map((title) => el("th", {}, title)))),
+      body)),
+    el("p", { class: "hint" }, `Kept 30 days: ${counts}. What was asked and answered is never kept.`),
+    more);
 }
 
 function accountCard() {

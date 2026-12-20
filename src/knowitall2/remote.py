@@ -215,6 +215,17 @@ class RemoteClient:
             body["want_grant"] = True   # a server from before grants ignores it, and gives a turn without one
         return self._json("POST", "/api/v1/lease", body)
 
+    def lookups(self) -> list[dict[str, Any]]:
+        """What the server's linked systems can be asked live; a server before 0.23.0 answers 404."""
+
+        found = self._json("GET", "/api/v1/lookups").get("lookups")
+        return found if isinstance(found, list) else []
+
+    def read(self, body: dict[str, Any]) -> dict[str, Any]:
+        """One live read on the server (``sources.lookups``)."""
+
+        return self._json("POST", "/api/v1/read", body)
+
     def copy(self) -> tuple[bytes, int]:
         """A full copy of the shared memory, as SQLite file bytes, and the change number it is current to."""
 

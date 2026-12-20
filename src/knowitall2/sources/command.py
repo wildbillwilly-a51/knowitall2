@@ -117,6 +117,22 @@ def add_parser(commands: argparse._SubParsersAction) -> None:
     said.add_argument("--read-only", action="store_true", help="record an agent's check: the account only reads")
     said.add_argument("--can-change", action="store_true", help="record an agent's check: it can change things")
     checking.add_argument("--evidence", default="", help="what was checked on the system itself, and where")
+    reading = actions.add_parser(
+        "read", help="ask a linked system something now, through the KnowItAll2 server (nothing is kept)",
+        description="A live read: one of the lookups a linked system offers (`knowitall2 source lookups`), for one "
+                    "record as that system names it, or a known system confirmed as one. Its answer is the "
+                    "system's data, shown here and never kept.")
+    reading.add_argument("link", help="the linked system, such as LibreNMS")
+    reading.add_argument("lookup", help="what to ask, such as outages")
+    whom = reading.add_mutually_exclusive_group(required=True)
+    whom.add_argument("--record", help="the record as the linked system names it")
+    whom.add_argument("--system", help="a known system (only if its record there was confirmed as it)")
+    reading.add_argument("--days", type=float, help="the last N days")
+    reading.add_argument("--from", dest="start", help="the window's start, ISO 8601 with its offset")
+    reading.add_argument("--to", dest="end", help="the window's end, ISO 8601 with its offset (now if left out)")
+    reading.add_argument("--agent", help="which connected agent asks (its own key), when this computer has several")
+    listing = actions.add_parser("lookups", help="what linked systems can be asked live")
+    listing.add_argument("--agent", help="which connected agent asks, when this computer has several")
     # Who made a change, shown with the link on the server's page: an agent running these commands names itself.
     for parser in (adding, credential_options, linking, scoping, reviewing, importing, checking,
                    *(actions.choices[name] for name in ("enable", "disable"))):
@@ -172,6 +188,20 @@ def _credential(arguments: argparse.Namespace) -> int:
     return 0
 
 
+def _only_agent() -> str | None:
+    """The agent a command line read asks as, when this computer has exactly one server key."""
+
+    from .. import connected
+
+    connection = connected.load()
+    if connection is None:
+        return None
+    if len(connection.keys) == 1:
+        return next(iter(connection.keys))
+    raise SourceError("This computer has keys for several agents; say which one asks with --agent "
+                      f"({', '.join(sorted(connection.keys))}).")
+
+
 def _now() -> str:
     from datetime import datetime, timezone
 
@@ -213,6 +243,24 @@ def run(arguments: argparse.Namespace) -> int:
             return 0
         if action == "list":
             print(describe_links())
+            return 0
+        if action in ("read", "lookups"):
+            from . import lookups
+
+            store = Store.open(database_path())
+            try:
+                agent = arguments.agent or _only_agent()
+                if action == "lookups":
+                    print(json.dumps(lookups.available(store, agent=agent), indent=1, ensure_ascii=False))
+                    return 0
+                found = lookups.ask(store, {"link": arguments.link, "lookup": arguments.lookup,
+                                            "record": arguments.record, "system": arguments.system,
+                                            "days": arguments.days, "from": arguments.start, "to": arguments.end},
+                                    agent=agent, session="command line")
+            finally:
+                store.close()
+            print(lookups.MARKER)
+            print(json.dumps(found, indent=1, ensure_ascii=False))
             return 0
         if action == "rights":
             from . import rights

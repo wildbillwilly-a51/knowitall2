@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.23.0 (2026-12-19)
+
+- **Agents can ask LibreNMS when a device was down, live.** The
+  `sources` tool's `read` action (and `knowitall2 source read`) asks
+  the KnowItAll2 server, which reads LibreNMS's outages for one device
+  in a window (the last N days, or this week in the asker's own time
+  zone) and answers with each outage, whether it is still down and the
+  time down in the window. Nothing read is kept. It runs only on the
+  server, with the asking agent's own key, only on a link whose account
+  is read-only (or a lookup the owner allows), and only for a device
+  named as LibreNMS names it, or a known system whose LibreNMS record
+  was confirmed as it: a name match is never enough. `lookups` lists
+  what can be asked.
+- The server page shows, for each linked system, what agents can ask it
+  live (with Turn off, and Allow anyway where its account is not
+  read-only) and its live reads (who, when, how it ended; never what was
+  asked or answered).
+- Polls and live reads of one link take turns, and credential reads
+  take turns across every process on the server.
+
 ## 0.22.1 (2026-12-17)
 
 - **vCenter's account check works on a real vCenter.** It no longer stops

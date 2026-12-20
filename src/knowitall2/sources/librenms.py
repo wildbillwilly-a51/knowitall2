@@ -174,6 +174,20 @@ def _status(device: dict[str, Any]) -> str:
 class LibreNMS:
     type = "librenms"
     label = "LibreNMS"
+    # Live reads (sources.lookups): named reads of one device, declared here; nothing else can be asked.
+    LOOKUPS = {
+        "outages": {
+            "kind": "outages",
+            "summary": ("When a device was down: the outages LibreNMS recorded for it in a window, each with when it "
+                        "went down and came back (or that it is still down), and the minutes down in the window."),
+            "target": "one device (record), or a known system confirmed as one",
+            "params": {"days": "the last N days (1 to 400; 7 if nothing is given)",
+                       "from": "the window's start, ISO 8601 with its offset (such as this week's Monday 00:00 "
+                               "local)",
+                       "to": "the window's end (now if not given)"},
+            "path": "/api/v0/devices/{device_id}/outages",
+        },
+    }
 
     def client(self, item: dict[str, Any], secret: str) -> JsonClient:
         return JsonClient(item["url"], headers={"X-Auth-Token": secret}, fingerprint=item.get("fingerprint", ""),
@@ -184,6 +198,17 @@ class LibreNMS:
 
     def deadline_minutes(self, plan: dict[str, Any]) -> int:
         return 10
+
+    def lookup(self, client: JsonClient, name: str, key: str) -> Any:
+        """One declared live read for one device, by its LibreNMS device_id."""
+
+        from .lookups import librenms_outages
+
+        if name not in self.LOOKUPS:
+            raise SourceError(f"LibreNMS has no lookup {name!r}.")
+        if not re.fullmatch(r"\d{1,10}", str(key)):
+            raise SourceError("That is not a LibreNMS device id.")
+        return [[down, up] for down, up in librenms_outages(client, str(key))]
 
     def _get(self, client: JsonClient, path: str, params: dict[str, Any] | None = None, *,
              required: bool = True) -> Any:

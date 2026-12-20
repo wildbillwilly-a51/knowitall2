@@ -351,7 +351,7 @@ def attest(link_id: str, status: str, evidence: str, *, by: str) -> dict[str, An
     if secret and echoed(evidence, secret_parts(secret, (item.get("auth") or {}).get("type", "header"))):
         raise SourceError("The evidence repeats the link's credential; say what was checked without it.")
     if account:
-        note_account(link_id, account)
+        note_account(link_id, account, bound=basis)
 
     def allowed(current_item: dict[str, Any]) -> None:
         if bound(current_item) != basis or (account and current_item.get("account_mark") != account):

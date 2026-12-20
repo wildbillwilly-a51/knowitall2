@@ -209,7 +209,8 @@ def set_credential_source(link_id: str, source: dict[str, Any], *, check: bool =
     item = link(link_id)
     found = credentials.checked(source)
     if check and found["from"] == "command":
-        credentials.resolve({**item, "credential": found}, typed=None, cwd=folder(), check=True)
+        with credential_turn():
+            credentials.resolve({**item, "credential": found}, typed=None, cwd=folder(), check=True)
     failed: list[str] = []
 
     def drop_typed(_: dict[str, Any]) -> None:
@@ -247,10 +248,51 @@ def _typed(item: dict[str, Any]) -> str:
                           f"`knowitall2 source credential {item['id']}` in a terminal.") from None
 
 
-def _credential(item: dict[str, Any], *, seconds: float = credentials.COMMAND_SECONDS, check: bool = False) -> str:
+CREDENTIAL_WAIT = 25.0
+
+
+def _credential(item: dict[str, Any], *, seconds: float = credentials.COMMAND_SECONDS, check: bool = False,
+                wait: float = CREDENTIAL_WAIT) -> str:
+    """The link's credential, read now: one read at a time on this computer (a password manager's helper may serve
+    only one, and polls and live reads both need it). Waiting for another (at most ``wait`` seconds) does not
+    shorten the ``seconds`` the read itself may take."""
+
     if not connector(item["type"]).needs_credential(item):
         return ""
-    return credentials.resolve(item, typed=lambda: _typed(item), cwd=folder(), seconds=seconds, check=check)
+    with credential_turn(wait=wait):
+        return credentials.resolve(item, typed=lambda: _typed(item), cwd=folder(), seconds=seconds, check=check)
+
+
+class credential_turn:
+    """This process's turn to read a credential (every process on the computer takes it)."""
+
+    def __init__(self, *, wait: float = CREDENTIAL_WAIT) -> None:
+        self.lock = _FileLock("credential.lock", wait=max(0.0, wait))
+
+    def __enter__(self) -> "credential_turn":
+        if not self.lock.__enter__().held:
+            raise SourceError("Another read of a credential did not finish in time; try again in a minute.")
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.lock.__exit__(*exc)
+
+
+def link_slot(link_id: str, *, wait: float) -> "_FileLock":
+    """One poll or live read of a link at a time, across every process here."""
+
+    return _FileLock(f"link-{re.sub(r'[^A-Za-z0-9-]', '', link_id)}.lock", wait=wait)
+
+
+def serves_reads(store: Store) -> bool:
+    """Whether live reads run here: on a KnowItAll2 server only (the owner, 2026-12-15: links live there), not on
+    a computer of its own or one connected to a server."""
+
+    if not polls_here():
+        return False
+    found = store.connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'server_connections'").fetchone()
+    return found is not None
 
 
 def _has_credential(item: dict[str, Any]) -> None:
@@ -328,12 +370,17 @@ def shown_address(url: str) -> str:
     return f"{parts.scheme}://{host}{parts.path}" if parts.scheme else ""
 
 
-def note_account(link_id: str, account: str) -> None:
+def note_account(link_id: str, account: str, *, bound: str | None = None) -> None:
     """Keep the mark of the credential a read used (``rights.mark``), so what was found about the account is void
-    once another credential is read."""
+    once another credential is read; with ``bound``, only for the link as the read found it (a read that began
+    before the link changed never writes over the newer link's mark)."""
 
-    if link_exists(link_id) and link(link_id).get("account_mark") != account:
-        _update(link_id, account_mark=account)
+    from . import rights
+
+    if not link_exists(link_id) or link(link_id).get("account_mark") == account:
+        return
+    _update(link_id, account_mark=account,
+            when=(lambda current: rights.bound(current) == bound) if bound is not None else None)
 
 
 def _host(url: str) -> str:
@@ -370,19 +417,38 @@ def remove(store: Store, link_id: str) -> int:
 
 
 def run_in_worker(item: dict[str, Any], operation: str, seconds: float, *, account: list[str] | None = None,
-                  **extra: Any) -> Any:
+                  expect_account: str | None = None, before_send: Any = None, **extra: Any) -> Any:
     """One read of a source in its own process: whatever happens inside, it ends by the deadline. The mark of the
     credential it read with is kept with the link (and put in ``account``), never the credential."""
 
     from . import rights
 
     started = time.monotonic()
-    given = _credential(item, seconds=min(credentials.COMMAND_SECONDS, seconds / 2))
+    given = ""
+    if connector(item["type"]).needs_credential(item):
+        # Waiting for another credential read, and the read itself, each have their own allowance within the
+        # deadline: once it is this one's turn, the read may take what is left but 15 s for the request itself (or
+        # half, if that is more), at most 30 s.
+        wait = min(CREDENTIAL_WAIT, max(0.0, seconds - credentials.COMMAND_SECONDS - 5))
+        with credential_turn(wait=wait):
+            left = seconds - (time.monotonic() - started)
+            allowance = min(credentials.COMMAND_SECONDS, max(left / 2, left - 15))
+            if allowance < 1:
+                raise SourceError("There was no time left to read the credential; try again in a minute.")
+            given = credentials.resolve(item, typed=lambda: _typed(item), cwd=folder(), seconds=allowance)
     if given:
         used = rights.mark(given)
         if account is not None:
             account.append(used)
-        note_account(item["id"], used)
+        note_account(item["id"], used, bound=rights.bound(item))
+        if expect_account is not None and used != expect_account:
+            raise SourceError(f"{item['name']}'s credential is no longer the one whose account was checked (a token "
+                              "or password was replaced, or another account), so nothing was read. Its account is "
+                              "checked again; ask again after that.")
+    elif expect_account is not None:
+        raise SourceError(f"{item['name']} has no credential to read with.")
+    if before_send is not None:
+        before_send()   # everything the caller checked still holds, now that the credential is in hand
     seconds -= time.monotonic() - started   # getting the credential counts against the deadline
     request = {"item": item, "secret": given, "operation": operation, **extra}
     package = str(Path(__file__).resolve().parents[2])
@@ -853,6 +919,24 @@ def poll_one(store: Store, item: dict[str, Any]) -> PollReport:
 
 def _poll(store: Store, item: dict[str, Any], *, plan: dict[str, Any] | None = None,
           pending: str | None = None, by: str | None = None) -> PollReport:
+    """One poll with the link's slot held (a live read of it finishes first, within its deadline)."""
+
+    from .lookups import SECONDS
+
+    with link_slot(item["id"], wait=SECONDS + 5) as slot:
+        if not slot.held:
+            return PollReport(item["name"], error="a live read of it did not finish; it is polled next time")
+        # The link as it is now: it may have been disabled or removed while this poll waited for its turn.
+        if not link_exists(item["id"]):
+            return PollReport(item["name"], error="it was unlinked")
+        current = link(item["id"])
+        if current.get("enabled") is False:
+            return PollReport(item["name"], error="it was disabled")
+        return _poll_held(store, current, plan=plan, pending=pending, by=by)
+
+
+def _poll_held(store: Store, item: dict[str, Any], *, plan: dict[str, Any] | None = None,
+               pending: str | None = None, by: str | None = None) -> PollReport:
     """One poll, with the lock held: read everything, store what changed, and only then (for a new ``plan``)
     make it the link's plan. A poll that fails changes nothing; a new plan that fails is dropped, and the link
     keeps its plan and its status. A queued plan is cleared only if it is still the one queued (``pending``):
@@ -1248,11 +1332,20 @@ def describe_report(report: PollReport, *, linked: bool = False) -> str:
     return line
 
 
+def _offered(item: dict[str, Any]) -> list[dict[str, Any]]:
+    from . import lookups
+
+    try:
+        return lookups.offered(item)
+    except SourceError:
+        return []
+
+
 def overview() -> list[dict[str, Any]]:
     """Each link as the server's page shows it: what it is, its last poll, what its account may do, and its recent
     changes. Never a credential or where one is kept beyond its kind."""
 
-    from . import rights
+    from . import reads, rights
 
     found = status()
     shown = []
@@ -1274,6 +1367,9 @@ def overview() -> list[dict[str, Any]]:
                        "checks_itself": rights.checks_itself(item)},
             "changes": [{key: _clean(str(entry.get(key) or "")) for key in ("at", "by", "what")}
                         for entry in reversed(item.get("changes") or []) if isinstance(entry, dict)][:10],
+            "lookups": _offered(item),
+            "reads": reads.recent(item["id"], limit=10),
+            "read_counts": reads.counts(item["id"]),
         })
     return shown
 

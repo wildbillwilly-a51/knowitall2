@@ -26,6 +26,10 @@ def handle(request: dict[str, Any], opened: list[Any]) -> Any:
         return found.test(client, request["plan"])
     if operation == "discover":
         return found.discover(client)
+    if operation == "lookup":
+        # A live read (sources.lookups): the connector's declared lookup for one record, nothing else.
+        lookup = request["lookup"]
+        return found.lookup(client, lookup["name"], lookup["key"])
     if operation == "rights":
         # What the system says its account may do (sources.rights); None when it cannot say.
         return found.rights(client) if hasattr(found, "rights") else None

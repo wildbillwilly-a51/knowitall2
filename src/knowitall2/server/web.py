@@ -63,6 +63,7 @@ BODY_LIMITS = {"/api/v1/push": MAX_BODY_BYTES, "/api/v1/history/push": MAX_BODY_
                "/api/v1/join": JOIN_BODY_BYTES, "/api/v1/report": REPORT_BODY_BYTES, "/api/v1/relay": MAX_BODY_BYTES}
 # Routes that need an agent's key: it is checked before the body is read.
 KEY_ROUTES = frozenset({"/api/v1/push", "/api/v1/history/push", "/api/v1/usage", "/api/v1/lease", "/api/v1/report",
+                        "/api/v1/read",
                         "/api/v1/relay"})
 # Of a body too large to take, this much is read and dropped before the connection closes, so a caller
 # that sends the whole body before reading the answer still gets its 413.
@@ -770,6 +771,51 @@ def _lease(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, 
     _with_store(handler, work)
 
 
+def _lookups(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, Any]) -> None:
+    """What each linked system can be asked live (docs/live-reads-plan.md, 3a-2), for a connected agent."""
+
+    def work(store: Store) -> dict[str, Any]:
+        handler.authenticated(store)
+        from .. import sources
+        from ..sources import lookups
+
+        if not sources.serves_reads(store):
+            return {"lookups": [], "note": "this server holds no links"}
+        return {"lookups": [entry for item in sources.links() for entry in lookups.offered(item)]}
+
+    _with_store(handler, work)
+
+
+def _still_connected(store: Store, connection_id: str) -> bool:
+    return store.connection.execute(
+        "SELECT 1 FROM server_connections WHERE id = ? AND removed_at IS NULL", (connection_id,)).fetchone() is not None
+
+
+def _read(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, Any]) -> None:
+    """One live read for a connected agent, with its own key: what it found, or why it was not read."""
+
+    from ..sources import lookups
+    from ..sources.http import SourceError
+
+    store = handler.server.open()
+    try:
+        connection = handler.authenticated(store)
+        arguments = {key: body.get(key) for key in ("days", "from", "to") if body.get(key) not in (None, "")}
+        session = " ".join(str(body.get("session") or "").split())[:80]
+        try:
+            item = lookups.find_link(str(body.get("link") or ""))
+            result = lookups.read(store, item["id"], str(body.get("lookup") or ""),
+                                  record=str(body.get("record") or ""), system=str(body.get("system") or ""),
+                                  arguments=arguments, allowed=lambda: _still_connected(store, connection["id"]),
+                                  who={"agent": connection["agent"] or "", "computer": connection["computer"] or "",
+                                       "connection": connection["name"] or connection["id"], "session": session})
+        except SourceError as exc:
+            raise RequestError(HTTPStatus.CONFLICT, str(exc)) from None
+    finally:
+        store.close()
+    handler._send_json(HTTPStatus.OK, result)
+
+
 def _copy(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, Any]) -> None:
     store = handler.server.open()
     try:
@@ -792,6 +838,8 @@ ROUTES: dict[tuple[str, str], Callable[[ServerHandler, dict[str, list[str]], dic
     ("GET", "/api/v1/relay"): _relay_wait,
     ("POST", "/api/v1/relay"): _relay_answer,
     ("GET", "/api/v1/copy"): _copy,
+    ("GET", "/api/v1/lookups"): _lookups,
+    ("POST", "/api/v1/read"): _read,
 }
 
 from . import admin_routes  # noqa: E402  (its routes use the handler above)

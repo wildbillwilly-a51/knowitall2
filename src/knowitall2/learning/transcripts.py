@@ -446,8 +446,20 @@ def _add_user_text(session: Session, value: object) -> None:
         session.events.append(Event("user", text))
 
 
+# A live read of a linked system (``knowitall2 source read``, in any wrapper) is never learned from: what it
+# shows is the system's data now, not knowledge (docs/live-reads-plan.md). Its output also carries a marker.
+_LIVE_READ = re.compile(r"""knowitall2\b.*?\bsource\b[\\"']*\s+[\\"']*read\b""", re.IGNORECASE | re.DOTALL)
+_LIVE_READ_MARKER = "[knowitall2 live read: not kept]"
+
+
+def live_read(command: str, output: str = "") -> bool:
+    return bool(_LIVE_READ.search(command or "")) or _LIVE_READ_MARKER in (output or "")
+
+
 def _tool_event(name: str, arguments: dict[str, Any], output: str) -> Event | None:
     if name.startswith(_OWN_TOOL_PREFIX) or name in _SKIPPED_TOOLS:
+        return None
+    if live_read(json.dumps(arguments, ensure_ascii=False), output):
         return None
     if name in _SHELL_TOOLS:
         return Event("tool", str(arguments.get("command") or ""), tool=name, output=output)
@@ -626,7 +638,10 @@ def _codex_event(item: dict[str, Any]) -> Event | None:
         if isinstance(exit_code, int) and exit_code != 0:
             output = f"(exit code {exit_code})\n{output}"
         folder = item.get("cwd") if isinstance(item.get("cwd"), str) else None
-        return Event("tool", _codex_command(item.get("command")), tool="shell", output=_clean(output), cwd=folder)
+        command = _codex_command(item.get("command"))
+        if live_read(command, str(output or "")):
+            return None
+        return Event("tool", command, tool="shell", output=_clean(output), cwd=folder)
     if kind == "McpToolCall":
         server = str(item.get("server") or "")
         if server in _CODEX_OWN_SERVERS:

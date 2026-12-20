@@ -74,11 +74,14 @@ class Connection:
     address: str
     keys: dict[str, str]
 
-    def key_for(self, agent: str | None) -> tuple[str, str] | None:
-        """This agent's key, or another connected agent's on this computer: (agent, key)."""
+    def key_for(self, agent: str | None, *, exact: bool = False) -> tuple[str, str] | None:
+        """This agent's key, or (unless ``exact``) another connected agent's on this computer: (agent, key). A
+        live read uses ``exact``: the server logs it as the agent that asked, never as another."""
 
         if agent and agent in self.keys:
             return agent, self.keys[agent]
+        if exact:
+            return None
         for name in sorted(self.keys):
             return name, self.keys[name]
         return None
@@ -163,8 +166,9 @@ def local_memories(store: Store) -> int:
     return int(store.connection.execute("SELECT COUNT(*) FROM records WHERE status = 'active'").fetchone()[0])
 
 
-def client_for(connection: Connection, agent: str | None, *, timeout: float = 5.0) -> RemoteClient | None:
-    found = connection.key_for(agent)
+def client_for(connection: Connection, agent: str | None, *, timeout: float = 5.0,
+               exact: bool = False) -> RemoteClient | None:
+    found = connection.key_for(agent, exact=exact)
     if found is None:
         return None
     return RemoteClient(connection.address, key=found[1], agent=found[0], timeout=timeout)
