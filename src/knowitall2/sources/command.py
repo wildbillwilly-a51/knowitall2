@@ -125,6 +125,8 @@ def add_parser(commands: argparse._SubParsersAction) -> None:
     reading.add_argument("link", help="the linked system, such as LibreNMS")
     reading.add_argument("lookup", help="what to ask, such as outages")
     whom = reading.add_mutually_exclusive_group(required=True)
+    whom.add_argument("--name", help="any name for it; if uncertain, nothing is read and the records it may be are "
+                                     "listed")
     whom.add_argument("--record", help="the record as the linked system names it")
     whom.add_argument("--system", help="a known system (only if its record there was confirmed as it)")
     reading.add_argument("--days", type=float, help="the last N days")
@@ -254,7 +256,8 @@ def run(arguments: argparse.Namespace) -> int:
                     print(json.dumps(lookups.available(store, agent=agent), indent=1, ensure_ascii=False))
                     return 0
                 found = lookups.ask(store, {"link": arguments.link, "lookup": arguments.lookup,
-                                            "record": arguments.record, "system": arguments.system,
+                                            "name": arguments.name, "record": arguments.record,
+                                            "system": arguments.system,
                                             "days": arguments.days, "from": arguments.start, "to": arguments.end},
                                     agent=agent, session="command line")
             finally:

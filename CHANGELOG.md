@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.23.1 (2026-12-20)
+
+- **A live read takes whatever name an agent has.** The `sources` tool's
+  `read` takes `name`: the linked system's own name for a device is read
+  at once; anything else (your name for a machine, software that runs on
+  one, a phrase, a misspelling) reads nothing, and the answer lists the
+  exact device names it may mean and why (for example, "Vaultwarden runs
+  on Saltbox host (checked)" or "named like 'frigat'"), so the agent asks
+  again once instead of searching or asking you. Nothing is read on a
+  guess: a device is read only by its own name, or for a machine
+  confirmed as it.
+- Outages are flagged as possibly a replaced device's only when the
+  device really was replaced; every answer had said so for outages from
+  before KnowItAll2 started tracking the device.
+
 ## 0.23.0 (2026-12-19)
 
 - **Agents can ask LibreNMS when a device was down, live.** The

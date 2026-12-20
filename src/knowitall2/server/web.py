@@ -806,6 +806,7 @@ def _read(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, A
             item = lookups.find_link(str(body.get("link") or ""))
             result = lookups.read(store, item["id"], str(body.get("lookup") or ""),
                                   record=str(body.get("record") or ""), system=str(body.get("system") or ""),
+                                  name_given=str(body.get("name") or ""),
                                   arguments=arguments, allowed=lambda: _still_connected(store, connection["id"]),
                                   who={"agent": connection["agent"] or "", "computer": connection["computer"] or "",
                                        "connection": connection["name"] or connection["id"], "session": session})

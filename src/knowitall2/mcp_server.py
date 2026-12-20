@@ -406,8 +406,12 @@ TOOLS: list[dict[str, Any]] = [
                                                               "(the account, its role or level, where you saw it)."},
                 "link": {"type": "string", "description": "For read: the linked system (LibreNMS, or its id)."},
                 "lookup": {"type": "string", "description": "For read: what to ask (action lookups lists them)."},
+                "name": {"type": "string", "description": (
+                    "For read: what to ask about, in whatever words you have (a machine, software running on one, "
+                    "the linked system's own name for it). If it is not certain which record that is, nothing is "
+                    "read and the answer lists the records it may be: ask again with record set to the right one.")},
                 "record": {"type": "string", "description": (
-                    "For read: the record as the linked system names it (its name in the Inventory).")},
+                    "For read: the record exactly as the linked system names it (as a previous answer listed).")},
                 "system": {"type": "string", "description": (
                     "For read: a known system; answered only if its record there was confirmed as it.")},
                 "days": {"type": "number", "description": "For read: the last N days."},

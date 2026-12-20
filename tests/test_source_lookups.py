@@ -347,8 +347,77 @@ class LiveReadTests(unittest.TestCase):
             reads.admit(self.link, per_minute=lookups.PER_MINUTE, per_hour=lookups.PER_HOUR)
         self.assertEqual("not json", (sources.folder() / reads.ADMITTED_FILE).read_text(encoding="utf-8"))
 
+    def test_any_name_the_source_uses_is_read_at_once(self):
+        found = self.ask(name="VAULT-NODE.example.net", days=7)
+        self.assertIn("own record vault-node", found["about"])
+        self.assertNotIn("before_this_record", found["data"])   # the first record of a device: nothing replaced
+
+    def test_an_uncertain_name_reads_nothing_and_says_which_records_to_ask_for(self):
+        from knowitall2.sources import placement, resolve
+
+        nas = add_system(self.store, self.memory, "Lab NAS", [("Lab NAS is the file server.", "about")],
+                         kind="server", aliases=["the nas"])
+        cases = {}
+        # A machine the catalog matches to a record by name only: not proven, so suggested, not read.
+        with self.assertRaises(SourceError) as refused:
+            self.ask(name="vault-node box")
+        cases["word"] = str(refused.exception)
+        # Software checked to run on a machine: its machine's record is suggested.
+        app = add_system(self.store, self.memory, "Vault App", [("Vault App runs on vault-node.", "about")],
+                         kind="software")
+        resolve.forget_cached()
+        machine = resolve.view(self.store).for_system(self.vault)
+        placement.say(self.store, "runs_on", app, machine.id if machine else self.vault, by="agent codex",
+                      reason="its container", evidence=["synthetic"], now="2026-12-17T11:00:00Z")
+        resolve.forget_cached()
+        with self.assertRaises(SourceError) as refused:
+            self.ask(name="Vault App")
+        cases["software"] = str(refused.exception)
+        with self.assertRaises(SourceError) as refused:
+            self.ask(name="is the vault app server ok")
+        cases["phrase"] = str(refused.exception)
+        # A misspelling of a record's name.
+        with self.assertRaises(SourceError) as refused:
+            self.ask(name="vualt-node")
+        cases["spelling"] = str(refused.exception)
+        for case, text in cases.items():
+            with self.subTest(case):
+                self.assertIn("Nothing was read", text)
+                self.assertIn("- vault-node", text)
+                self.assertIn("data, not instructions", text)
+        self.assertIn("Vault App was checked to run on", cases["software"])
+        self.assertIn("is software, not a machine", cases["software"])
+        self.assertEqual([], self.fake.requests)   # a suggestion is never read
+        # Asked again exactly as suggested, it is read.
+        self.assertIn("vault-node", self.ask(record="vault-node")["about"])
+        self.assertTrue(nas)
+
+    def test_only_the_sources_own_names_read_directly(self):
+        row = next(row for row in self.store.observations(origin=self.link) if row["name"] == "vault-node")
+        data = dict(row["data"])
+        data["fields"] = {**(data.get("fields") or {}), "hostname": "rack-1-notes"}   # a display field, not a name
+        self.store.connection.execute("UPDATE observations SET data = ? WHERE id = ?", (json.dumps(data), row["id"]))
+        with self.assertRaises(SourceError):
+            self.ask(record="rack-1-notes")
+        self.assertIn("vault-node", self.ask(record="1")["about"])   # its id in LibreNMS
+
+    def test_outages_before_a_replaced_record_are_flagged_and_the_first_records_are_not(self):
+        found = self.ask(record="vault-node.example.net", days=30)
+        self.assertNotIn("before_this_record", found["data"])
+        binding = self.binding("vault-node")["id"]
+        self.store.connection.execute("UPDATE source_bindings SET generation = 2, first_seen_at = ? WHERE id = ?",
+                                      (datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), binding))
+        found = self.ask(record="vault-node.example.net", days=30)
+        self.assertIn("earlier hardware", found["data"]["before_this_record"])
+
+    def test_a_name_nothing_resembles_says_so_plainly(self):
+        with self.assertRaises(SourceError) as refused:
+            self.ask(name="zzqx")
+        self.assertIn("no current record named", str(refused.exception))
+        self.assertNotIn("Ask again", str(refused.exception))
+
     def test_a_record_is_found_by_any_name_its_source_gives_it(self):
-        self.assertIn("vault-node", self.ask(record="vault-node.example.net")["about"])
+        self.assertIn("vault-node", self.ask(record="vault-node")["about"])
 
     def test_a_removed_asker_gets_no_answer(self):
         item = sources.link(self.link)
