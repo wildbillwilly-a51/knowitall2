@@ -410,6 +410,25 @@ class LiveReadTests(unittest.TestCase):
         found = self.ask(record="vault-node.example.net", days=30)
         self.assertIn("earlier hardware", found["data"]["before_this_record"])
 
+    def test_what_memories_say_about_a_device_helps_when_its_name_does_not(self):
+        # The source calls the printer only by its name and model; KnowItAll2's memories call it the label maker.
+        lookups._mention_cache.clear()
+        for number in range(12):
+            self.memory.remember(f"Note {number}: printer.example.net is the label maker in bay {number}; its queue "
+                                 f"cleared after job {number * 7}.", detect_project=False)
+        for number in range(8):
+            self.memory.remember(f"Note b{number}: vault-node.example.net rotated log file {number}.",
+                                 detect_project=False)
+        with self.assertRaises(SourceError) as refused:
+            self.ask(name="label maker")
+        text = str(refused.exception)
+        self.assertIn("- printer.example.net: 12 of KnowItAll2's memories about printer mention 'label' and 'maker'", text)
+        self.assertNotIn("vault-node", text)   # too few of its memories, and none about labels
+        self.assertEqual([], self.fake.requests)
+        listed = lookups.available(self.store, agent="codex")
+        self.assertIn("owner_exception", listed[0])
+        self.assertNotIn("allowed", listed[0])
+
     def test_a_name_nothing_resembles_says_so_plainly(self):
         with self.assertRaises(SourceError) as refused:
             self.ask(name="zzqx")

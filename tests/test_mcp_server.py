@@ -421,5 +421,30 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual([error, error], [json.loads(line) for line in writer.getvalue().splitlines()])
 
 
+
+class ToolSchemaTests(unittest.TestCase):
+    def test_no_tool_definition_repeats_a_key(self):
+        # A repeated key in a dict literal silently replaces the first one: the sources tool's "name" once lost
+        # its meaning for add when read was given a "name" too.
+        import ast
+
+        import knowitall2.mcp_server as module
+
+        tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Dict):
+                keys = [key.value for key in node.keys if isinstance(key, ast.Constant)]
+                repeated = sorted({key for key in keys if keys.count(key) > 1})
+                self.assertEqual([], repeated, f"repeated keys at line {node.lineno}")
+
+    def test_the_sources_tools_name_says_what_it_is_for_each_action(self):
+        from knowitall2 import mcp_server
+
+        found = [tool for tool in mcp_server.TOOLS if tool["name"] == "sources"][0]
+        said = found["inputSchema"]["properties"]["name"]["description"]
+        self.assertIn("For add", said)
+        self.assertIn("For read", said)
+
+
 if __name__ == "__main__":
     unittest.main()

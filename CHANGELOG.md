@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.23.2 (2026-12-20)
+
+- **Live reads use what KnowItAll2 knows to find the device meant.**
+  When a name is not certain, the devices suggested now include one
+  whose memories often use the question's words, such as "synology" or
+  "the nas" for a NAS the monitoring system calls only by its model
+  ("56 of KnowItAll2's memories about this device mention 'synology'").
+  These come last, after a checked placement or a matching name, and
+  are never read until asked for by the device's own name.
+- What can be asked live says `owner_exception` (an owner's allowance
+  on an account not known to be read-only) instead of `allowed`, which
+  read as if a read-only account's questions were blocked.
+- **The `sources` tool says what `name` is for, for each action.** In
+  0.23.1 the description of `name` for `read` replaced the one for
+  `add`; a test now refuses any repeated key in the tool definitions.
+
 ## 0.23.1 (2026-12-20)
 
 - **A live read takes whatever name an agent has.** The `sources` tool's

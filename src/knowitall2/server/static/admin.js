@@ -349,8 +349,8 @@ function lookupsTable(link) {
         el("button", { type: "button", class: "button quiet", onclick: () => act(lookup, lookup.off ? "on" : "off") },
           lookup.off ? "Turn on" : "Turn off"),
         !readOnly && !lookup.off ? el("button", { type: "button", class: "button quiet",
-          onclick: () => act(lookup, lookup.allowed ? "disallow" : "allow") },
-          lookup.allowed ? "Stop allowing" : "Allow anyway") : null)))))), box);
+          onclick: () => act(lookup, lookup.owner_exception ? "disallow" : "allow") },
+          lookup.owner_exception ? "Stop allowing" : "Allow anyway") : null)))))), box);
 }
 
 function readRows(entries) {

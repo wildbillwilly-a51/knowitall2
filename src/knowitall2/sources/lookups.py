@@ -284,6 +284,35 @@ def _names(store: Any, item: dict[str, Any]) -> tuple[list[dict[str, Any]], dict
 
 
 _WORDS = re.compile(r"[a-z0-9]+")
+# Memories that mention a device and a word, as a hint of what the word means (``_mentioned``): a word counts for a
+# device when at least ``MENTION_MIN`` of the device's memories use it, and a ``MENTION_SHARE`` of them. A machine
+# named in many memories about everything (where the tools run) does not reach the share.
+MENTION_MIN, MENTION_SHARE, MENTION_SECONDS = 10, 0.2, 600
+_mention_cache: dict[str, Any] = {}
+
+
+def _mentioned(store: Any, names: list[str]) -> dict[str, list[int]]:
+    """For each device name, the active memories that name it (by index in ``_mention_cache["texts"]``); worked out
+    at most every ``MENTION_SECONDS`` (about a second for 20,000 memories)."""
+
+    key = "\x1f".join(sorted(names))
+    cached = _mention_cache.get("found")
+    if cached and cached[0] == key and time.monotonic() - cached[1] < MENTION_SECONDS:
+        return cached[2]
+    texts = [str(text).casefold() for (text,) in store.connection.execute(
+        "SELECT text FROM records WHERE status = 'active'")]
+    found: dict[str, list[int]] = {}
+    for name in names:
+        pattern = re.compile(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])")
+        found[name] = [index for index, text in enumerate(texts) if name in text and pattern.search(text)]
+    _mention_cache["texts"] = texts
+    _mention_cache["found"] = (key, time.monotonic(), found)
+    return found
+
+
+# Words of a question that say nothing about which machine is meant.
+_COMMON_WORDS = frozenset({"the", "and", "box", "server", "machine", "host", "down", "was", "has", "did", "this",
+                           "week", "month", "today", "since", "outage", "outages", "any", "check", "our", "for"})
 
 
 def suggest(store: Any, item: dict[str, Any], asked: str, *, now: datetime | None = None,
@@ -369,6 +398,37 @@ def suggest(store: Any, item: dict[str, Any], asked: str, *, now: datetime | Non
                 scored.append((1.0 if shared else closeness, observation))
         for _, observation in sorted(scored, reverse=True):
             found.setdefault(observation, (ask_with(observation), "named like what was asked"))
+        # What KnowItAll2's memories say: a device whose memories often use a word of the question ("synology" for
+        # a NAS the source calls only by its model). Weakest of the reasons, so offered last.
+        by_short: dict[str, set[str]] = {}
+        for observation in offered:
+            for value in spoken.get(observation, []):
+                first = value.casefold().split(".")[0]
+                if len(first) >= 4:
+                    by_short.setdefault(first, set()).add(observation)
+        useful = [word for word in words if len(word) >= 3 and word not in _COMMON_WORDS]
+        if by_short and useful:
+            texts_of = _mentioned(store, sorted(by_short))
+            texts = _mention_cache.get("texts") or []
+            hits = []
+            for name, indexes in texts_of.items():
+                if len(indexes) < MENTION_MIN:
+                    continue
+                for word in useful:
+                    pattern = re.compile(r"\b" + re.escape(word) + r"\b")
+                    together = sum(1 for index in indexes if pattern.search(texts[index]))
+                    if together >= MENTION_MIN and together / len(indexes) >= MENTION_SHARE:
+                        hits.append((together / len(indexes), together, word, name))
+            best: dict[str, tuple[float, int, list[str]]] = {}
+            for share, together, word, name in sorted(hits, reverse=True):
+                held = best.setdefault(name, (share, together, []))
+                held[2].append(word)
+            for name, (share, together, said) in sorted(best.items(), key=lambda entry: entry[1][:2], reverse=True):
+                for observation in sorted(by_short[name]):
+                    found.setdefault(observation, (ask_with(observation),
+                                                   f"{together} of KnowItAll2's memories about {short(name)} mention "
+                                                   + " and ".join(repr(short(word)) for word in sorted(said))
+                                                   + "; not proven for this record"))
     return [{"record": short(name), "why": why} for name, why in list(found.values())[:limit]]
 
 
@@ -556,7 +616,9 @@ def offered(item: dict[str, Any]) -> list[dict[str, Any]]:
         shown.append({"link": item["id"], "link_name": item["name"], "lookup": name,
                       "summary": declaration["summary"], "params": declaration["params"],
                       "target": declaration["target"], "runs": state["runs"], "why": state["why"],
-                      "off": bool(own.get("off")), "allowed": bool(own.get("allowed")), "built_in": True})
+                      "off": bool(own.get("off")),
+                      # The owner allowed it although the account is not known to be read-only (not needed when it is).
+                      "owner_exception": bool(own.get("allowed")), "built_in": True})
     return shown
 
 

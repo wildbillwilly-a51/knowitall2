@@ -384,7 +384,6 @@ TOOLS: list[dict[str, Any]] = [
                                                           "'librenms'."},
                 "url": {"type": "string", "description": "For add: its address, such as https://nms.example.net "
                                                          "(a base path is allowed)."},
-                "name": {"type": "string", "description": "For add: a short name for the link (optional)."},
                 "auth": {"type": "object", "description": (
                     "For add with type http: how it signs in: {\"type\": \"none\"}, {\"type\": \"header\", "
                     "\"name\": \"PRIVATE-TOKEN\", \"prefix\": \"\"}, {\"type\": \"bearer\"}, {\"type\": "
@@ -407,7 +406,8 @@ TOOLS: list[dict[str, Any]] = [
                 "link": {"type": "string", "description": "For read: the linked system (LibreNMS, or its id)."},
                 "lookup": {"type": "string", "description": "For read: what to ask (action lookups lists them)."},
                 "name": {"type": "string", "description": (
-                    "For read: what to ask about, in whatever words you have (a machine, software running on one, "
+                    "For add: a short name for the link (optional). For read: what to ask about, in whatever words "
+                    "you have (a machine, software running on one, "
                     "the linked system's own name for it). If it is not certain which record that is, nothing is "
                     "read and the answer lists the records it may be: ask again with record set to the right one.")},
                 "record": {"type": "string", "description": (
