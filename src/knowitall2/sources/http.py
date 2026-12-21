@@ -273,8 +273,23 @@ class HttpClient:
                     self.headers["vmware-api-session-id"] = session
                     self.session_secrets.append(session)
                     self.signed_in = True
+                    self.session_path = path   # closed where it was opened (``close``)
                     return
         raise SourceError(f"{self.host} did not open a session; is it a vCenter Server?")
+
+    def close(self) -> None:
+        """Ask vCenter to close the session the sign-in opened (DELETE where it was opened, the one change it
+        makes besides opening it). Briefly and only once, and not certain: a worker stopped at its deadline cannot
+        ask, and a session not closed ends when vCenter's idle timeout does."""
+
+        if not self.signed_in:
+            return
+        self.signed_in = False
+        self.timeout = min(self.timeout, 5)
+        try:
+            self._send("DELETE", self.base + getattr(self, "session_path", "/api/session"), self.headers)
+        except SourceError:
+            pass
 
     def _refuse_echo(self, body: bytes) -> None:
         """An answer that repeats the credential (or a session it opened), in any of the forms text carries it, is

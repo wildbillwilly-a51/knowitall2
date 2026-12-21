@@ -1,0 +1,29 @@
+{
+ "about": "Questions an agent can add to a vCenter link (sources tool action define, or knowitall2 source lookup define <link> <name> --file <one question>). Checked against vCenter 8.0 Update 3; the host's runtime is a VI/JSON property read through the same session.",
+ "questions": {
+  "vm_state": {
+   "summary": "A VM's power state, size and guest OS as vCenter reports them now.",
+   "set": "vms",
+   "path": "/api/vcenter/vm/{key}",
+   "fields": {
+    "Name": {"path": "name", "type": "text", "required": true},
+    "Power": {"path": "power_state", "type": "text", "required": true},
+    "vCPUs": {"path": "cpu.count", "type": "integer", "required": true},
+    "Memory (MiB)": {"path": "memory.size_MiB", "type": "integer", "required": true},
+    "Guest OS": {"path": "guest_OS", "type": "text"},
+    "Hardware version": {"path": "hardware.version", "type": "text"}
+   }
+  },
+  "host_state": {
+   "summary": "An ESXi host's connection, power, maintenance mode and when it last booted, as vCenter reports them now.",
+   "set": "hosts",
+   "path": "/sdk/vim25/8.0.3.0/HostSystem/{key}/runtime",
+   "fields": {
+    "Connection": {"path": "connectionState", "type": "text", "required": true},
+    "Power": {"path": "powerState", "type": "text", "required": true},
+    "Maintenance mode": {"path": "inMaintenanceMode", "type": "boolean", "required": true},
+    "Booted": {"path": "bootTime", "type": "time"}
+   }
+  }
+ }
+}

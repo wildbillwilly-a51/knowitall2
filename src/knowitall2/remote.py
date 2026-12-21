@@ -226,6 +226,11 @@ class RemoteClient:
 
         return self._json("POST", "/api/v1/read", body)
 
+    def change_lookup(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Add, change or remove a question on the server (``sources.questions``); before 0.24.0 it answers 404."""
+
+        return self._json("POST", "/api/v1/lookups", body)
+
     def copy(self) -> tuple[bytes, int]:
         """A full copy of the shared memory, as SQLite file bytes, and the change number it is current to."""
 

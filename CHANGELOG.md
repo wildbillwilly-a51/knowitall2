@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.24.0 (2026-12-21)
+
+- **Agents add their own live questions.** The `sources` tool's
+  `define` adds a question to a linked system (any web API link, or
+  LibreNMS): one GET of a path holding the record's own key, with the
+  fields to show, each typed. No approval: any connected agent may add,
+  change or remove one (naming its revision) with `undefine` or
+  `knowitall2 source lookup`, and the server's page lists each with
+  who added it, where the owner can turn it off or remove it. Questions
+  live beside a link's plan, not in it, so adding one never undoes the
+  review of what the link's records prove.
+- An answer is checked field by field before it is shown: a required
+  field missing or of another type, a condition unmet, a list whose
+  count disagrees with what it holds, or a 404 for the record fails the
+  read; nothing malformed is shown as "none". A question reads only its
+  own kind of record (a VM question, a VM), takes no time window (only
+  outages does), and is listed as working only when a read would run.
+- vCenter: before a question is asked, the session must be the account
+  whose rights were checked; the reader then waits while the server
+  checks everything once more, so a question changed, removed or turned
+  off meanwhile is never sent. KnowItAll2 now asks vCenter to close each
+  session it opened (polls too). Examples in `docs/recipes/vcenter-questions.json` (a VM's power
+  and size, a host's maintenance mode and boot time) and
+  `docs/recipes/librenms-questions.json` (a device's availability).
+- An owner's "allow anyway" for an added question holds only for the
+  revision it was given to, so a question changed and changed back is
+  not allowed again by itself.
+
 ## 0.23.2 (2026-12-20)
 
 - **Live reads use what KnowItAll2 knows to find the device meant.**

@@ -56,16 +56,24 @@ def digest(declaration: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(declaration, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
 
-def declared(item: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """The lookups a link's connector declares (built in, for now; recipes declare theirs in 3a-3)."""
+def built_in(item: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The lookups the link's connector has in code (LibreNMS ``outages``); their names cannot be reused."""
 
     from . import connector
 
     try:
-        found = getattr(connector(item["type"]), "LOOKUPS", None) or {}
+        return dict(getattr(connector(item["type"]), "LOOKUPS", None) or {})
     except SourceError:
         return {}
-    return found
+
+
+def declared(item: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The lookups a link offers: its connector's own, and the questions agents added to it (``questions``)."""
+
+    from . import questions
+
+    found = built_in(item)
+    return {**found, **questions.added(item, found)}
 
 
 # --- the window an outage question is about ---
@@ -210,7 +218,7 @@ class Unnamed(SourceError):
 
 
 def target(store: Any, item: dict[str, Any], *, record: str = "", system: str = "", name: str = "",
-           now: datetime | None = None) -> dict[str, Any]:
+           now: datetime | None = None, record_set: str | None = None) -> dict[str, Any]:
     """The one record of this link a read is about, with how that is known; anything uncertain is refused, and
     the refusal names the records it may be (``suggest``), so the agent asks again once with the right one and
     never has to come back to the user.
@@ -218,7 +226,8 @@ def target(store: Any, item: dict[str, Any], *, record: str = "", system: str = 
     ``name``: whatever the agent has (the source's name for a record, the catalog's name for a machine, software
     that runs on one, a spelling close to one): a record the source names so is read; a known system is read only
     when its record there was confirmed as it (the owner, 2026-12-17: "Only when proven"). ``record`` and
-    ``system`` ask for one of the two only."""
+    ``system`` ask for one of the two only. ``record_set``: only records of that set (as KnowItAll2 keeps it) are
+    meant, for a question about one kind of record (a VM, not a host)."""
 
     if len([given for given in (record, system, name) if given]) != 1:
         raise SourceError("Name what to read: name (any name for it), record or system, one of them.")
@@ -226,19 +235,19 @@ def target(store: Any, item: dict[str, Any], *, record: str = "", system: str = 
     asked = name or record or system
     try:
         if record:
-            return _exact(store, item, record=record, now=now)
+            return _exact(store, item, record=record, now=now, record_set=record_set)
         if system:
-            return _exact(store, item, system=system, now=now)
+            return _exact(store, item, system=system, now=now, record_set=record_set)
         try:
-            return _exact(store, item, record=name, now=now)
+            return _exact(store, item, record=name, now=now, record_set=record_set)
         except Unnamed:
             if not _systems_named(store, name):
                 raise
-            return _exact(store, item, system=name, now=now)
+            return _exact(store, item, system=name, now=now, record_set=record_set)
     except Unnamed as exc:
         from . import _clean
 
-        found = suggest(store, item, asked, now=now)
+        found = suggest(store, item, asked, now=now, record_set=record_set)
         if not found:
             raise Unnamed(_clean(str(exc))[:400]) from None
         lines = "\n".join(f"- {entry['record']}: {entry['why']}" for entry in found)
@@ -257,7 +266,7 @@ def _systems_named(store: Any, name: str) -> list[dict[str, Any]]:
 _OWN_NAME_TYPES = ("fqdn", "name", "sysname")
 
 
-def _names(store: Any, item: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, set[str]],
+def _names(store: Any, item: dict[str, Any], record_set: str | None = None) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, set[str]],
                                                       dict[str, list[str]]]:
     """This link's current records, their bindings, and the names each goes by in the source itself: the names it
     reports for the record (the name it polls, the name the device gives itself, its display name), its id there
@@ -265,6 +274,9 @@ def _names(store: Any, item: dict[str, Any]) -> tuple[list[dict[str, Any]], dict
 
     rows = [row for row in store.observations(origin=item["id"]) if not row["gone_at"]]
     bindings = {row["id"]: _current_binding(store, row["id"], item["id"]) for row in rows}
+    if record_set is not None:
+        rows = [row for row in rows if bindings.get(row["id"]) and bindings[row["id"]]["record_set"] == record_set]
+        bindings = {row["id"]: bindings[row["id"]] for row in rows}
     own: dict[str, dict[str, str]] = {}
     for binding_id, kind, value in store.connection.execute(
             "SELECT binding_id, type, value FROM identifiers WHERE type IN ('name', 'fqdn', 'sysname') "
@@ -316,7 +328,7 @@ _COMMON_WORDS = frozenset({"the", "and", "box", "server", "machine", "host", "do
 
 
 def suggest(store: Any, item: dict[str, Any], asked: str, *, now: datetime | None = None,
-            limit: int = 5) -> list[dict[str, str]]:
+            limit: int = 5, record_set: str | None = None) -> list[dict[str, str]]:
     """The records of this link a name may mean, each with the exact name to ask with and why: a machine the
     catalog links to a record, software checked to run on a machine (that machine's record), or a record named
     alike. Only suggestions, never proof: none is read until it is asked for by its own name. Only records in the
@@ -334,7 +346,7 @@ def suggest(store: Any, item: dict[str, Any], asked: str, *, now: datetime | Non
     found: dict[str, tuple[str, str]] = {}   # observation id -> (name to ask with, why)
     with store.snapshot():
         resolution = resolve.view(store)
-        rows, bindings, names, spoken = _names(store, item)
+        rows, bindings, names, spoken = _names(store, item, record_set)
         current = {member.observation["id"] for machine in resolution.machines for member in machine.members
                    if member.link == item["id"] and member.current}
         offered = {row["id"]: row for row in rows if row["id"] in names and row["id"] in current}
@@ -433,7 +445,7 @@ def suggest(store: Any, item: dict[str, Any], asked: str, *, now: datetime | Non
 
 
 def _exact(store: Any, item: dict[str, Any], *, record: str = "", system: str = "",
-           now: datetime) -> dict[str, Any]:
+           now: datetime, record_set: str | None = None) -> dict[str, Any]:
     """``record``: the record as the link names it (any of its names, exactly), its id in the source, or its
     KnowItAll2 id. ``system``: a known system (its id, name or alias), answered only when this link's record was
     confirmed as that system, by an assertion nothing contradicts, and the link's last poll is recent."""
@@ -445,7 +457,7 @@ def _exact(store: Any, item: dict[str, Any], *, record: str = "", system: str = 
         if not resolve.fresh(resolution.beats.get(item["id"]), now):
             raise SourceError(f"{item['name']} has not been polled recently, so KnowItAll2 cannot be sure which "
                               "record is which; ask after its next poll.")
-        rows, bindings, names, _ = _names(store, item)
+        rows, bindings, names, _ = _names(store, item, record_set)
         if record:
             wanted = record.strip().casefold()
             found = [row for row in rows if wanted in names.get(row["id"], set())]
@@ -543,12 +555,19 @@ def _still(store: Any, link_id: str, name: str, found: dict[str, Any], basis: di
     state = policy(item, name)
     if not state["runs"] or state.get("account") != basis["account"]:
         return state["why"] if not state["runs"] else "what the account may do was checked again"
+    declaration = declared(item).get(name)
+    revision = ((item.get("lookup_defs") or {}).get(name) or {}).get("rev")
+    if declaration is None or digest(declaration) != basis["digest"] or revision != basis["rev"]:
+        return f"the question {name} was changed or removed"
+    if rights.current(item).get("user") != basis["user"]:
+        return "the account's user was checked again"
     binding = _current_binding(store, found["observation"], link_id)
     if binding is None or binding["id"] != found["binding"] or binding["generation"] != found["generation"] \
             or str(binding["native_key"]) != str(found["key"]):
         return f"{found['name']} is no longer the same record of {item['name']}"
     try:
-        again = target(store, item, record=basis["record"], system=basis["system"], name=basis["name"])
+        again = target(store, item, record=basis["record"], system=basis["system"], name=basis["name"],
+                       record_set=basis.get("record_set"))
     except SourceError as exc:
         return str(exc).rstrip(".")
     if (again["binding"], again["generation"]) != (found["binding"], found["generation"]):
@@ -594,12 +613,27 @@ def policy(item: dict[str, Any], name: str) -> dict[str, Any]:
     if state.get("off"):
         return {"runs": False, "why": f"The {name} lookup was turned off for {item['name']} on the server's page "
                                       f"(by {state.get('by') or 'the owner'})."}
+    if item.get("enabled") is False or not item.get("plan"):
+        return {"runs": False, "why": f"{item['name']} is not being polled, so it is not read live either."}
     account = rights.current(item)
+    # What every read needs besides the account's rights, so the list never says a question works that a read
+    # would refuse: its record set still reported, and for a vCenter session the user it must be.
+    if declaration.get("kind") == "fields":
+        from . import questions
+
+        if declaration.get("set") not in questions.record_sets(item):
+            return {"runs": False, "why": f"{item['name']} no longer reports {declaration.get('set')}; the question "
+                                          f"{name} needs correcting."}
+    if (item.get("auth") or {}).get("type") == "vcenter" and not account.get("user"):
+        return {"runs": False, "why": f"{item['name']}'s account was not checked with the system itself (its user "
+                                      "is not known), so a session could not be compared with it; its rights are "
+                                      f"checked within the hour (or now: `knowitall2 source rights {item['id']} --check`)."}
     if account.get("status") == rights.READ_ONLY:
         return {"runs": True, "why": "the account is read-only", "account": account.get("account")}
     allowed = state.get("allowed") or {}
+    revision = ((item.get("lookup_defs") or {}).get(name) or {}).get("rev")
     if (allowed.get("digest") == digest(declaration) and allowed.get("bound") == rights.bound(item)
-            and allowed.get("account") == item.get("account_mark")):
+            and allowed.get("account") == item.get("account_mark") and allowed.get("rev") == revision):
         return {"runs": True, "why": f"allowed by {allowed.get('by') or 'the owner'} although the account is "
                                      f"{rights.describe(account)}", "account": allowed.get("account")}
     return {"runs": False, "why": f"{item['name']}'s account is {rights.describe(account)}; live reads run only on "
@@ -610,32 +644,50 @@ def offered(item: dict[str, Any]) -> list[dict[str, Any]]:
     """What a link offers, in plain words, for an agent or the server's page."""
 
     shown = []
+    own_names = built_in(item)
+    definitions = item.get("lookup_defs") or {}
     for name, declaration in declared(item).items():
         state = policy(item, name)
         own = (item.get("lookups") or {}).get(name) or {}
-        shown.append({"link": item["id"], "link_name": item["name"], "lookup": name,
-                      "summary": declaration["summary"], "params": declaration["params"],
-                      "target": declaration["target"], "runs": state["runs"], "why": state["why"],
-                      "off": bool(own.get("off")),
-                      # The owner allowed it although the account is not known to be read-only (not needed when it is).
-                      "owner_exception": bool(own.get("allowed")), "built_in": True})
+        entry = {"link": item["id"], "link_name": item["name"], "lookup": name,
+                 "summary": declaration["summary"], "params": declaration["params"],
+                 "target": declaration["target"], "runs": state["runs"], "why": state["why"],
+                 "off": bool(own.get("off")),
+                 # The owner allowed it although the account is not known to be read-only (not needed when it is):
+                 # whether that is what lets it run now, and whether one is kept at all (which can be taken back
+                 # even while it does not apply, so it never applies later unseen).
+                 "owner_exception": bool(own.get("allowed")) and state["runs"] and "allowed by" in state["why"],
+                 "exception_kept": bool(own.get("allowed")),
+                 "built_in": name in own_names}
+        if name not in own_names:
+            added = definitions.get(name) or {}
+            entry.update(rev=added.get("rev"), added_by=added.get("added_by"), added_at=added.get("added_at"),
+                         changed_by=added.get("changed_by"), changed_at=added.get("changed_at"),
+                         # As define takes it, so an agent can change it and send it back with rev.
+                         question={key: value for key, value in declaration.items()
+                                   if key not in ("kind", "target", "params")})
+        shown.append(entry)
     return shown
 
 
-def set_state(link_id: str, name: str, action: str, *, by: str) -> dict[str, Any]:
-    """The owner's control on the server's page: turn a lookup off or on, or allow it on a link whose account is
-    not read-only (bound to the lookup, the link and its credential as they are now) or take that back."""
+def set_state(link_id: str, name: str, action: str, *, by: str, rev: Any = None) -> dict[str, Any]:
+    """The owner's control on the server's page: turn a lookup off or on, allow it on a link whose account is not
+    read-only (bound to the lookup, the link and its credential as they are now) or take that back, or remove a
+    question an agent added (``rev``: the revision the page showed)."""
 
     from . import _clean, _update, link
-    from . import rights
+    from . import questions, rights
 
     item = link(link_id)
+    by = _clean(" ".join(str(by or "").split()))[:80] or "the owner"
+    if action == "remove":
+        return questions.undefine(link_id, name, by=by, rev=rev)
     declaration = declared(item).get(name)
     if declaration is None:
         raise SourceError(f"{item['name']} offers no lookup named {name!r}.")
     if action not in ("off", "on", "allow", "disallow"):
-        raise SourceError("Say off, on, allow or disallow.")
-    by = _clean(" ".join(str(by or "").split()))[:80] or "the owner"
+        raise SourceError("Say off, on, allow, disallow or remove.")
+    added = name not in built_in(item)
 
     def change(current: dict[str, Any]) -> None:
         states = dict(current.get("lookups") or {})
@@ -646,8 +698,14 @@ def set_state(link_id: str, name: str, action: str, *, by: str) -> dict[str, Any
             if not current.get("account_mark"):
                 raise SourceError(f"{current['name']} has not been read with its credential yet; allow it after its "
                                   "first poll.")
+            # Bound to the revision the owner saw, compared here under the lock: revisions never repeat, so the
+            # same question added again later, or changed and changed back, is not what was allowed.
+            revision = ((current.get("lookup_defs") or {}).get(name) or {}).get("rev")
+            if declared(current).get(name) != declaration or (added and (rev is None or revision != rev)):
+                raise SourceError(f"The question {name!r} changed since the page showed it; look at it again.")
             state["allowed"] = {"digest": digest(declaration), "bound": rights.bound(current),
-                                "account": current.get("account_mark"), "by": by, "at": _iso(_now())}
+                                "account": current.get("account_mark"), "rev": revision, "by": by,
+                                "at": _iso(_now())}
         else:
             state.pop("allowed", None)
         states[name] = state
@@ -688,6 +746,42 @@ def ask(store: Any, request: dict[str, Any], *, agent: str | None, session: str 
                 system=str(request.get("system") or ""), name_given=str(request.get("name") or ""),
                 arguments=arguments, clock=clock,
                 who={"agent": agent or "", "computer": "the server", "connection": "here", "session": session})
+
+
+def change(store: Any, request: dict[str, Any], *, agent: str | None, by: str | None = None) -> dict[str, Any]:
+    """Add, change or remove a question (``questions``), from an agent's tool or the command line: through the
+    server with this agent's own key on a connected computer, or here on the server. ``request``: action (define or
+    undefine), link, lookup, question (the declaration) and rev."""
+
+    from .. import connected
+    from ..remote import RemoteError
+    from . import link, serves_reads
+    from . import questions
+
+    action = str(request.get("action") or "")
+    if action not in ("define", "undefine"):
+        raise SourceError("Say define or undefine.")
+    if connected.is_connected():
+        body = {key: request.get(key) for key in ("action", "link", "lookup", "question", "rev")
+                if request.get(key) is not None}
+        try:
+            return _client(agent).change_lookup(body)
+        except RemoteError as exc:
+            if getattr(exc, "status", None) == 404:
+                raise SourceError("The KnowItAll2 server is older than 0.24.0 and cannot take added questions; "
+                                  "update it.") from None
+            raise SourceError(str(exc)) from None
+    if not serves_reads(store):
+        raise SourceError("Questions live on the KnowItAll2 server, which holds the links; this computer has none.")
+    item = find_link(str(request.get("link") or ""))
+    name = str(request.get("lookup") or "")
+    who = by or agent or "an agent"
+    if action == "define":
+        questions.define(item["id"], name, request.get("question"), by=who, rev=request.get("rev"))
+    else:
+        questions.undefine(item["id"], name, by=who, rev=request.get("rev"))
+    now = [entry for entry in offered(link(item["id"])) if entry["lookup"] == name]
+    return {"link": item["name"], "lookup": name, "now": now[0] if now else "removed"}
 
 
 def available(store: Any, *, agent: str | None) -> list[dict[str, Any]]:
@@ -736,7 +830,7 @@ def read(store: Any, link_id: str, name: str, *, record: str = "", system: str =
     the request is sent and again before the answer is given."""
 
     from . import _clean, link, link_slot, run_in_worker, serves_reads
-    from . import reads, rights
+    from . import questions, reads, rights
     from .. import journal
 
     started = time.monotonic()
@@ -755,6 +849,9 @@ def read(store: Any, link_id: str, name: str, *, record: str = "", system: str =
             raise SourceError(state["why"])
         declaration = declared(item)[name]
         stage = "question"
+        if declaration["kind"] != "outages" and arguments:
+            raise SourceError(f"{name} answers what {item['name']} reports now; it takes no days, from or to (only "
+                              "outages does).")
         start, end = window(arguments, clock())
         stage = "budget"
         reads.admit(link_id, per_minute=PER_MINUTE, per_hour=PER_HOUR)
@@ -773,10 +870,24 @@ def read(store: Any, link_id: str, name: str, *, record: str = "", system: str =
             if not state.get("account"):
                 raise SourceError(f"{item['name']}'s account was not checked with the credential it reads with; "
                                   "check it again (`knowitall2 source rights`).")
+            # The question as it is now (it may have been changed while this read waited): pinned from here on.
+            declaration = declared(item)[name]
+            user = rights.current(item).get("user")
+            if (item.get("auth") or {}).get("type") == "vcenter" and not user:
+                raise SourceError(f"{item['name']}'s checked account has no user on record, so the session could "
+                                  "not be compared with it; check its rights again (`knowitall2 source rights`).")
+            record_set = None
+            if declaration.get("kind") == "fields":
+                record_set = questions.record_sets(item).get(declaration["set"])
+                if record_set is None:
+                    raise SourceError(f"{item['name']} no longer reports {declaration['set']}; the question "
+                                      f"{name} needs correcting.")
             stage = "target"
-            found = target(store, item, record=record, system=system, name=name_given, now=clock())
+            found = target(store, item, record=record, system=system, name=name_given, now=clock(),
+                           record_set=record_set)
             basis = {"bound": rights.bound(item), "account": state["account"], "record": record, "system": system,
-                     "name": name_given}
+                     "name": name_given, "record_set": record_set, "digest": digest(declaration), "user": user,
+                     "rev": ((item.get("lookup_defs") or {}).get(name) or {}).get("rev")}
 
             def check() -> None:
                 why = _still(store, link_id, name, found, basis)
@@ -786,9 +897,13 @@ def read(store: Any, link_id: str, name: str, *, record: str = "", system: str =
                     raise SourceError(f"The read was stopped: {why}.")
 
             stage = "source"
+            # The worker signs in, compares vCenter's session user with the checked one, then waits at its gate
+            # until ``check`` passes once more: nothing is asked of the source before that.
             answer = run_in_worker(item, "lookup", SECONDS - (time.monotonic() - started),
-                                   expect_account=state["account"], before_send=check,
-                                   lookup={"name": name, "key": found["key"]})
+                                   expect_account=state["account"], before_send=check, gate=check,
+                                   lookup={"name": name, "key": found["key"], "user": user,
+                                           "declaration": declaration if declaration.get("kind") == "fields"
+                                           else None})
             stage = "policy"
             check()   # and before the answer is given
         stage = "answer"
@@ -797,6 +912,11 @@ def read(store: Any, link_id: str, name: str, *, record: str = "", system: str =
             # the first generation's start is just when KnowItAll2 began to see the device.
             data = outages([(int(down), int(up) if up is not None else None) for down, up in answer], start, end,
                            clock(), since=found["since"] if int(found["generation"]) > 1 else None)
+        elif declaration["kind"] == "fields":
+            if (not isinstance(answer, dict) or not isinstance(answer.get("items"), list)
+                    or not isinstance(answer.get("count"), int)):
+                raise SourceError("The reader gave no answer in the question's shape.")
+            data = {"summary": declaration["summary"], **answer}
         else:   # pragma: no cover - every declared lookup has a kind above
             raise SourceError(f"KnowItAll2 does not know how to show a {declaration['kind']} answer.")
         entry.update(outcome="ok", items=data.get("count", 0))

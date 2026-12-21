@@ -135,8 +135,19 @@ def add_parser(commands: argparse._SubParsersAction) -> None:
     reading.add_argument("--agent", help="which connected agent asks (its own key), when this computer has several")
     listing = actions.add_parser("lookups", help="what linked systems can be asked live")
     listing.add_argument("--agent", help="which connected agent asks, when this computer has several")
+    question = actions.add_parser(
+        "lookup", help="add, change or remove a question agents can ask a linked system live",
+        description="A question is one GET of a path holding the record's own key, with typed fields to show "
+                    "(the sources tool's description shows the form). No approval: it is listed on the server's "
+                    "page with who added it, and the owner can turn it off or remove it.")
+    question.add_argument("verb", choices=("define", "remove"))
+    question.add_argument("link", help="the linked system, such as vCenter")
+    question.add_argument("lookup", help="the question's name, such as vm_power")
+    question.add_argument("--file", help="for define: a JSON file holding the question")
+    question.add_argument("--rev", type=int, help="the revision it replaces or removes (lookups lists it)")
+    question.add_argument("--agent", help="which connected agent asks, when this computer has several")
     # Who made a change, shown with the link on the server's page: an agent running these commands names itself.
-    for parser in (adding, credential_options, linking, scoping, reviewing, importing, checking,
+    for parser in (adding, credential_options, linking, scoping, reviewing, importing, checking, question,
                    *(actions.choices[name] for name in ("enable", "disable"))):
         parser.add_argument("--by", default=COMMAND_LINE, help="who makes this change (an agent's name), shown with "
                                                                "the link's recent changes; with credential "
@@ -245,6 +256,28 @@ def run(arguments: argparse.Namespace) -> int:
             return 0
         if action == "list":
             print(describe_links())
+            return 0
+        if action == "lookup":
+            from . import lookups
+
+            declaration = None
+            if arguments.verb == "define":
+                if not arguments.file:
+                    raise SourceError("define needs --file with the question as JSON.")
+                try:
+                    declaration = json.loads(Path(arguments.file).read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise SourceError(f"The question file could not be read as JSON: {exc}") from None
+            store = Store.open(database_path())
+            try:
+                found = lookups.change(store, {"action": "define" if arguments.verb == "define" else "undefine",
+                                               "link": arguments.link, "lookup": arguments.lookup,
+                                               "question": declaration, "rev": arguments.rev},
+                                       agent=arguments.agent or _only_agent(),
+                                       by=None if arguments.by == COMMAND_LINE else arguments.by)
+            finally:
+                store.close()
+            print(json.dumps(found, indent=1, ensure_ascii=False))
             return 0
         if action in ("read", "lookups"):
             from . import lookups

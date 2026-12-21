@@ -1,0 +1,18 @@
+{
+ "about": "Questions an agent can add to a LibreNMS link (sources tool action define, or knowitall2 source lookup define <link> <name> --file <one question>), beside its built-in outages.",
+ "questions": {
+  "availability": {
+   "summary": "How much of the last day, week, month and year LibreNMS counts a device as up (duration in seconds, percent as LibreNMS gives it).",
+   "set": "devices",
+   "path": "/api/v0/devices/{key}/availability",
+   "items": "availability",
+   "single": false,
+   "expect": {"status": ["ok"]},
+   "count": "count",
+   "fields": {
+    "Over (seconds)": {"path": "duration", "type": "integer", "required": true},
+    "Up (percent)": {"path": "availability_perc", "type": "text", "required": true}
+   }
+  }
+ }
+}

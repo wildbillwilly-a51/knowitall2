@@ -195,14 +195,21 @@ def _get(client: Any, path: str) -> Any:
         raise SourceError(f"{path} did not answer with JSON") from None
 
 
-def vcenter(client: Any) -> dict[str, Any]:
-    """vCenter's own answer, through the session the link's sign-in opens: the user, and the privileges its
-    effective role gives on the root folder and on every object the link reads."""
+def session_user(client: Any) -> str:
+    """The account vCenter says the link's session is (signing in first, if it has not)."""
 
     session = _get(client, f"{VI}/SessionManager/SessionManager/currentSession")
     user = session.get("userName") if isinstance(session, dict) else None
     if not isinstance(user, str) or not user.strip():
         raise SourceError("vCenter did not say which account the session is")
+    return user
+
+
+def vcenter(client: Any) -> dict[str, Any]:
+    """vCenter's own answer, through the session the link's sign-in opens: the user, and the privileges its
+    effective role gives on the root folder and on every object the link reads."""
+
+    user = session_user(client)
     content = _get(client, f"{VI}/ServiceInstance/ServiceInstance/content")
     root = (content or {}).get("rootFolder") if isinstance(content, dict) else None
     if not isinstance(root, dict) or not root.get("value"):

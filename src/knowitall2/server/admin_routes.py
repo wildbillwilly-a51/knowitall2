@@ -229,7 +229,8 @@ def _source_reads(handler: Any, query: dict[str, list[str]], body: dict[str, Any
 
 
 def _source_lookup(handler: Any, query: dict[str, list[str]], body: dict[str, Any]) -> None:
-    """The owner's control of a link's lookup: off or on, or allowed on an account not known to be read-only."""
+    """The owner's control of a link's lookup: off or on, allowed on an account not known to be read-only, or (a
+    question an agent added) removed; ``rev`` is the revision the page showed."""
 
     def work(store: Store) -> tuple[Any, None]:
         found = _signed_in(handler, store, change=True)
@@ -237,8 +238,10 @@ def _source_lookup(handler: Any, query: dict[str, list[str]], body: dict[str, An
         from ..sources.http import SourceError
 
         try:
+            rev = body.get("rev")
             item = lookups.set_state(str(body.get("link") or ""), str(body.get("lookup") or ""),
-                                     str(body.get("action") or ""), by=f"{found['username']} (server page)")
+                                     str(body.get("action") or ""), by=f"{found['username']} (server page)",
+                                     rev=rev if isinstance(rev, int) and not isinstance(rev, bool) else None)
         except SourceError as exc:
             raise _error(HTTPStatus.BAD_REQUEST, str(exc)) from None
         return {"lookups": lookups.offered(item)}, None

@@ -63,7 +63,7 @@ BODY_LIMITS = {"/api/v1/push": MAX_BODY_BYTES, "/api/v1/history/push": MAX_BODY_
                "/api/v1/join": JOIN_BODY_BYTES, "/api/v1/report": REPORT_BODY_BYTES, "/api/v1/relay": MAX_BODY_BYTES}
 # Routes that need an agent's key: it is checked before the body is read.
 KEY_ROUTES = frozenset({"/api/v1/push", "/api/v1/history/push", "/api/v1/usage", "/api/v1/lease", "/api/v1/report",
-                        "/api/v1/read",
+                        "/api/v1/read", "/api/v1/lookups",
                         "/api/v1/relay"})
 # Of a body too large to take, this much is read and dropped before the connection closes, so a caller
 # that sends the whole body before reading the answer still gets its 413.
@@ -786,6 +786,39 @@ def _lookups(handler: ServerHandler, query: dict[str, list[str]], body: dict[str
     _with_store(handler, work)
 
 
+def _change_lookup(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, Any]) -> None:
+    """A connected agent adds, changes or removes a question, with its own key (the owner, 2026-12-21: any
+    connected agent); the link notes it under that agent's name."""
+
+    from .. import sources
+    from ..sources import lookups, questions
+    from ..sources.http import SourceError
+
+    store = handler.server.open()
+    try:
+        connection = handler.authenticated(store)
+        who = " on ".join(part for part in (connection["agent"] or "", connection["computer"] or "") if part) \
+            or connection["name"] or connection["id"]
+        action = str(body.get("action") or "")
+        name = str(body.get("lookup") or "")
+        try:
+            if not sources.serves_reads(store):
+                raise SourceError("This server holds no links.")
+            item = lookups.find_link(str(body.get("link") or ""))
+            if action == "define":
+                questions.define(item["id"], name, body.get("question"), by=who, rev=body.get("rev"))
+            elif action == "undefine":
+                questions.undefine(item["id"], name, by=who, rev=body.get("rev"))
+            else:
+                raise SourceError("Say define or undefine.")
+            now = [entry for entry in lookups.offered(sources.link(item["id"])) if entry["lookup"] == name]
+        except SourceError as exc:
+            raise RequestError(HTTPStatus.CONFLICT, str(exc)) from None
+    finally:
+        store.close()
+    handler._send_json(HTTPStatus.OK, {"link": item["name"], "lookup": name, "now": now[0] if now else "removed"})
+
+
 def _still_connected(store: Store, connection_id: str) -> bool:
     return store.connection.execute(
         "SELECT 1 FROM server_connections WHERE id = ? AND removed_at IS NULL", (connection_id,)).fetchone() is not None
@@ -840,6 +873,7 @@ ROUTES: dict[tuple[str, str], Callable[[ServerHandler, dict[str, list[str]], dic
     ("POST", "/api/v1/relay"): _relay_answer,
     ("GET", "/api/v1/copy"): _copy,
     ("GET", "/api/v1/lookups"): _lookups,
+    ("POST", "/api/v1/lookups"): _change_lookup,
     ("POST", "/api/v1/read"): _read,
 }
 

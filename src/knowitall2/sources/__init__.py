@@ -417,9 +417,14 @@ def remove(store: Store, link_id: str) -> int:
 
 
 def run_in_worker(item: dict[str, Any], operation: str, seconds: float, *, account: list[str] | None = None,
-                  expect_account: str | None = None, before_send: Any = None, **extra: Any) -> Any:
+                  expect_account: str | None = None, before_send: Any = None, gate: Any = None,
+                  **extra: Any) -> Any:
     """One read of a source in its own process: whatever happens inside, it ends by the deadline. The mark of the
-    credential it read with is kept with the link (and put in ``account``), never the credential."""
+    credential it read with is kept with the link (and put in ``account``), never the credential.
+
+    ``gate``: the worker signs in and checks what it can of the account first, then waits; ``gate()`` runs here
+    (it raises to stop) and only then is the request itself sent (a live read: nothing is asked of the source
+    after the question, the link or the record changed)."""
 
     from . import rights
 
@@ -450,7 +455,7 @@ def run_in_worker(item: dict[str, Any], operation: str, seconds: float, *, accou
     if before_send is not None:
         before_send()   # everything the caller checked still holds, now that the credential is in hand
     seconds -= time.monotonic() - started   # getting the credential counts against the deadline
-    request = {"item": item, "secret": given, "operation": operation, **extra}
+    request = {"item": item, "secret": given, "operation": operation, "gate": gate is not None, **extra}
     package = str(Path(__file__).resolve().parents[2])
     code = ("import sys; sys.path.insert(0, sys.argv[1]); "
             "from knowitall2.sources.worker import main; raise SystemExit(main())")
@@ -461,10 +466,16 @@ def run_in_worker(item: dict[str, Any], operation: str, seconds: float, *, accou
     except OSError as exc:
         raise SourceError(f"Could not start the reader: {exc.__class__.__name__}.") from None
     try:
-        output, _ = process.communicate(json.dumps(request).encode("utf-8"), timeout=seconds)
+        if gate is None:
+            output, _ = process.communicate(json.dumps(request).encode("utf-8"), timeout=seconds)
+        else:
+            output = _gated(process, json.dumps(request).encode("utf-8"), gate, time.monotonic() + seconds)
     except subprocess.TimeoutExpired:
         process.kill()
-        process.communicate()
+        if gate is None:
+            process.communicate()
+        else:
+            process.wait()   # its pipes are read by the gate's own reader
         minutes = seconds / 60
         raise SourceError(f"Reading {item['name']} took longer than "
                           f"{f'{minutes:g} minutes' if minutes >= 1 else f'{seconds:g} seconds'}, so it was "
@@ -481,6 +492,89 @@ def run_in_worker(item: dict[str, Any], operation: str, seconds: float, *, accou
         raise SourceError("The source's answer repeated the credential, so it was not used. Check what the "
                           "recipe reads.")
     return result
+
+
+GATE = b"KNOWITALL2-GATE"
+
+
+def _gated(process: Any, request: bytes, gate: Any, deadline: float) -> bytes:
+    """Talk to a worker that waits at its gate: send the request, wait for it to say it is ready, run ``gate``,
+    and tell it to go on (or to stop, if ``gate`` raised: the worker then sends nothing more to the source)."""
+
+    import queue
+    import threading
+
+    lines: "queue.Queue[bytes]" = queue.Queue()
+
+    def reader() -> None:
+        lines.put(process.stdout.readline())
+        lines.put(process.stdout.read())
+
+    threading.Thread(target=reader, daemon=True).start()
+    try:
+        process.stdin.write(request + b"\n")
+        process.stdin.flush()
+    except OSError:
+        pass   # the worker already stopped; its answer says why
+
+    def take() -> bytes:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired("worker", 0)
+        try:
+            return lines.get(timeout=left)
+        except queue.Empty:
+            raise subprocess.TimeoutExpired("worker", left) from None
+
+    first = take()
+    if first.strip() != GATE:
+        rest = take()   # the worker answered without reaching its gate (it failed first)
+        _close(process)
+        process.wait(timeout=max(0.1, deadline - time.monotonic()))
+        return first + rest
+    try:
+        gate()
+    except BaseException:
+        try:
+            process.stdin.write(b"STOP\n")
+            process.stdin.close()
+        except OSError:
+            pass
+        try:   # it stops on its own and closes the session it opened; stopped if it does not, shortly
+            process.wait(timeout=min(5.0, max(0.1, deadline - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        try:
+            lines.get(timeout=2)   # the reader's end of the output, so its pipe can be closed
+        except queue.Empty:
+            pass
+        _close(process)
+        raise
+    if time.monotonic() >= deadline:   # the checks took the read's whole time: it is not sent late
+        _close(process)
+        process.kill()
+        process.wait()
+        raise subprocess.TimeoutExpired("worker", 0)
+    try:
+        process.stdin.write(b"GO\n")
+        process.stdin.close()
+    except OSError:
+        pass
+    output = take()
+    process.wait(timeout=max(0.1, deadline - time.monotonic()))
+    _close(process)
+    return output
+
+
+def _close(process: Any) -> None:
+    """Close the worker's pipes once its reader has read everything."""
+
+    for pipe in (process.stdin, process.stdout):
+        try:
+            pipe.close()
+        except (OSError, ValueError):
+            pass
 
 
 def _safe(message: str, secret: str = "") -> str:

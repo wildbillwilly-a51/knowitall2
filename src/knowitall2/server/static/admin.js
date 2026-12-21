@@ -330,8 +330,10 @@ function lookupsTable(link) {
   const box = errorBox();
   const act = async (lookup, action) => {
     box.hidden = true;
+    if (action === "remove" && !window.confirm(`Remove the question ${lookup.lookup}? Agents can add it again.`)) return;
     try {
-      await api("POST", "sources/lookup", { link: link.id, lookup: lookup.lookup, action });
+      // An added question's revision as shown here: a question changed since is not what was allowed or removed.
+      await api("POST", "sources/lookup", { link: link.id, lookup: lookup.lookup, action, rev: lookup.rev ?? null });
       toast(`${lookup.lookup}: done.`);
       refresh(false);
     } catch (error) { fail(box, error); }
@@ -342,15 +344,25 @@ function lookupsTable(link) {
     el("thead", {}, el("tr", {}, ["Question", "What it reads", "Now", ""].map((title) => el("th", {}, title)))),
     el("tbody", {}, link.lookups.map((lookup) => el("tr", {},
       el("td", {}, lookup.lookup),
-      el("td", {}, lookup.summary),
+      el("td", {}, lookup.summary,
+        lookup.built_in ? null : el("div", { class: "hint" },
+          `Added by ${lookup.added_by || "an agent"}, ${when(lookup.added_at)}` +
+          (lookup.changed_by && lookup.rev > 1 ? `; changed by ${lookup.changed_by}, ${when(lookup.changed_at)}` : "")),
+        // What it actually sends and shows: the summary is the agent's own words.
+        lookup.question ? el("details", { class: "hint" }, el("summary", {}, "What it asks"),
+          el("div", {}, `GET ${lookup.question.path}`),
+          el("div", {}, `Shows: ${Object.keys(lookup.question.fields || {}).join(", ")}`)) : null),
       el("td", {}, el("span", { class: `pill ${lookup.runs ? "ok" : "warn"}` }, lookup.runs ? "Works" : "Off"),
         el("div", { class: "hint" }, sentence(lookup.why))),
       el("td", { class: "actions" },
         el("button", { type: "button", class: "button quiet", onclick: () => act(lookup, lookup.off ? "on" : "off") },
           lookup.off ? "Turn on" : "Turn off"),
-        !readOnly && !lookup.off ? el("button", { type: "button", class: "button quiet",
-          onclick: () => act(lookup, lookup.owner_exception ? "disallow" : "allow") },
-          lookup.owner_exception ? "Stop allowing" : "Allow anyway") : null)))))), box);
+        lookup.exception_kept ? el("button", { type: "button", class: "button quiet",
+          onclick: () => act(lookup, "disallow") }, "Stop allowing")
+          : !readOnly && !lookup.off ? el("button", { type: "button", class: "button quiet",
+            onclick: () => act(lookup, "allow") }, "Allow anyway") : null,
+        lookup.built_in ? null : el("button", { type: "button", class: "button quiet", onclick: () => act(lookup, "remove") },
+          "Remove"))))))), box);
 }
 
 function readRows(entries) {
