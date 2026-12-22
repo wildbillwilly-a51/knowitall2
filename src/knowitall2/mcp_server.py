@@ -431,7 +431,8 @@ TOOLS: list[dict[str, Any]] = [
                 "record": {"type": "string", "description": (
                     "For read: the record exactly as the linked system names it (as a previous answer listed).")},
                 "system": {"type": "string", "description": (
-                    "For read: a known system; answered only if its record there was confirmed as it.")},
+                    "For read: a known system; answered only if its record there was confirmed as it, or it was "
+                    "confirmed as another linked system's record proven to be the same machine.")},
                 "days": {"type": "number", "description": "For read of outages: the last N days (other questions "
                                                            "answer what the system reports now)."},
                 "from": {"type": "string", "description": (

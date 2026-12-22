@@ -484,7 +484,12 @@ def _exact(store: Any, item: dict[str, Any], *, record: str = "", system: str = 
             same = [row for row in said if row["kind"] == "same_as"]
             machine = resolution.for_system(known["id"])
             members = {member.id for member in (machine.members if machine else []) if member.link == item["id"]}
-            if len(same) != 1 or any(row["kind"] != "same_as" for row in said) or machine is None \
+            through = None
+            if not said:
+                through = _through_another(store, resolution, effective, item, known)
+            if through is not None:
+                binding_id, how_through = through
+            elif len(same) != 1 or any(row["kind"] != "same_as" for row in said) or machine is None \
                     or machine.attached != "confirmed":
                 if len(same) > 1:
                     reason = f" More than one record of {item['name']} was confirmed as it."
@@ -496,7 +501,8 @@ def _exact(store: Any, item: dict[str, Any], *, record: str = "", system: str = 
                     f"{known['name']} is not confirmed as one record of {item['name']}, so its live data could be "
                     f"another machine's.{reason} (A match can be confirmed after checking it: `knowitall2 source same "
                     "<record> <system> --reason ...`.)")
-            binding_id = ({same[0]["subject"], same[0]["object"]} - {known["id"]}).pop()
+            else:
+                binding_id, how_through = ({same[0]["subject"], same[0]["object"]} - {known["id"]}).pop(), ""
             system_ids = {found["id"] for found in store.systems_list()}
 
             def other(row: dict[str, Any], one: str) -> str:
@@ -519,11 +525,13 @@ def _exact(store: Any, item: dict[str, Any], *, record: str = "", system: str = 
             if binding_id not in members:
                 raise SourceError(f"{known['name']}'s confirmed record in {item['name']} is not with it now; check "
                                   "the match again.")
-            row = next((found for found in rows if found["id"] == link_bindings[binding_id]), None)
+            row = next((found for found in rows if found["id"] == link_bindings.get(binding_id)), None)
             if row is None:
                 raise SourceError(f"{known['name']}'s record in {item['name']} is no longer reported.")
             how = (f"{known['name']}, confirmed as {item['name']}'s record {row['name']} (its id there: "
-                   f"{bindings[row['id']]['native_key']})")
+                   f"{bindings[row['id']]['native_key']})") if not how_through else (
+                f"{known['name']}, {how_through}, which is {item['name']}'s record {row['name']} (its id there: "
+                f"{bindings[row['id']]['native_key']})")
         binding = bindings.get(row["id"])
         if binding is None:
             raise SourceError(f"{row['name']} is not a current record of {item['name']}.")
@@ -535,6 +543,80 @@ def _exact(store: Any, item: dict[str, Any], *, record: str = "", system: str = 
     return {"observation": row["id"], "binding": binding["id"], "key": binding["native_key"],
             "generation": binding["generation"], "since": binding["first_seen_at"], "name": row["name"],
             "how": how}
+
+
+_DIRECT_PROOF = re.compile(r"(?:serial|SMBIOS UUID) (?!.*\(from the last values read\)$).+"
+                           r"|MAC [0-9a-f:]+ carrying \S+ in both sources")
+
+
+def direct_proof(reason: str) -> bool:
+    """Whether a reason the resolver gives for joining two records is proof both records report themselves: a serial,
+    an SMBIOS UUID, or a MAC carrying the same address in both sources, read in their latest polls (the resolver
+    marks values from a part a poll could not read). A third source's sighting ("MAC m seen at ip by ...") rests on an
+    address that can pass to another machine between two checks of a read, so it is not one; and the whole reason
+    must have this shape, so a source's label cannot make another kind of reason look like it."""
+
+    return bool(_DIRECT_PROOF.fullmatch(reason))
+
+
+def _through_another(store: Any, resolution: Any, effective: Any, item: dict[str, Any],
+                     known: dict[str, Any]) -> tuple[str, str] | None:
+    """A known system confirmed as another link's record, and this link's one record proven to be that same
+    machine (docs/live-reads-plan.md, 0.25.0): the binding of this link's record, and how it is known; or None.
+
+    Proven means a direct proof between the two records the resolver itself joins on (a serial, an SMBIOS UUID, or a
+    MAC carrying the same address in both sources: ``direct_proof``), from both links' latest
+    complete polls: never a name, never a third source's sighting, never values from a part a poll could not read.
+    Nothing may say otherwise: the
+    system confirmed as exactly one record anywhere, that record confirmed as nothing else, no record said not to
+    be it or not to be the same as the other."""
+
+    from . import link as link_of
+
+    rows = list(effective)
+    confirmed = [row for row in rows if row["kind"] == "same_as" and known["id"] in (row["subject"], row["object"])]
+    if len(confirmed) != 1:
+        return None
+    other = ({confirmed[0]["subject"], confirmed[0]["object"]} - {known["id"]}).pop()
+    machine = resolution.for_system(known["id"])
+    if machine is None or machine.attached != "confirmed":
+        return None
+    by_id = {member.id: member for member in machine.members}
+    first = by_id.get(other)
+    if first is None or first.link == item["id"] or not first.current:
+        return None
+    mine = [member for member in machine.members if member.link == item["id"]]
+    if len(mine) != 1 or not mine[0].current:
+        return None
+    second = mine[0]
+    # Only what both records report themselves, read in their latest polls: a third source's sighting rests on an
+    # address that can pass to another machine between two checks of a read, so it does not count here.
+    reasons = [reason for reason in resolution.proof.get(tuple(sorted((first.id, second.id))), [])
+               if direct_proof(reason)]
+    if not reasons:
+        return None
+    for one in (first.link, second.link):
+        if not resolve_fresh(resolution, one):
+            return None
+    # The other record confirmed as nothing else (a confirmation between two records is not one).
+    systems = {found["id"] for found in store.systems_list()}
+    if any(row["kind"] == "same_as" and other in (row["subject"], row["object"])
+           and ({row["subject"], row["object"]} - {other}) & (systems - {known["id"]}) for row in rows):
+        return None
+    apart = {first.id, second.id, known["id"]}
+    if any(row["kind"] == "not_same_as" and {row["subject"], row["object"]} <= apart for row in rows):
+        return None
+    try:
+        source = link_of(first.link)["name"]
+    except SourceError:
+        return None
+    return second.id, (f"confirmed as {source}'s record {first.name} and proven the same machine ({reasons[0]})")
+
+
+def resolve_fresh(resolution: Any, link_id: str) -> bool:
+    from . import resolve
+
+    return resolve.fresh(resolution.beats.get(link_id), _now())
 
 
 def _still(store: Any, link_id: str, name: str, found: dict[str, Any], basis: dict[str, Any]) -> str | None:
@@ -572,6 +654,8 @@ def _still(store: Any, link_id: str, name: str, found: dict[str, Any], basis: di
         return str(exc).rstrip(".")
     if (again["binding"], again["generation"]) != (found["binding"], found["generation"]):
         return f"the question no longer points at {found['name']}"
+    if again["how"] != found["how"]:   # the same record, known another way now: the answer would cite the old way
+        return f"how {found['name']} is known changed"
     return None
 
 
@@ -643,6 +727,8 @@ def policy(item: dict[str, Any], name: str) -> dict[str, Any]:
 def offered(item: dict[str, Any]) -> list[dict[str, Any]]:
     """What a link offers, in plain words, for an agent or the server's page."""
 
+    from . import questions
+
     shown = []
     own_names = built_in(item)
     definitions = item.get("lookup_defs") or {}
@@ -658,7 +744,10 @@ def offered(item: dict[str, Any]) -> list[dict[str, Any]]:
                  # even while it does not apply, so it never applies later unseen).
                  "owner_exception": bool(own.get("allowed")) and state["runs"] and "allowed by" in state["why"],
                  "exception_kept": bool(own.get("allowed")),
-                 "built_in": name in own_names}
+                 "built_in": name in own_names,
+                 # The record set it reads, as KnowItAll2 keeps it ("" for LibreNMS's devices); None: any record.
+                 "record_set": (questions.record_sets(item).get(declaration.get("set"))
+                                if declaration.get("kind") == "fields" else None)}
         if name not in own_names:
             added = definitions.get(name) or {}
             entry.update(rev=added.get("rev"), added_by=added.get("added_by"), added_at=added.get("added_at"),
@@ -746,6 +835,89 @@ def ask(store: Any, request: dict[str, Any], *, agent: str | None, session: str 
                 system=str(request.get("system") or ""), name_given=str(request.get("name") or ""),
                 arguments=arguments, clock=clock,
                 who={"agent": agent or "", "computer": "the server", "connection": "here", "session": session})
+
+
+# What can be asked live, as recall last learned it (per agent): asked of the server at most every few minutes, with
+# a short wait, so a recall is never held up long; a failure is remembered briefly too.
+HINT_SECONDS, HINT_FAILED_SECONDS, HINT_WAIT = 300, 60, 4
+_hint_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+
+
+def _offered_now(store: Any, agent: str | None) -> list[dict[str, Any]]:
+    from .. import connected
+    from . import links, serves_reads
+
+    key = agent or ""
+    cached = _hint_cache.get(key)
+    if cached and time.monotonic() < cached[0]:
+        return cached[1]
+    found: list[dict[str, Any]] = []
+    good = False
+    try:
+        if connected.is_connected():
+            connection = connected.load()
+            client = connected.client_for(connection, agent, timeout=HINT_WAIT, exact=True) if connection else None
+            if client is not None:
+                found, good = client.lookups(), True
+        elif serves_reads(store):
+            found, good = [entry for item in links() for entry in offered(item)], True
+    except Exception:   # a hint is never worth failing or slowing a recall for
+        found = []
+    _hint_cache[key] = (time.monotonic() + (HINT_SECONDS if good else HINT_FAILED_SECONDS),
+                        [entry for entry in found if isinstance(entry, dict)])
+    return _hint_cache[key][1]
+
+
+def hints(store: Any, rows: list[dict[str, Any]], *, agent: str | None) -> list[str]:
+    """For records a recall shows, the live questions that work for each now, one line each, so an agent asks the
+    source for what changes (outages, power, state) instead of reading a stored value as current."""
+
+    from . import _clean
+
+    if not rows:
+        return []
+    working: dict[str, list[dict[str, Any]]] = {}
+    for entry in _offered_now(store, agent):
+        if entry.get("runs") is True and entry.get("link") and entry.get("lookup"):
+            working.setdefault(str(entry["link"]), []).append(entry)
+    lines = []
+    for row in rows:
+        entries = working.get(str(row.get("origin") or ""))
+        if not entries:
+            continue
+        binding = _current_binding(store, row["id"], row["origin"])
+        if binding is None or row.get("gone_at") or not _current_record(store, row):
+            continue
+        # An entry says which record set it reads (None: any record). A server that does not say (one older than
+        # this) is not guessed at: a question about VMs would be offered for a host and the read would refuse it.
+        fit = [entry for entry in entries if "record_set" in entry
+               and (entry["record_set"] is None or entry["record_set"] == binding["record_set"])]
+        if not fit:
+            continue
+        link_name = _clean(str(fit[0].get("link_name") or row["origin"]))[:60]
+        asks = ", ".join(f"{_clean(str(entry['lookup']))[:40]} ({_clean(str(entry.get('summary') or ''))[:70]})"
+                         for entry in fit[:4])
+        # Asked by its KnowItAll2 id, which names exactly this record (a display name may be cut or shared).
+        lines.append(f"{_clean(str(row['name']))[:80]} in {link_name}: {asks}. Ask with the sources tool: action "
+                     f"read, link {str(row['origin'])!r}, lookup (one of these), record {str(row['id'])!r}.")
+    if lines:
+        lines.append("(Offered as of the last few minutes; a read says if one stopped working since.)")
+    return lines
+
+
+def _current_record(store: Any, row: dict[str, Any]) -> bool:
+    """The record was in its link's last complete poll, and that poll is recent (what a read would also need)."""
+
+    from . import resolve
+
+    try:
+        resolution = resolve.view(store)
+    except Exception:   # a hint is never worth failing a recall for
+        return False
+    if not resolve.fresh(resolution.beats.get(row["origin"]), _now()):
+        return False
+    machine = resolution.observation_machine.get(row["id"])
+    return any(member.observation["id"] == row["id"] and member.current for member in (machine.members if machine else []))
 
 
 def change(store: Any, request: dict[str, Any], *, agent: str | None, by: str | None = None) -> dict[str, Any]:

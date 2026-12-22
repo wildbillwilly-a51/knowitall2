@@ -255,6 +255,43 @@ class VCenterQuestionTests(Home):
         [logged] = reads.recent(self.link)
         self.assertEqual(("ok", "vm_power", 1), (logged["outcome"], logged["lookup"], logged["items"]))
 
+    def test_recall_names_the_questions_that_work_for_what_it_shows(self):
+        lookups._hint_cache.clear()
+        rows = {row["name"]: row for row in self.store.observations(origin=self.link)}
+        line, note = lookups.hints(self.store, [rows["camera-box"], rows["hv-a.example.net"]], agent="codex")
+        self.assertIn("last few minutes", note)
+        self.assertIn("camera-box in Lab vCenter: vm_power", line)   # the host has no question of its own
+        self.assertIn(f"record {rows['camera-box']['id']!r}", line)   # exactly this record
+        found = self.ask(record=rows["camera-box"]["id"])   # as the hint says to ask
+        self.assertEqual("camera-box", found["data"]["items"][0]["Name"])
+        answer = self.memory.recall("camera-box")
+        self.assertIn("What can be asked of them live now", answer)
+        lookups.set_state(self.link, "vm_power", "off", by="keeper (server page)")
+        lookups._hint_cache.clear()
+        self.assertEqual([], lookups.hints(self.store, [rows["camera-box"]], agent="codex"))
+
+    def test_a_hint_needs_a_current_record_and_a_server_that_names_the_record_set(self):
+        rows = {row["name"]: row for row in self.store.observations(origin=self.link)}
+        camera = rows["camera-box"]
+        lookups._hint_cache.clear()
+        self.assertEqual(2, len(lookups.hints(self.store, [camera], agent="codex")))
+        lookups._hint_cache.clear()   # a record the link's last poll no longer reports gets none
+        self.assertEqual([], lookups.hints(self.store, [dict(camera, gone_at="2026-12-20T00:00:00Z")], agent="codex"))
+        # A server older than this change sends no record set: a question about VMs is not guessed to fit a host.
+        older = [{key: value for key, value in entry.items() if key != "record_set"}
+                 for entry in lookups.offered(sources.link(self.link))]
+        with mock.patch.object(lookups, "_offered_now", return_value=older):
+            self.assertEqual([], lookups.hints(self.store, [camera], agent="codex"))
+        newer = lookups.offered(sources.link(self.link))
+        with mock.patch.object(lookups, "_offered_now", return_value=newer):
+            self.assertEqual(2, len(lookups.hints(self.store, [camera, rows["hv-a.example.net"]], agent="codex")))
+
+    def test_recall_shows_the_hint_note_apart_from_the_hints(self):
+        lookups._hint_cache.clear()
+        answer = self.memory.recall("camera-box")
+        self.assertIn("\n(Offered as of the last few minutes", answer)
+        self.assertNotIn("- (Offered", answer)
+
     def test_a_question_is_only_about_its_own_record_set(self):
         with self.assertRaises(SourceError) as refused:
             self.ask(record="hv-a.example.net")   # a host, not a VM

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.25.0 (2026-12-22)
+
+- **A machine confirmed in one linked system is read live in another.**
+  When a known system was confirmed as one source's record (a VM in
+  vCenter), a live read of another source (its outages in LibreNMS)
+  answers for it too, if that source's record is proven the same machine
+  by evidence both records report themselves: a serial, an SMBIOS UUID,
+  or a MAC carrying the same address in both, from both sources' latest
+  polls. A name match is never enough, nor is a third system's sighting
+  (an address can pass to another machine between two checks), and
+  anything said against the match stops it, as does the proof changing
+  while a read waits. The answer says how the machine is known.
+- **Recall points to live questions.** When a search shows what a
+  linked system reports about a machine, it adds one line per machine
+  naming the live questions that work for it now and how to ask them, so
+  an agent asks for what changes (outages, power, state) instead of
+  reading a stored value as current. A connected computer asks the
+  server at most every five minutes, with a short wait, and leaves the
+  line out when it cannot.
+
 ## 0.24.0 (2026-12-21)
 
 - **Agents add their own live questions.** The `sources` tool's

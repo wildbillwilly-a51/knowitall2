@@ -149,6 +149,10 @@ class Resolution:
     observation_machine: dict[str, Machine] = field(default_factory=dict)
     by_id: dict[str, Machine] = field(default_factory=dict)
     beats: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Proof between two records of different links, by their binding ids (sorted), only within a group of records
+    # the resolver kept whole (a group it refused, as two of one source, gives none): each reason, such as a serial
+    # or a MAC carrying an address in both sources. A reason read from a part its last poll could not read says so.
+    proof: dict[tuple[str, str], list[str]] = field(default_factory=dict)
 
     def machine(self, any_id: str) -> Machine | None:
         """The machine a system id, provisional id (current or a member's own), observation or binding names."""
@@ -519,6 +523,7 @@ def _resolve(store: Store, *, now: datetime | None = None) -> Resolution:
         groups[sets.root(record_id)].append(records[record_id])
     joins, conflicts, matched, suggestions, distinct, provisional, attached_report = [], [], [], [], [], [], []
     machines: list[Machine] = []
+    accepted: dict[tuple[str, str], list[str]] = {}   # proof within groups the resolver kept whole
     for members in sorted(groups.values(), key=lambda found: found[0].id):
         problem = _group_problem(members, apart)
         if problem and len(members) > 1:
@@ -531,6 +536,7 @@ def _resolve(store: Store, *, now: datetime | None = None) -> Resolution:
             ids = {member.id for member in members}
             machine.how = "proven"
             machine.because = sorted({reason for key, found in edges.items() if set(key) <= ids for reason in found})
+            accepted.update({key: list(found) for key, found in edges.items() if set(key) <= ids})
             joins.append({"records": machine.records(), "because": machine.because})
         machines.append(machine)
 
@@ -707,7 +713,7 @@ def _resolve(store: Store, *, now: datetime | None = None) -> Resolution:
             provisional.append({"records": machine.records(), "id": machine.provisional})
 
     resolution = Resolution(machines=sorted(machines, key=lambda machine: machine.id), report={}, checks=[],
-                            beats=beats)
+                            beats=beats, proof=accepted)
     for machine in resolution.machines:
         resolution.by_id[machine.id] = machine
         for member in machine.members:

@@ -759,8 +759,18 @@ class Memory:
             return ""
         if not rows:
             return ""
-        return ("\nWhat linked sources report about it (KnowItAll2 polls them; current as of the date shown):\n"
+        text = ("\nWhat linked sources report about it (KnowItAll2 polls them; current as of the date shown):\n"
                 + "\n".join("- " + sources.summary_line(row) for row in rows))
+        try:
+            from .sources import lookups
+
+            asks = lookups.hints(self.store, rows, agent=getattr(self, "agent", None))
+        except Exception:   # a hint never stops a recall
+            asks = []
+        if asks:
+            text += ("\nWhat can be asked of them live now, for what changes (outages, power, state; answers are "
+                     "not kept):\n" + "\n".join(line if line.startswith("(") else "- " + line for line in asks))
+        return text
 
     def _ways_in(self, query: str, *, shown: set[str], project_id: str | None, scope: str,
                  now: datetime) -> list[tuple[str, str, RecordRow]]:
