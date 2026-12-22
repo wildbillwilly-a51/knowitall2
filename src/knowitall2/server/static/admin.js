@@ -314,6 +314,8 @@ function sourcesCard(data) {
       settle,
       el("h4", {}, "What agents can ask it live"),
       lookupsTable(link),
+      el("h4", {}, "Machines noted as normally off"),
+      expectedTable(link),
       el("h4", {}, "Live reads"),
       readsTable(link),
       el("h4", {}, "Recent changes"),
@@ -324,6 +326,55 @@ function sourcesCard(data) {
       el("p", { class: "lead" }, "Systems this server reads for every agent. Agents set them up. Live questions "
         + "will be asked only of a system whose account is read-only, unless you allow a specific one.")),
     el("div", { id: "sources" }, ...list));
+}
+
+// Notes that a machine is normally off: context shown beside live answers, never hiding an outage. Agents add them
+// with their evidence; the owner adds one here, and withdraws any.
+function expectedTable(link) {
+  const box = errorBox();
+  const send = async (body, done) => {
+    box.hidden = true;
+    try {
+      await api("POST", "sources/expected", body);
+      toast(done);
+      refresh(false);
+    } catch (error) { fail(box, error); }
+  };
+  const notes = link.expected || [];
+  if (link.expected_error) {
+    return el("p", { class: "error" }, `${sentence(link.expected_error)} The notes file on the server needs `
+      + "repairing; nothing is shown or changed until then.");
+  }
+  const table = notes.length ? el("div", { class: "table-wrap" }, el("table", {},
+    el("thead", {}, el("tr", {}, ["Machine", "Note", "Who and when", ""].map((title) => el("th", {}, title)))),
+    el("tbody", {}, notes.map((note) => el("tr", {},
+      el("td", {}, note.record || "—"),
+      el("td", {}, el("span", { class: `pill ${note.until ? "warn" : "ok"}` },
+        note.until ? "Withdrawn" : sentence(note.state).replace(/\.$/, "")),
+        el("div", { class: "hint" }, sentence(note.reason || "")),
+        note.evidence ? el("div", { class: "hint" }, `Evidence: ${note.evidence}`) : null),
+      el("td", {}, `${note.by || "someone"} (${note.entered_by}), ${when(note.since)}`,
+        note.until ? el("div", { class: "hint" }, `Withdrawn by ${note.withdrawn_by || "someone"}, ${when(note.until)}`
+          + (note.withdrawn_reason ? `: ${note.withdrawn_reason}` : "")) : null),
+      el("td", { class: "actions" }, note.until ? null : el("button", { type: "button", class: "button quiet",
+        onclick: () => {
+          if (window.confirm(`Withdraw the note that ${note.record} is ${note.state}? Its dates are kept.`)) {
+            send({ action: "unexpect", note: note.note }, "Note withdrawn.");
+          }
+        } }, "Withdraw"))))))) : el("p", { class: "empty" }, "None.");
+  const form = el("form", { class: "row", onsubmit: (event) => {
+    event.preventDefault();
+    const data = values(form);
+    send({ action: "expect", link: link.id, name: data.machine, reason: data.reason }, "Note recorded.");
+  } },
+  el("label", {}, "Machine", el("input", { type: "text", name: "machine", required: true, maxlength: 120,
+    placeholder: "its name in this system" })),
+  el("label", {}, "Why it is normally off", el("input", { type: "text", name: "reason", required: true,
+    minlength: 8, maxlength: 400, placeholder: "what it is for" })),
+  el("button", { class: "button quiet", type: "submit" }, "Note as normally off"));
+  return el("div", {}, table, form, box,
+    el("p", { class: "hint" }, "A note is shown beside live answers about the machine. It hides no outage, and "
+      + "holds only from when it is recorded."));
 }
 
 function lookupsTable(link) {

@@ -292,6 +292,19 @@ class VCenterQuestionTests(Home):
         self.assertIn("\n(Offered as of the last few minutes", answer)
         self.assertNotIn("- (Offered", answer)
 
+    def test_an_answer_about_now_carries_the_note_in_effect(self):
+        from knowitall2.sources import expected
+
+        self.assertNotIn("expected", self.ask(name="camera-box"))
+        expected.apply(self.store, {"action": "expect", "link": "vCenter", "name": "camera-box",
+                                    "reason": "A spare, powered on only for tests.",
+                                    "evidence": "The owner wrote in the lab notes that it is a spare."},
+                       by="agent codex", owner=False)
+        found = self.ask(name="camera-box")
+        self.assertEqual("camera-box", found["data"]["items"][0]["Name"])   # the answer itself as before
+        self.assertEqual(("normally off", "agent codex"),
+                         (found["expected"]["notes"][0]["state"], found["expected"]["notes"][0]["by"]))
+
     def test_a_question_is_only_about_its_own_record_set(self):
         with self.assertRaises(SourceError) as refused:
             self.ask(record="hv-a.example.net")   # a host, not a VM

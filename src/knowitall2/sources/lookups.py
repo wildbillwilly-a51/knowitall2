@@ -840,32 +840,71 @@ def ask(store: Any, request: dict[str, Any], *, agent: str | None, session: str 
 # What can be asked live, as recall last learned it (per agent): asked of the server at most every few minutes, with
 # a short wait, so a recall is never held up long; a failure is remembered briefly too.
 HINT_SECONDS, HINT_FAILED_SECONDS, HINT_WAIT = 300, 60, 4
-_hint_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_hint_cache: dict[str, tuple[float, list[dict[str, Any]], list[dict[str, Any]]]] = {}
 
 
-def _offered_now(store: Any, agent: str | None) -> list[dict[str, Any]]:
+def _server_says(store: Any, agent: str | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """What can be asked live, and the notes in effect (``expected.in_effect``), as the server has them."""
+
     from .. import connected
-    from . import links, serves_reads
+    from . import expected, links, serves_reads
 
     key = agent or ""
     cached = _hint_cache.get(key)
     if cached and time.monotonic() < cached[0]:
-        return cached[1]
-    found: list[dict[str, Any]] = []
+        return cached[1], cached[2]
+    found: list[Any] = []
+    noted: list[Any] = []
     good = False
     try:
         if connected.is_connected():
             connection = connected.load()
             client = connected.client_for(connection, agent, timeout=HINT_WAIT, exact=True) if connection else None
             if client is not None:
-                found, good = client.lookups(), True
+                answer = client.offered()
+                found, noted, good = answer["lookups"], answer["expected"], True
         elif serves_reads(store):
             found, good = [entry for item in links() for entry in offered(item)], True
+            try:
+                noted = expected.in_effect(store)
+            except Exception:   # notes that cannot be read are not shown; the questions still are
+                noted = []
     except Exception:   # a hint is never worth failing or slowing a recall for
-        found = []
+        found, noted = [], []
     _hint_cache[key] = (time.monotonic() + (HINT_SECONDS if good else HINT_FAILED_SECONDS),
-                        [entry for entry in found if isinstance(entry, dict)])
-    return _hint_cache[key][1]
+                        [entry for entry in found if isinstance(entry, dict)],
+                        [entry for entry in noted if isinstance(entry, dict)])
+    return _hint_cache[key][1], _hint_cache[key][2]
+
+
+def _offered_now(store: Any, agent: str | None) -> list[dict[str, Any]]:
+    return _server_says(store, agent)[0]
+
+
+def noted(store: Any, rows: list[dict[str, Any]], *, agent: str | None) -> list[str]:
+    """For records a recall shows, the notes in effect about them (that a machine is normally off), one line each:
+    only as the server gives them, so only where the record and the note were checked there."""
+
+    from . import _clean
+
+    if not rows:
+        return []
+    by_record: dict[str, list[dict[str, Any]]] = {}
+    for entry in _server_says(store, agent)[1]:
+        by_record.setdefault(str(entry.get("observation") or ""), []).append(entry)
+    lines = []
+    for row in rows:
+        for entry in by_record.get(str(row.get("id") or ""), [])[:2]:
+            about = str(entry.get("about") or "this record")
+            lines.append(
+                f"{_clean(str(row['name']))[:80]}: {_clean(str(entry.get('state') or ''))[:40]} since "
+                f"{str(entry.get('since') or '')[:10]}, by {_clean(str(entry.get('by') or 'someone'))[:60]} "
+                f"({'the owner' if entry.get('entered_by') == 'the owner' else 'an agent'}): "
+                f"{_clean(str(entry.get('reason') or ''))[:200]}"
+                + ("" if about == "this record" else f" (noted about {_clean(about)[:160]})"))
+    if lines:
+        lines.append("(As of the last few minutes; a live read shows the notes in effect now.)")
+    return lines
 
 
 def hints(store: Any, rows: list[dict[str, Any]], *, agent: str | None) -> list[str]:
@@ -1002,7 +1041,7 @@ def read(store: Any, link_id: str, name: str, *, record: str = "", system: str =
     the request is sent and again before the answer is given."""
 
     from . import _clean, link, link_slot, run_in_worker, serves_reads
-    from . import questions, reads, rights
+    from . import expected, questions, reads, rights
     from .. import journal
 
     started = time.monotonic()
@@ -1094,6 +1133,21 @@ def read(store: Any, link_id: str, name: str, *, record: str = "", system: str =
         entry.update(outcome="ok", items=data.get("count", 0))
         result = {"marker": MARKER, "note": UNTRUSTED, "link": item["name"], "lookup": name,
                   "about": found["how"], "read_at": _iso(clock()), "data": _clean(data)}
+        # What someone noted about this machine (that it is normally off), beside the source's data and never in
+        # it: nothing above is changed by it (``expected``). Notes that cannot be read are said to be so.
+        try:
+            if declaration["kind"] == "outages":
+                noted = expected.context(
+                    store, found["binding"], now=clock(), start=start, end=end, outages=data["outages"],
+                    intervals=[(int(down), int(up) if up is not None else None) for down, up in answer])
+            else:
+                noted = expected.context(store, found["binding"], now=clock())
+        except SourceError as exc:
+            noted = {"unavailable": str(exc)}
+        except Exception as exc:  # a note is context: its failure never costs the answer
+            noted = {"unavailable": f"KnowItAll2's notes could not be used ({exc.__class__.__name__})."}
+        if noted:
+            result["expected"] = _clean(noted)
         entry["bytes"] = len(json.dumps(result, ensure_ascii=False).encode("utf-8"))
         return result
     except SourceError:

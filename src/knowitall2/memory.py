@@ -770,6 +770,14 @@ class Memory:
         if asks:
             text += ("\nWhat can be asked of them live now, for what changes (outages, power, state; answers are "
                      "not kept):\n" + "\n".join(line if line.startswith("(") else "- " + line for line in asks))
+        try:
+            said = lookups.noted(self.store, rows, agent=getattr(self, "agent", None))
+        except Exception:   # a note never stops a recall
+            said = []
+        if said:
+            text += ("\nWhat was noted about them (someone's note of what a machine is for, not what a source "
+                     "reported; it hides no outage):\n"
+                     + "\n".join(line if line.startswith("(") else "- " + line for line in said))
         return text
 
     def _ways_in(self, query: str, *, shown: set[str], project_id: str | None, scope: str,

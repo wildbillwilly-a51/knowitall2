@@ -63,7 +63,7 @@ BODY_LIMITS = {"/api/v1/push": MAX_BODY_BYTES, "/api/v1/history/push": MAX_BODY_
                "/api/v1/join": JOIN_BODY_BYTES, "/api/v1/report": REPORT_BODY_BYTES, "/api/v1/relay": MAX_BODY_BYTES}
 # Routes that need an agent's key: it is checked before the body is read.
 KEY_ROUTES = frozenset({"/api/v1/push", "/api/v1/history/push", "/api/v1/usage", "/api/v1/lease", "/api/v1/report",
-                        "/api/v1/read", "/api/v1/lookups",
+                        "/api/v1/read", "/api/v1/lookups", "/api/v1/expected",
                         "/api/v1/relay"})
 # Of a body too large to take, this much is read and dropped before the connection closes, so a caller
 # that sends the whole body before reading the answer still gets its 413.
@@ -781,7 +781,14 @@ def _lookups(handler: ServerHandler, query: dict[str, list[str]], body: dict[str
 
         if not sources.serves_reads(store):
             return {"lookups": [], "note": "this server holds no links"}
-        return {"lookups": [entry for item in sources.links() for entry in lookups.offered(item)]}
+        from ..sources import expected
+
+        try:
+            noted = expected.in_effect(store)
+        except Exception:   # notes that cannot be read are not shown as current, and cost no list of questions
+            noted = []
+        return {"lookups": [entry for item in sources.links() for entry in lookups.offered(item)],
+                "expected": noted}
 
     _with_store(handler, work)
 
@@ -817,6 +824,30 @@ def _change_lookup(handler: ServerHandler, query: dict[str, list[str]], body: di
     finally:
         store.close()
     handler._send_json(HTTPStatus.OK, {"link": item["name"], "lookup": name, "now": now[0] if now else "removed"})
+
+
+def _expected(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, Any]) -> None:
+    """A connected agent notes that a machine is normally off, or withdraws an agent's note, with its own key (the
+    owner, 2026-12-22); the note carries that agent's name and the server's time."""
+
+    from .. import sources
+    from ..sources import expected
+    from ..sources.http import SourceError
+
+    store = handler.server.open()
+    try:
+        connection = handler.authenticated(store)
+        who = " on ".join(part for part in (connection["agent"] or "", connection["computer"] or "") if part) \
+            or connection["name"] or connection["id"]
+        try:
+            if not sources.serves_reads(store):
+                raise SourceError("This server holds no links.")
+            result = expected.apply(store, body, by=who, owner=False)
+        except SourceError as exc:
+            raise RequestError(HTTPStatus.CONFLICT, str(exc)) from None
+    finally:
+        store.close()
+    handler._send_json(HTTPStatus.OK, result)
 
 
 def _still_connected(store: Store, connection_id: str) -> bool:
@@ -874,6 +905,7 @@ ROUTES: dict[tuple[str, str], Callable[[ServerHandler, dict[str, list[str]], dic
     ("GET", "/api/v1/copy"): _copy,
     ("GET", "/api/v1/lookups"): _lookups,
     ("POST", "/api/v1/lookups"): _change_lookup,
+    ("POST", "/api/v1/expected"): _expected,
     ("POST", "/api/v1/read"): _read,
 }
 

@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.26.0 (2026-12-22)
+
+- **A machine can be noted as normally off.** A spare VM or a lab box
+  powered on only for tests is off on purpose; a live answer could not
+  tell that from an outage. A note now says so, with who gave it, when
+  and why, and live answers and recall show it beside what the system
+  reported. It changes nothing in the answer: every outage is listed
+  and counted as reported, and the answer adds only how many of those
+  minutes fell while a note was in effect. A note holds from when it is
+  recorded until it is withdrawn, never for the time before, and
+  nothing is deleted.
+- Agents add a note with the `sources` tool's `expect` (or `knowitall2
+  source expect`), giving a reason and their evidence: where you said
+  or wrote down what the machine is for, never a power reading or a
+  pattern of outages. Any agent can withdraw an agent's note
+  (`unexpect`). You can add one on the server's page ("Machines noted
+  as normally off"), and withdraw any; a note you entered is withdrawn
+  only by you.
+- A note is about one record of one linked system as it is now: a
+  replaced machine under the same name starts without it. It is shown
+  for another system's record only when that record was proven the same
+  machine when the note was made and still is, never through a name.
+
 ## 0.25.0 (2026-12-22)
 
 - **A machine confirmed in one linked system is read live in another.**

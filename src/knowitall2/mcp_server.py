@@ -384,14 +384,20 @@ TOOLS: list[dict[str, Any]] = [
             "conditions such as {\"status\": [\"ok\"]}. Times are ISO 8601 text or seconds since 1970. Only a link "
             "on this computer can be probed; for a link the server holds, write the question from the system's API "
             "documentation and check it with one read. To change one, send it back with the rev that lookups lists "
-            "(its question is listed as define takes it); 'undefine' removes one by its rev."
+            "(its question is listed as define takes it); 'undefine' removes one by its rev. 'expect' notes that a machine is normally off (a spare, a lab box "
+            "powered on only when used), so its downtime is read in context: give link, name, a reason and "
+            "evidence, which is where the user said or wrote down what the machine is for (their words, or the "
+            "memory that holds them). Never note it from a power reading or a pattern of outages. A note hides no "
+            "outage and holds only from when it is recorded; live answers and recall show it with who gave it. "
+            "'unexpect' withdraws a note by its id (note) once it no longer holds; a note the user entered "
+            "themselves is theirs to withdraw."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["list", "add", "discover", "probe", "test", "link", "poll",
                                                       "remove", "rights", "lookups", "read", "define",
-                                                      "undefine"]},
+                                                      "undefine", "expect", "unexpect"]},
                 "type": {"type": "string", "description": "For add: 'http' (any HTTP API, with a recipe) or "
                                                           "'librenms'."},
                 "url": {"type": "string", "description": "For add: its address, such as https://nms.example.net "
@@ -413,14 +419,20 @@ TOOLS: list[dict[str, Any]] = [
                 "rights": {"type": "string", "enum": ["read_only", "can_change"], "description": (
                     "For rights: record your check of a system that cannot say what its account may do (such as "
                     "LibreNMS): look the account up on the system itself first. Without it, rights shows them.")},
-                "evidence": {"type": "string", "description": "For rights: what you checked on the system itself "
-                                                              "(the account, its role or level, where you saw it)."},
+                "evidence": {"type": "string", "description": (
+                    "For rights: what you checked on the system itself (the account, its role or level, where you "
+                    "saw it). For expect: where the user said or wrote down what the machine is for.")},
                 "link": {"type": "string", "description": (
                     "For read, define and undefine: the linked system (LibreNMS, vCenter, or its id).")},
                 "lookup": {"type": "string", "description": (
                     "For read: what to ask (action lookups lists them). For define and undefine: the question's "
                     "name (lowercase, such as vm_power).")},
                 "question": {"type": "object", "description": "For define: the question (see the description)."},
+                "reason": {"type": "string", "description": (
+                    "For expect: what the machine is for, and so why it is normally off. For unexpect: why the "
+                    "note no longer holds.")},
+                "note": {"type": "string", "description": "For unexpect: the note's id (ex-...), as an answer or "
+                                                          "expect showed it."},
                 "rev": {"type": "integer", "description": (
                     "For define (to change one) and undefine: the question's revision, as lookups lists it.")},
                 "name": {"type": "string", "description": (
@@ -753,6 +765,11 @@ def _sources(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
     try:
         if action == "list":
             return sources.describe_links(full=False)
+        if action in ("expect", "unexpect"):
+            from .sources import expected
+
+            return json.dumps(expected.change(memory.store, arguments, agent=getattr(memory, "agent", None)),
+                              indent=1, ensure_ascii=False)
         if action in ("define", "undefine"):
             from .sources import lookups
 

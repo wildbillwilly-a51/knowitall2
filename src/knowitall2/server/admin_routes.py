@@ -249,6 +249,23 @@ def _source_lookup(handler: Any, query: dict[str, list[str]], body: dict[str, An
     _run(handler, work)
 
 
+def _source_expected(handler: Any, query: dict[str, list[str]], body: dict[str, Any]) -> None:
+    """The owner notes that a machine is normally off, or withdraws any note (``sources.expected``)."""
+
+    def work(store: Store) -> tuple[Any, None]:
+        found = _signed_in(handler, store, change=True)
+        from ..sources import expected
+        from ..sources.http import SourceError
+
+        try:
+            result = expected.apply(store, body, by=f"{found['username']} (server page)", owner=True)
+        except SourceError as exc:
+            raise _error(HTTPStatus.BAD_REQUEST, str(exc)) from None
+        return result, None
+
+    _run(handler, work)
+
+
 def _overview(handler: Any, query: dict[str, list[str]], body: dict[str, Any]) -> None:
     def work(store: Store) -> tuple[Any, None]:
         found = _signed_in(handler, store, change=False)
@@ -338,4 +355,5 @@ ROUTES: dict[tuple[str, str], Callable[[Any, dict[str, list[str]], dict[str, Any
     ("GET", "/admin/api/backup"): _backup,
     ("GET", "/admin/api/sources/reads"): _source_reads,
     ("POST", "/admin/api/sources/lookup"): _source_lookup,
+    ("POST", "/admin/api/sources/expected"): _source_expected,
 }

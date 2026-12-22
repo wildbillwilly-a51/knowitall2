@@ -135,6 +135,19 @@ def add_parser(commands: argparse._SubParsersAction) -> None:
     reading.add_argument("--agent", help="which connected agent asks (its own key), when this computer has several")
     listing = actions.add_parser("lookups", help="what linked systems can be asked live")
     listing.add_argument("--agent", help="which connected agent asks, when this computer has several")
+    noting = actions.add_parser(
+        "expect", help="note that a machine is normally off, or withdraw such a note",
+        description="A note that a machine is normally off (a spare, a lab box) is shown beside live answers about "
+                    "it, with who gave it and why. It hides no outage and holds only from when it is recorded.")
+    noting.add_argument("link", nargs="?", help="the linked system, such as vCenter")
+    named = noting.add_mutually_exclusive_group()
+    named.add_argument("--name", help="any name for the machine; if uncertain, the records it may be are listed")
+    named.add_argument("--record", help="the record as the linked system names it")
+    named.add_argument("--system", help="a known system (only if its record there was confirmed as it)")
+    named.add_argument("--withdraw", metavar="NOTE", help="withdraw this note (its id, ex-...)")
+    noting.add_argument("--reason", default="", help="what the machine is for (or why the note no longer holds)")
+    noting.add_argument("--evidence", default="", help="where the owner said or wrote down what it is for")
+    noting.add_argument("--agent", help="which connected agent asks, when this computer has several")
     question = actions.add_parser(
         "lookup", help="add, change or remove a question agents can ask a linked system live",
         description="A question is one GET of a path holding the record's own key, with typed fields to show "
@@ -147,7 +160,7 @@ def add_parser(commands: argparse._SubParsersAction) -> None:
     question.add_argument("--rev", type=int, help="the revision it replaces or removes (lookups lists it)")
     question.add_argument("--agent", help="which connected agent asks, when this computer has several")
     # Who made a change, shown with the link on the server's page: an agent running these commands names itself.
-    for parser in (adding, credential_options, linking, scoping, reviewing, importing, checking, question,
+    for parser in (adding, credential_options, linking, scoping, reviewing, importing, checking, question, noting,
                    *(actions.choices[name] for name in ("enable", "disable"))):
         parser.add_argument("--by", default=COMMAND_LINE, help="who makes this change (an agent's name), shown with "
                                                                "the link's recent changes; with credential "
@@ -256,6 +269,25 @@ def run(arguments: argparse.Namespace) -> int:
             return 0
         if action == "list":
             print(describe_links())
+            return 0
+        if action == "expect":
+            from . import expected
+
+            if not arguments.withdraw and not (arguments.link and (arguments.name or arguments.record
+                                                                  or arguments.system)):
+                raise SourceError("Name the linked system and the machine (--name, --record or --system), or "
+                                  "--withdraw a note.")
+            store = Store.open(database_path())
+            try:
+                found = expected.change(
+                    store, {"action": "unexpect" if arguments.withdraw else "expect", "link": arguments.link,
+                            "name": arguments.name, "record": arguments.record, "system": arguments.system,
+                            "reason": arguments.reason, "evidence": arguments.evidence, "note": arguments.withdraw},
+                    agent=arguments.agent or _only_agent(),
+                    by=None if arguments.by == COMMAND_LINE else arguments.by)
+            finally:
+                store.close()
+            print(json.dumps(found, indent=1, ensure_ascii=False))
             return 0
         if action == "lookup":
             from . import lookups

@@ -1426,6 +1426,19 @@ def describe_report(report: PollReport, *, linked: bool = False) -> str:
     return line
 
 
+def _expected_notes(item: dict[str, Any]) -> tuple[list[dict[str, Any]], str | None]:
+    """The link's notes that a machine is normally off, for the server's page, or why they cannot be shown."""
+
+    from . import expected
+
+    try:
+        return _clean(expected.for_link(item["id"])), None
+    except SourceError as exc:
+        return [], _clean(str(exc))
+    except Exception as exc:  # the notes never cost the page its linked systems
+        return [], f"KnowItAll2's notes could not be read ({exc.__class__.__name__})."
+
+
 def _offered(item: dict[str, Any]) -> list[dict[str, Any]]:
     from . import lookups
 
@@ -1462,6 +1475,8 @@ def overview() -> list[dict[str, Any]]:
             "changes": [{key: _clean(str(entry.get(key) or "")) for key in ("at", "by", "what")}
                         for entry in reversed(item.get("changes") or []) if isinstance(entry, dict)][:10],
             "lookups": _offered(item),
+            "expected": _expected_notes(item)[0],
+            "expected_error": _expected_notes(item)[1],
             "reads": reads.recent(item["id"], limit=10),
             "read_counts": reads.counts(item["id"]),
         })

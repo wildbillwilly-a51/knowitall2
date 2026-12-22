@@ -221,6 +221,18 @@ class RemoteClient:
         found = self._json("GET", "/api/v1/lookups").get("lookups")
         return found if isinstance(found, list) else []
 
+    def offered(self) -> dict[str, list[Any]]:
+        """What can be asked live, and the notes in effect about linked systems' records (``sources.expected``; a
+        server before 0.26.0 gives none)."""
+
+        answer = self._json("GET", "/api/v1/lookups")
+        return {key: answer.get(key) if isinstance(answer.get(key), list) else [] for key in ("lookups", "expected")}
+
+    def expect(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Add or withdraw a note that a machine is normally off (``sources.expected``); before 0.26.0: 404."""
+
+        return self._json("POST", "/api/v1/expected", body)
+
     def read(self, body: dict[str, Any]) -> dict[str, Any]:
         """One live read on the server (``sources.lookups``)."""
 
