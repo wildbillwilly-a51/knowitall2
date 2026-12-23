@@ -333,12 +333,15 @@ class Memory:
     # While a briefing is built on a store opened only to read (the session-start hook): the writes it would
     # make, as (whether the write runs its own transactions, the write), for ``make_writes``.
     _later: list[tuple[bool, Callable[[], object]]] | None = None
+    # The requests such a briefing holds, as (its lines, the tasks), until ``make_writes`` has counted them.
+    _uncounted: list[tuple[str, list[dict[str, Any]]]] = []
 
     def put_off_writes(self) -> None:
         """Keep the writes that reading would make (the project's last use, a briefing's record of use, and
-        the questions and requests it offered) for :meth:`make_writes`, so a store opened only to read will do."""
+        the questions and requests it offered) for :meth:`make_writes`, so a store opened only to read will do.
+        The briefing then goes through :meth:`only_counted`."""
 
-        self._later = []
+        self._later, self._uncounted = [], []
 
     def make_writes(self, store: Store) -> None:
         """Make the writes put off, on ``store``: in one transaction, which raises when the store stays busy
@@ -350,9 +353,21 @@ class Memory:
             for alone, write in later:
                 if not alone:
                     write()
+            now = self._clock()
+            uncounted = [(lines, tasks) for lines, tasks in self._uncounted
+                         if not all([store.offer_task(task, now=now) for task in tasks])]
+        self._uncounted = uncounted   # only now is it certain that the others were counted
         for alone, write in later:
             if alone:
                 write()
+
+    def only_counted(self, text: str) -> str:
+        """A briefing without the requests that were not counted as shown: the store stayed busy, or another chat
+        was shown the request, or it was settled, since the briefing was read."""
+
+        for lines, _tasks in self._uncounted:
+            text = text.replace("\n" + lines, "", 1)
+        return text
 
     def _write(self, write: Callable[[], object], *, alone: bool = False) -> None:
         if self._later is None:
@@ -719,7 +734,7 @@ class Memory:
         if scope == "all" and project is not None and records:
             text += self._related_recall_pointers(cleaned, records, project.id)
         # An optional request is offered for what the search itself found, as before the added section.
-        offers = self._task_lines(project_id=None, record_ids=[row.id for row in [*records, *partial]])
+        offers = self._task_lines(project_id=None, record_ids=[row.id for row in [*records, *partial]], broad=False)
         return text + ("\n" + "\n".join(offers) if offers else "")
 
     # Off for a comparison with the answer as it was before (research and tests); on otherwise.
@@ -1559,20 +1574,23 @@ class Memory:
                 kept.append(row)
         return kept, elsewhere
 
-    def _task_lines(self, *, project_id: str | None, record_ids: list[str]) -> list[str]:
-        """At most one optional request for the agent, when one fits this project or these memories."""
+    def _task_lines(self, *, project_id: str | None, record_ids: list[str], broad: bool = True) -> list[str]:
+        """At most one optional request for the agent, when one fits this project or these memories: any, in a
+        briefing; one about what it found, below a search. One that cannot be counted as shown is not shown."""
 
         from . import review
 
+        offer = review.offer_tasks if self._later is None else review.choose_tasks
         try:
-            now = self._clock()
-            tasks = review.offer_tasks(self.store, project_id=project_id, record_ids=record_ids, now=now, count=False)
-            self._write(lambda: review.count_offers(self.store, tasks, now=now))
+            tasks = offer(self.store, project_id=project_id, record_ids=record_ids, now=self._clock(), broad=broad)
         except Exception:
             return []
         if not tasks:
             return []
-        return [TASK_OFFER_HEADER, *(f"- [{task['id']}] {task['prompt']}" for task in tasks)]
+        lines = [TASK_OFFER_HEADER, *(f"- [{task['id']}] {task['prompt']}" for task in tasks)]
+        if self._later is not None:
+            self._uncounted.append(("\n".join(lines), tasks))
+        return lines
 
     def promote_rule(self, note: RecordRow, text: str) -> RecordRow:
         """Make a proposed rule a real one on the user's word, superseding the note."""

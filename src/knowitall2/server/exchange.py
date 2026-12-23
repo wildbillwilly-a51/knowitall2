@@ -453,7 +453,31 @@ def _apply_change(store: Store, connection_id: str, operation: dict[str, Any], n
                         row[column] = existing[column]
     if all(existing.get(column) == value for column, value in row.items()):
         return {"result": "applied"}  # the server has this version already: nothing to settle or to change
-    if _changed_by_others(connection, table, key, base, connection_id):
+    crossed = _changed_by_others(connection, table, key, base, connection_id)
+    if table.name == "agent_tasks":
+        # Whether or not they crossed: a computer put back from an earlier copy sends an old version as its own next.
+        # The time is limited as for any table, and kept so: a computer whose clock is years ahead would otherwise
+        # end the rest after a showing on every computer.
+        sent = {**existing, **row}
+        made = _no_later_than(sent["updated_at"], now)
+        if made is not None:
+            sent["updated_at"] = made.strftime("%Y-%m-%dT%H:%M:%SZ")
+        kept = _no_later_than(existing["updated_at"], _arrived(connection, table, key) or now)
+        newer = not crossed or (made is not None and (kept is None or made > kept))
+        merged = _merged_task(existing, sent, newer=newer)
+        if crossed or merged != sent:
+            connection.execute(
+                "INSERT INTO server_conflicts (at, tbl, key, connection_id, outcome, incoming, kept) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (now, table.name, key, connection_id, "existing" if merged == existing else "incoming",
+                 json.dumps(sent, ensure_ascii=False), json.dumps(existing, ensure_ascii=False)),
+            )
+        if merged != existing:
+            write_row(connection, table, merged)
+        current = _current(connection, operation)
+        assert current is not None
+        return {"result": "kept_newer" if merged == existing else "applied", "row": current[0], "seq": current[1]}
+    if crossed:
         merged = {**existing, **row}
         # Each version's time counts for no later than a few minutes after the server got it.
         incoming = _no_later_than(stamp(table, merged), now)
@@ -563,6 +587,30 @@ def _merged_evidence(existing: dict[str, Any], incoming: dict[str, Any], now: st
 
 # What a status retired by expiry says (``learning.maintenance.STATUS_EXPIRY_REASON``), from every version.
 STATUS_EXPIRY = "maintenance: temporary status"
+
+
+# How a request ends without anything found: nobody answered, or it was no longer needed (``sources.checks``).
+_NOTHING_FOUND = (None, "", "no longer needed", "no longer applies")
+
+
+def _merged_task(existing: dict[str, Any], incoming: dict[str, Any], *, newer: bool) -> dict[str, Any]:
+    """Two versions of an optional request to agents as one; ``newer`` says the incoming one was made later, or
+    was made from the existing one.
+
+    A showing changes the request's row, so by time alone a computer that had not heard of an answer opened the
+    request again everywhere by showing it, and lost the answer (2026-12-23). One that ended stays ended (nothing
+    opens one again on purpose), one that found something wins over one that did not, and the later version decides
+    the rest. The count of showings never falls, and what an agent reported stays unless there is more to say."""
+
+    def rank(task: dict[str, Any]) -> int:
+        if task["status"] == "open":
+            return 0
+        return 2 if task["status"] == "done" and task["result"] not in _NOTHING_FOUND else 1
+
+    incoming_wins = newer if rank(incoming) == rank(existing) else rank(incoming) > rank(existing)
+    first, second = (incoming, existing) if incoming_wins else (existing, incoming)
+    return {**first, "offered": max(first["offered"], second["offered"]),
+            "result": first["result"] or second["result"]}
 
 
 def _confirmation_over_expiry(existing: dict[str, Any], incoming: dict[str, Any], newer: bool) -> bool:

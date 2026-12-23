@@ -63,7 +63,7 @@ CHAT_QUESTIONS = 2
 QUESTION_CHAT_OFFERS = 2
 _OFFERED = "question_offered:"
 # Checks and requests end by age only: an offer is counted each time a briefing or search shows one, not each time
-# an agent looks, so one chat's searches could use up a check's offers within minutes.
+# an agent looks.
 CHECK_DAYS = QUESTION_CHECK_DAYS
 FIND_OUT_DAYS = 30
 # A question KnowItAll2 has not reviewed within this time (learning off, no engine) goes to the user.
@@ -817,6 +817,7 @@ def settle_task(memory: Memory, task_id: str, *, choice: str, found: str, certai
         if _live(memory, question["id"]) is None:
             return "Those memories already changed, so nothing was needed. Thanks."
         memory.store.set_question_stage(question["id"], stage="checking", finding=unsure, now=memory.now())
+        memory.store.update_task(task["id"], now=memory.now())   # tried just now: it rests before the next chat
     return "Thanks. Your note is kept; the check stays open for a session whose work shows the answer."
 
 
@@ -863,10 +864,36 @@ def settle_correction(memory: Memory, record_id: str, correction: Correction, *,
     return f"Settled: {outcome}"
 
 
-def offer_tasks(store: Store, *, project_id: str | None, record_ids: list[str] | tuple = (), limit: int = 1,
-                now: str, count: bool = True) -> list[dict[str, Any]]:
-    """Open tasks an agent in this project, or looking at these memories, could help with; counts the offer
-    unless ``count`` is off (then :func:`count_offers` does, later)."""
+# How long a request rests after a chat was shown it, whatever the chat works on. A new one was shown 30 times in
+# its first five hours, and one about what a chat keeps searching came with every search (2026-12-23).
+REQUEST_REST = timedelta(hours=4)
+# How many times a machine or placement check is shown to chats whose work does not touch it. Those agents answered
+# were answered within 25 showings; five others were each shown over 100 times in six days, in every briefing and
+# under every search, and no agent answered one (2026-12-22). Past this only a search that finds one of its systems
+# shows it, until it is given up by age; upkeep asks others meanwhile (``sources.checks``, ``sources.placement``).
+BROAD_OFFERS = 25
+
+
+def offer_tasks(store: Store, *, project_id: str | None, record_ids: Sequence[str] = (), limit: int = 1,
+                now: str, broad: bool = True) -> list[dict[str, Any]]:
+    """Open tasks to show an agent in this project, or looking at these memories, each counted as shown.
+
+    Choosing and counting is one write, so chats that ask together are not all shown the same one, and a store that
+    cannot be written raises instead of showing what would not be counted."""
+
+    choice = {"project_id": project_id, "record_ids": record_ids, "limit": limit, "now": now, "broad": broad}
+    if not choose_tasks(store, **choice):
+        return []   # the usual case takes no write lock
+    with store.transaction():
+        return [task for task in choose_tasks(store, **choice) if store.offer_task(task, now=now)]
+
+
+def choose_tasks(store: Store, *, project_id: str | None, record_ids: Sequence[str] = (), limit: int = 1,
+                 now: str, broad: bool = True) -> list[dict[str, Any]]:
+    """The open tasks :func:`offer_tasks` would show, counting nothing.
+
+    ``broad`` off leaves out what fits any chat (a machine or placement check about nothing the chat touches): a
+    search's answer carries only requests about what the search found."""
 
     wanted = set(record_ids)
     systems = {note["system_id"] for note in store.notes_for(list(wanted)).values() if note.get("system_id")}
@@ -883,27 +910,34 @@ def offer_tasks(store: Store, *, project_id: str | None, record_ids: list[str] |
             relevant = task["system_id"] in systems
         if task["kind"] in ("same_machine", "runs_on"):
             # A machine or placement check fits any agent who can look; it is offered only when nothing closer to
-            # the work waits.
-            if task["system_id"] in systems:
+            # the work waits, and only so many times.
+            # Either side counts: ``system_id`` holds one, the facet both (a fingerprint, then the two sides).
+            if systems.intersection([task["system_id"], *str(task["facet"] or "").split("|")[1:]]):
                 relevant_tasks.append(task)
-            else:
+            elif broad and task["offered"] < BROAD_OFFERS:
                 spare.append(task)
             continue
         if relevant:
             relevant_tasks.append(task)
-    # The least-shown first, then the oldest: checks end by age now, so the oldest one would otherwise be the only
-    # one any chat ever saw.
-    chosen = sorted(relevant_tasks, key=lambda task: (task["offered"], task["created_at"], task["id"]))[:limit]
-    if not chosen and spare:
-        chosen = sorted(spare, key=lambda task: (task["offered"], task["created_at"], task["id"]))[:limit]
-    if count:
-        count_offers(store, chosen, now=now)
-    return chosen
+    # One close to the work that rests still waits, so nothing else takes its place. The least-shown first, then the
+    # oldest: checks end by age now, so the oldest one would otherwise be the only one any chat ever saw.
+    return sorted((task for task in relevant_tasks or spare if not _resting(task, now)),
+                  key=lambda task: (task["offered"], task["created_at"], task["id"]))[:limit]
 
 
-def count_offers(store: Store, tasks: Sequence[dict[str, Any]], *, now: str) -> None:
-    for task in tasks:
-        store.update_task(task["id"], offered=True, now=now)
+def _resting(task: dict[str, Any], now: str) -> bool:
+    """Whether an open task was shown, or an agent could not settle it, less than ``REQUEST_REST`` ago.
+
+    ``updated_at`` holds that time: while a task is open nothing else changes it but a project taking another's
+    place (then it rests once more), and it reaches the user's other computers. A time further ahead than the rest
+    is another computer's wrong clock, which must not silence the task."""
+
+    if not task["offered"] and task["updated_at"] == task["created_at"]:
+        return False   # new
+    try:
+        return abs(_parse(now) - _parse(task["updated_at"])) < REQUEST_REST
+    except (TypeError, ValueError):
+        return False
 
 
 def expire_tasks(memory: Memory, *, now: datetime | None = None) -> dict[str, int]:

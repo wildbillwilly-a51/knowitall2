@@ -275,7 +275,7 @@ def keep_up(memory: Any, *, now: str | None = None) -> dict[str, int]:
     """Open checks for placements to confirm, close those no longer needed, give up month-old ones. Runs in upkeep
     beside the machine checks; it makes no model call."""
 
-    from ..review import ask_placement
+    from ..review import BROAD_OFFERS, ask_placement
     from . import resolve
 
     store: Store = memory.store
@@ -294,8 +294,8 @@ def keep_up(memory: Any, *, now: str | None = None) -> dict[str, int]:
         elif _parse(moment) - _parse(task["created_at"]) > timedelta(days=GIVE_UP_DAYS):
             store.update_task(task["id"], status="given_up", now=moment)
             counts["placement checks given up"] += 1
-        else:
-            still_open += 1
+        elif task["offered"] < BROAD_OFFERS:
+            still_open += 1   # one no briefing shows any more keeps no other from being asked
     for facet, candidate in sorted(wanted.items()):
         if still_open >= MAX_OPEN:
             break

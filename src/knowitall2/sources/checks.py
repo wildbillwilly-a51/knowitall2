@@ -5,7 +5,7 @@ Each pair of a suggestion or conflict becomes an optional, look-only request (an
 ``same_machine``): "are these two records one machine?", with what is known about each. Agents see one in a
 briefing when nothing closer to their work is waiting, and answer with ``settle`` (same_machine or
 different_machines, what they saw). A certain answer becomes an assertion, which every computer's resolver
-reads. A few are open at a time; one is asked again only when its evidence changes; one nobody answered in a month
+reads. A few are being shown at a time; one is asked again only when its evidence changes; one nobody answered in a month
 is given up. Unanswered checks harm nothing: the records stay separate rows. The owner is never asked.
 """
 
@@ -40,7 +40,7 @@ def keep_up(memory: Any, *, now: str | None = None) -> dict[str, int]:
     """Open checks for what the resolver left, close the ones no longer needed, give up month-old ones. Runs in
     upkeep, beside the other agent requests; it makes no model call."""
 
-    from ..review import ask_identity
+    from ..review import BROAD_OFFERS, ask_identity
     from . import resolve
 
     store: Store = memory.store
@@ -60,8 +60,8 @@ def keep_up(memory: Any, *, now: str | None = None) -> dict[str, int]:
         elif _parse(moment) - _parse(task["created_at"]) > timedelta(days=GIVE_UP_DAYS):
             store.update_task(task["id"], status="given_up", now=moment)
             counts["machine checks given up"] += 1
-        else:
-            still_open += 1
+        elif task["offered"] < BROAD_OFFERS:
+            still_open += 1   # one no briefing shows any more keeps no other from being asked
     # Records still shown twice first, then rows matched by name to verify.
     for facet, check in sorted(wanted.items(), key=lambda item: (item[1]["verify"], item[0])):
         if still_open >= MAX_OPEN:

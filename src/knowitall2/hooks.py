@@ -191,7 +191,8 @@ def _briefing(agent: str, folder: str | Path) -> tuple[str, Any, str]:
     the write lock (a long import, a sync, a learning run) cannot hold it up.
     What it records (its use, the project's last use, what it offered) is
     written after, waiting at most ``WRITE_TIMEOUT_SECONDS``: when the store is
-    still busy, those writes are dropped, never the briefing.
+    still busy, those writes are dropped, never the briefing (but for an
+    optional request, which is shown only when it is counted).
     """
 
     from .memory import Memory
@@ -226,7 +227,7 @@ def _briefing(agent: str, folder: str | Path) -> tuple[str, Any, str]:
             except Exception as exc:
                 journal.problem(f"session start ({agent})", "what the briefing records (its use, the project's last "
                                                             f"use) was not kept: {type(exc).__name__}: {exc}")
-            return context, project, since
+            return memory.only_counted(context), project, since
     store = Store.open(database_path())
     try:
         memory = Memory(store, agent=agent)

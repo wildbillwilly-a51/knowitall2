@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.26.1 (2026-12-23)
+
+- **Agents are no longer shown the same optional request over and
+  over.** A request ("KnowItAll2 asks") rests four hours after a chat
+  was shown it, on all your computers once they sync. A search carries
+  one only when it is about something the search found. A check that
+  fits any chat (are these two records one machine, does this software
+  run there) is shown in at most 25 briefings; after that it waits for
+  a chat that finds its machine. Before, five such checks were shown
+  539 times in six days.
+- When several chats start or search at once, one of them is shown a
+  request, not all. A request that could not be counted as shown, such
+  as while the memory store is busy, is not shown.
+- An agent's answer to a request is no longer lost when another
+  computer showed the same request before hearing of the answer, and a
+  request that ended is not opened again. This is decided on the
+  server, so update it first.
+- A check that was shown its 25 times no longer keeps new ones from
+  being asked.
+
 ## 0.26.0 (2026-12-22)
 
 - **A machine can be noted as normally off.** A spare VM or a lab box

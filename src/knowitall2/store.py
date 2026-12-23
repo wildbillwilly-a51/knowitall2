@@ -2207,12 +2207,21 @@ class Store:
         ).fetchall()
         return [dict(row) for row in rows]
 
-    def update_task(self, task_id: str, *, now: str, status: str | None = None, offered: bool = False,
-                    result: str | None = None) -> None:
+    def offer_task(self, task: dict[str, Any], *, now: str) -> bool:
+        """Count a showing of an open task, unless it changed since ``task`` was read (settled, or shown to another
+        chat); whether it was counted. Only a counted showing may be shown (``review.offer_tasks``)."""
+
+        return self._connection.execute(
+            "UPDATE agent_tasks SET offered = offered + 1, updated_at = ? "
+            "WHERE id = ? AND status = 'open' AND offered = ? AND updated_at = ?",
+            (now, task["id"], task["offered"], task["updated_at"]),
+        ).rowcount == 1
+
+    def update_task(self, task_id: str, *, now: str, status: str | None = None, result: str | None = None) -> None:
         self._connection.execute(
-            "UPDATE agent_tasks SET status = COALESCE(?, status), offered = offered + ?, "
-            "result = COALESCE(?, result), updated_at = ? WHERE id = ?",
-            (status, 1 if offered else 0, scrub(result), now, task_id),
+            "UPDATE agent_tasks SET status = COALESCE(?, status), result = COALESCE(?, result), updated_at = ? "
+            "WHERE id = ?",
+            (status, scrub(result), now, task_id),
         )
 
     def open_question_record_ids(self, *, except_id: str | None = None) -> set[str]:

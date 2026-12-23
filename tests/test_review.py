@@ -285,7 +285,8 @@ class EvidenceTests(ReviewTestCase):
         second = next(item for item in self.store.open_questions(limit=5) if item["record_ids"][0] == other.id)
         second_task = review.start_check(self.memory, second, [], plain=None, labels=None, reason=None)
         project = self.memory.project_for(self.project).id
-        shown = [review.offer_tasks(self.store, project_id=project, now=self.clock())[0]["id"] for _ in range(4)]
+        shown = [review.offer_tasks(self.store, project_id=project, now=f"2026-{day}T12:00:00Z")[0]["id"]
+                 for day in ("09-27", "09-28", "09-29", "09-30")]
         self.assertEqual({first_task, second_task}, set(shown[:2]))
         self.assertEqual(shown[:2], shown[2:])
 
