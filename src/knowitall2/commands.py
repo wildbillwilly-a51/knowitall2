@@ -424,7 +424,8 @@ def rule_provenance(text: str) -> str:
 def folded_sessions(connection: Any, ids: Iterable[str]) -> dict[str, set[str]]:
     """For each memory, the chats of it and of everything superseded into it, through any number of steps: a
     lesson maintenance merged as a duplicate, combined, or replaced still counts as learned in its chat, through
-    the memory that holds it now (review 2026-10-14 b, F-H1). A memory saved without a session adds none."""
+    the memory that holds it now (review 2026-10-14 b, F-H1). A memory saved without a session adds none.
+    CROSS JOIN: see ``Store.said_in_sessions``."""
 
     found: dict[str, set[str]] = {}
     wanted = list(dict.fromkeys(ids))
@@ -433,7 +434,7 @@ def folded_sessions(connection: Any, ids: Iterable[str]) -> dict[str, set[str]]:
         rows = connection.execute(
             "WITH RECURSIVE chain(root, id, session) AS ("
             f" SELECT id, id, source_session FROM records WHERE id IN ({', '.join('?' * len(chunk))})"
-            " UNION SELECT c.root, r.id, r.source_session FROM records r JOIN chain c ON r.superseded_by = c.id"
+            " UNION SELECT c.root, r.id, r.source_session FROM chain c CROSS JOIN records r ON r.superseded_by = c.id"
             "  WHERE r.status = 'superseded')"
             " SELECT root, session FROM chain", chunk)
         for root, session in rows:

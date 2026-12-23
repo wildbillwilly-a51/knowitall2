@@ -190,6 +190,8 @@ CREATE TABLE IF NOT EXISTS records (
 );
 CREATE INDEX IF NOT EXISTS records_by_scope ON records (status, scope, project_id);
 CREATE INDEX IF NOT EXISTS records_by_hash ON records (content_hash, status);
+CREATE INDEX IF NOT EXISTS records_by_successor ON records (superseded_by, status);
+CREATE INDEX IF NOT EXISTS records_by_session ON records (source_session, status);
 -- Local write revisions for corrections. Updating a record can repeat its original content and timestamp.
 -- The revision changes in the same transaction as the record, including updates applied by sync.
 CREATE TRIGGER IF NOT EXISTS correction_revision_insert AFTER INSERT ON records BEGIN
@@ -1421,12 +1423,15 @@ class Store:
         one (an agent's remember) adds none (N-M2), while a copy learned in another chat adds its own, even
         when it held the preference before newer words took over (R-L3). A preference the user changed does
         not count.
+
+        CROSS JOIN keeps SQLite following the chain by its index: left to choose, it read every superseded
+        memory at each step, which was most of a briefing's time on a large store.
         """
 
         rows = self._connection.execute(
             "WITH RECURSIVE chain(id, session) AS ("
             " SELECT id, source_session FROM records WHERE id = ?"
-            " UNION SELECT r.id, r.source_session FROM records r JOIN chain c ON r.superseded_by = c.id"
+            " UNION SELECT r.id, r.source_session FROM chain c CROSS JOIN records r ON r.superseded_by = c.id"
             "  WHERE r.status = 'superseded' AND (r.retired_reason LIKE 'said again by the user%'"
             "   OR r.retired_reason LIKE 'maintenance: duplicate of%'))"
             " SELECT DISTINCT session FROM chain WHERE session IS NOT NULL AND session != ''",
@@ -2638,6 +2643,22 @@ class Store:
             "FROM projects p ORDER BY memories DESC, p.name COLLATE NOCASE",
         ).fetchall()
         return [dict(row) for row in rows]
+
+    def answer_times(self, *, since: str) -> dict[str, list[int]]:
+        """How long each search and briefing on this computer took since ``since``, in milliseconds, shortest
+        first. Those logged before times were kept (0.26.2) are left out."""
+
+        found: dict[str, list[int]] = {}
+        for kind, raw in self._connection.execute(
+                "SELECT kind, details FROM events WHERE kind IN ('recall', 'briefing') AND at >= ? "
+                "AND details != '{}'", (since,)):
+            try:
+                taken = json.loads(raw).get("ms")
+            except (ValueError, AttributeError):
+                continue
+            if isinstance(taken, int) and not isinstance(taken, bool):
+                found.setdefault(kind, []).append(taken)
+        return {kind: sorted(times) for kind, times in found.items()}
 
     def daily_additions(self, *, since: str, shift_minutes: int) -> list[tuple[str, str, int]]:
         """Memories added per local day since ``since``: (day, origin, count).

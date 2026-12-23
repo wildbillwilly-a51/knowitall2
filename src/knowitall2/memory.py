@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import time
 import unicodedata
 import uuid
 from contextlib import nullcontext
 from dataclasses import dataclass, replace as _replace_fields
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 from . import journal
 from .identity import ProjectIdentity, identify, path_project_id
@@ -626,6 +627,7 @@ class Memory:
         scope: str = "all",
         project_path: str | Path | None = None,
     ) -> str:
+        started = time.perf_counter()
         _require_choice(scope, RECALL_SCOPES, "scope")
         count = DEFAULT_RECALL_LIMIT if limit is None else limit
         if not 1 <= count <= MAX_RECALL_LIMIT:
@@ -672,7 +674,8 @@ class Memory:
                 if all(row.id != shown.id for shown in records):
                     records.append(row)
             records = records[:count]
-            self._log_usage("recall", project, cleaned, [row.id for row in records])
+            self._log_usage("recall", project, cleaned, [row.id for row in records],
+                            details={"ms": _since(started), "scope": scope, "limit": count})
             shown_ids = {row.id for row in records}
             notes = [f"[{old}] was replaced by [{new}], shown here." for old, new in replaced.items()
                      if new in shown_ids] + notes
@@ -720,7 +723,6 @@ class Memory:
             room=min(count - len(records) - len(partial), SHARING_SOME_KEYWORDS_SHOWN),
             project_id=project_id, now=now) if records or partial else []
         found = [row.id for row in [*records, *partial, *(row for _, _, row in ways), *also]]
-        self._log_usage("recall", project, cleaned, found)
         text = _format_recall(cleaned, records, project, partial=partial, unknown=unknown, ways=ways)
         text += _format_sharing_some_keywords(also, project)
         text += self._observed(cleaned)
@@ -733,6 +735,9 @@ class Memory:
         text += self._recall_rechecks([*records, *partial, *(row for _, _, row in ways), *also])
         if scope == "all" and project is not None and records:
             text += self._related_recall_pointers(cleaned, records, project.id)
+        # Logged last, so its time is what the agent waited for the answer.
+        self._log_usage("recall", project, cleaned, found,
+                        details={"ms": _since(started), "scope": scope, "limit": count})
         # An optional request is offered for what the search itself found, as before the added section.
         offers = self._task_lines(project_id=None, record_ids=[row.id for row in [*records, *partial]], broad=False)
         return text + ("\n" + "\n".join(offers) if offers else "")
@@ -1308,6 +1313,7 @@ class Memory:
         """The session-start briefing: the user's rules, the project's key points, and a table of contents
         of what else is known for the project (its own memories and those of the systems it uses)."""
 
+        started = time.perf_counter()
         project = self.project_for(project_path)
         project_id = project.id if project is not None else None
         title = f"KnowItAll2 briefing for project {project.name}" if project else "KnowItAll2 briefing"
@@ -1323,7 +1329,7 @@ class Memory:
 
         where_everything_is = folder_line(project_path)
         if not rules and not preferences and not entries and not instructed and not elsewhere and not tool_rules:
-            self._log_usage("briefing", project, None, [])
+            self._log_usage("briefing", project, None, [], details={"ms": _since(started)})
             where = "this project" if project else "this folder"
             lines_out = [
                 f"{title}\nNothing is stored for {where} yet. Use recall to search all memories, "
@@ -1369,7 +1375,7 @@ class Memory:
                 if lines.add_item(f"- [{row.id}] {_shorten(rule_summary(row.text), BRIEFING_TOOL_RULE_CHARACTERS)}"):
                     shown.append(row.id)
         shown += _add_contents(lines, entries, now=self._clock())
-        self._log_usage("briefing", project, None, shown)
+        self._log_usage("briefing", project, None, shown, details={"ms": _since(started)})
         omitted = lines.omitted + snapshots
         if omitted:
             lines.force(f"(+{omitted} more; use recall to search.)")
@@ -1510,7 +1516,7 @@ class Memory:
         return [(record_id, line) for _, record_id, line in lines[:limit]]
 
     def stored_project(self, project_id: str) -> ProjectIdentity | None:
-        row = next((item for item in self.store.project_list() if item.get("id") == project_id), None)
+        row = self.store.project_row(project_id)
         if row is None:
             return None
         paths = self.store.project_paths(project_id)
@@ -1657,14 +1663,17 @@ class Memory:
 
     def _log_usage(
         self, operation: str, project: ProjectIdentity | None, query: str | None, record_ids: list[str],
+        *, details: dict[str, Any] | None = None,
     ) -> None:
-        """Count this use for the usefulness report; a metrics problem never breaks a lookup."""
+        """Count this use for the usefulness report; a metrics problem never breaks a lookup. ``details``: how
+        long it took ("ms") and what was asked for, kept with its entry in the activity journal."""
 
         at, record_ids = self._clock(), list(record_ids)
-        self._write(lambda: self._record_use(operation, project, query, record_ids, at))
+        self._write(lambda: self._record_use(operation, project, query, record_ids, at, details))
 
     def _record_use(
         self, operation: str, project: ProjectIdentity | None, query: str | None, record_ids: list[str], at: str,
+        details: dict[str, Any] | None = None,
     ) -> None:
         project_id = project.id if project is not None else None
         query = _shorten(redact(query), 200) if query else None
@@ -1683,7 +1692,14 @@ class Memory:
             noun = "memory" if len(record_ids) == 1 else "memories"
             summary = f"Briefing{where}: {len(record_ids)} {noun} shown"
             outcome = "shown" if record_ids else "empty"
-        self.record_event(operation, summary, outcome=outcome, project_id=project_id, record_ids=record_ids)
+        self.record_event(operation, summary, outcome=outcome, project_id=project_id, record_ids=record_ids,
+                          details=details)
+
+
+def _since(started: float) -> int:
+    """Milliseconds since ``started`` (``time.perf_counter``)."""
+
+    return round((time.perf_counter() - started) * 1000)
 
 
 @dataclass(frozen=True)

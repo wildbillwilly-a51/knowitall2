@@ -316,13 +316,19 @@ def projects_worked_in(inputs: Iterable[str], known: Iterable[tuple[str, str, st
     ``known`` holds (project id, name, folder) for every folder any project was
     seen in. On Windows each part of a folder also matches by its short name
     (such as ``JOHNSM~1`` for ``John Smith``), which some tools print for part of a path.
+
+    A folder that is nowhere in the calls cannot match, unless a short name (always with a ``~``) is there: no
+    pattern is built for it. Building one for every folder took longer than the rest of the matching, on every message.
     """
 
-    folders = sorted(((len(path), _folder_pattern(path), project_id) for project_id, _, path in known if path),
+    normals = [_normal(text) for text in inputs]
+    everything = "\n".join(normals)
+    short = os.name == "nt" and "~" in everything
+    folders = sorted(((len(path), _folder_pattern(path), project_id) for project_id, _, path in known
+                      if path and (short or _normal(path) in everything)),
                      key=lambda item: item[0], reverse=True)
     counts: dict[str, int] = {}
-    for text in inputs:
-        normal = _normal(text)
+    for normal in normals:
         touched: set[str] = set()
         taken: list[tuple[int, int]] = []
         for _, pattern, project_id in folders:

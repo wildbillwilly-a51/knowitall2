@@ -928,6 +928,12 @@ def _format_stats(store: Store) -> str:
     ]
     for item in usage["top"]:
         lines.append(f"  used {item['count']}x: [{item['id']}] {' '.join(item['text'].split())[:90]}")
+    times = store.answer_times(since=(now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    for kind, name in (("recall", "searches"), ("briefing", "briefings")):
+        if taken := times.get(kind):
+            lines.append(f"Speed of {name}, last 7 days: half within {taken[len(taken) // 2] / 1000:.1f} s, "
+                         f"nine in ten within {taken[len(taken) * 9 // 10] / 1000:.1f} s, "
+                         f"slowest {taken[-1] / 1000:.1f} s ({len(taken)} timed)")
     # The learner keeps its budget entries for CALL_HISTORY_DAYS (7): "30 days" here counted only 7.
     lines.append(
         f"Learner: {learner.calls_since(now - timedelta(days=1))} calls charged in the last 24 hours, "

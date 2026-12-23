@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.26.2 (2026-12-23)
+
+- **Starting a chat and sending a message wait less.** On a store of
+  23,300 memories a session's briefing took about 4.5 seconds and now
+  takes about 0.6, and what KnowItAll2 adds to each message about half
+  as long as before. Two questions it asks each time (which chats said a
+  preference or taught a tool rule, and which memories came from this
+  chat) read every memory of their kind; they now follow an index. What
+  is shown is the same.
+- `knowitall2 stats` tells how long searches and briefings took in the
+  last 7 days. Each search's entry in the activity record also keeps
+  what it was asked for (its scope and limit).
+
 ## 0.26.1 (2026-12-23)
 
 - **Agents are no longer shown the same optional request over and

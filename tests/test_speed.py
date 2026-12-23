@@ -1,0 +1,128 @@
+"""What keeps answers quick on a large store: the lookups made at every session start and message follow an index,
+and how long answers take is kept."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from _support import make_repository
+from knowitall2 import chats, commands
+from knowitall2.memory import Memory
+from knowitall2.store import Store
+
+
+def plan(store: Store, run) -> str:
+    """How SQLite answers the last query ``run`` makes."""
+
+    asked: list[str] = []
+    store.connection.set_trace_callback(asked.append)
+    try:
+        run()
+    finally:
+        store.connection.set_trace_callback(None)
+    return " | ".join(row[3] for row in store.connection.execute("EXPLAIN QUERY PLAN " + asked[-1]))
+
+
+class LookupTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.store = Store.in_memory()
+        self.addCleanup(self.store.close)
+        self.memory = Memory(self.store, agent="codex")
+
+    def test_the_chats_of_a_memory_are_found_by_index(self) -> None:
+        for run in (lambda: self.store.said_in_sessions("k-1"),
+                    lambda: commands.folded_sessions(self.store.connection, ["k-1", "k-2"])):
+            self.assertIn("records_by_successor (superseded_by=? AND status=?)", plan(self.store, run))
+
+    def test_the_memories_of_a_chat_are_found_by_index(self) -> None:
+        self.assertIn("records_by_session (source_session=? AND status=?)",
+                      plan(self.store, lambda: self.store.from_session("chat-1", limit=5)))
+
+    def test_a_store_made_before_gains_the_indexes_when_opened(self) -> None:
+        path = Path(self.temporary.name) / "knowitall2.db"
+        store = Store.open(path)
+        names = ("records_by_successor", "records_by_session")
+        for name in names:
+            store.connection.execute(f"DROP INDEX {name}")
+        store.close()
+        store = Store.open(path)
+        self.addCleanup(store.close)
+        self.assertEqual(set(names), {row[0] for row in store.connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (?, ?)", names)})
+
+    def test_a_stored_project_is_read_without_counting_every_projects_memories(self) -> None:
+        folder = make_repository(Path(self.temporary.name) / "alpha", "https://gitlab.example.com/team/alpha.git")
+        self.memory.remember("The build runs on Node 22.", project_path=folder)
+        known = self.memory.project_for(folder)
+        with mock.patch.object(self.store, "project_list", side_effect=AssertionError("counted")):
+            found = self.memory.stored_project(known.id)
+            self.assertIsNone(self.memory.stored_project("prj-none"))
+        self.assertEqual((known.id, known.name, known.remote), (found.id, found.name, found.remote))
+
+    def test_no_pattern_is_built_for_a_folder_the_calls_do_not_name(self) -> None:
+        root = Path(self.temporary.name).resolve()
+        known = [(f"prj-{name}", name, str(root / name)) for name in ("alpha", "beta", "gamma")]
+        with mock.patch.object(chats, "_folder_pattern", side_effect=chats._folder_pattern) as built:
+            self.assertEqual({}, chats.projects_worked_in([], known))
+            self.assertEqual({}, chats.projects_worked_in(["git status"], known))
+            self.assertEqual(0, built.call_count)
+            self.assertEqual({"prj-beta": 1}, chats.projects_worked_in([f"type {root / 'beta' / 'x.txt'}"], known))
+
+
+    @unittest.skipUnless(os.name == "nt", "short names are Windows'")
+    def test_a_folder_named_by_its_short_name_is_still_found(self) -> None:
+        known = [("prj-long", "long", r"C:\Users\John Smith\work"), ("prj-other", "other", r"C:\Other")]
+        short = {known[0][2]: r"C:\Users\JOHNSM~1\work"}
+        with mock.patch.object(chats, "short_path", side_effect=short.get):
+            for written in (r"type C:\Users\JOHNSM~1\work\a.txt", "cat /c/Users/johnsm~1/work/a.txt"):
+                with self.subTest(written):
+                    self.assertEqual({"prj-long": 1}, chats.projects_worked_in([written], known))
+
+
+class AnswerTimeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.project = make_repository(Path(self.temporary.name) / "alpha", "https://gitlab.example.com/team/alpha.git")
+        self.store = Store.in_memory()
+        self.addCleanup(self.store.close)
+        self.memory = Memory(self.store, agent="codex")
+
+    def details(self, kind: str) -> list[dict]:
+        return [json.loads(row[0]) for row in self.store.connection.execute(
+            "SELECT details FROM events WHERE kind = ? ORDER BY seq", (kind,))]
+
+    def test_a_search_keeps_its_time_scope_and_limit_and_a_briefing_its_time(self) -> None:
+        saved = self.memory.remember("The router runs OpenWrt.", project_path=self.project).record
+        self.memory.recall("router", project_path=self.project, limit=3, scope="project")
+        self.memory.recall(saved.id, project_path=self.project)
+        self.memory.briefing(project_path=self.project)
+        self.memory.briefing(project_path=self.temporary.name)
+        named, by_id = self.details("recall")
+        self.assertEqual(("project", 3), (named["scope"], named["limit"]))
+        self.assertEqual(("all", 8), (by_id["scope"], by_id["limit"]))
+        for kept in [named, by_id, *self.details("briefing")]:
+            self.assertIsInstance(kept["ms"], int)
+        times = self.store.answer_times(since="2000-01-01T00:00:00Z")
+        self.assertEqual((2, 2), (len(times["recall"]), len(times["briefing"])))
+
+    def test_times_are_sorted_and_entries_without_one_are_left_out(self) -> None:
+        for at, kind, details in (("2026-12-20T00:00:00Z", "recall", {"ms": 900}),
+                                  ("2026-12-21T00:00:00Z", "recall", {"ms": 40}),
+                                  ("2026-12-21T00:00:00Z", "recall", {}),
+                                  ("2026-12-21T00:00:00Z", "briefing", {"ms": "soon"}),
+                                  ("2026-12-01T00:00:00Z", "recall", {"ms": 5}),
+                                  ("2026-12-21T00:00:00Z", "learning", {"ms": 7})):
+            self.store.add_event(at=at, kind=kind, summary="x", details=details)
+        self.assertEqual({"recall": [40, 900]}, self.store.answer_times(since="2026-12-15T00:00:00Z"))
+
+
+if __name__ == "__main__":
+    unittest.main()
