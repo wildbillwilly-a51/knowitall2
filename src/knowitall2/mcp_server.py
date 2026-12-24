@@ -25,7 +25,7 @@ from typing import Any, BinaryIO, Callable
 
 from . import __version__, journal, review
 from .memory import (
-    KINDS, MAX_RECALL_LIMIT, PREFERENCE_TAG, RECALL_SCOPES, SCOPES, SOURCES, Memory, MemoryInputError,
+    DEFAULT_RECALL_LIMIT, KINDS, MAX_RECALL_LIMIT, PREFERENCE_TAG, RECALL_SCOPES, SCOPES, SOURCES, Memory, MemoryInputError,
 )
 from .corrections import MAX_EDITS, MAX_EVIDENCE, MAX_PHRASE, Correction, Edit, apply_checked
 from .paths import data_home, database_path
@@ -124,7 +124,8 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "limit": {
                     "type": "integer", "minimum": 1, "maximum": MAX_RECALL_LIMIT,
-                    "description": "Maximum number of results (default 8). A search naming a server, service, "
+                    "description": f"Maximum number of results. At least {DEFAULT_RECALL_LIMIT} are shown when that many "
+                                   "are found, also for a smaller number. A search naming a server, service, "
                                    "device or software may also list up to 6 memories on how to reach it.",
                 },
                 "scope": {
@@ -626,9 +627,14 @@ def _briefing(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
 
 
 def _recall(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
+    limit = _optional_integer(arguments, "limit")
+    if limit is not None and 1 <= limit < DEFAULT_RECALL_LIMIT:
+        # Codex asks for about 5 although the default is 8, and its answers are then worse: 8 won 14 of 73 blind
+        # comparisons and lost 1 (docs/research/2026-12-23-codex-result-limit).
+        limit = DEFAULT_RECALL_LIMIT
     return memory.recall(
         _required_string(arguments, "query"),
-        limit=_optional_integer(arguments, "limit"),
+        limit=limit,
         scope=_optional_string(arguments, "scope") or "all",
         project_path=_optional_string(arguments, "project_path") or cwd,
     )

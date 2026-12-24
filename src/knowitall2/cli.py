@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Sequence
 
-from . import __version__, journal, review
+from . import __version__, journal, review, samples
 from .agents import AGENT_NAMES, AgentError, adapter_for, describe_checks, server_launch
 from .agents.base import cli_command
 from .agents.setup_state import SetupState, set_skipped, setup_note, setup_state
@@ -101,6 +101,12 @@ def build_parser() -> argparse.ArgumentParser:
     brief.add_argument("--project-path")
 
     commands.add_parser("stats", help="show memory counts and where data is stored")
+
+    helped = commands.add_parser("did-it-help", help="show what reading samples of real chats found")
+    helped_actions = helped.add_subparsers(dest="did_it_help_command", metavar="action")
+    adding = helped_actions.add_parser("add", help="keep a sample's results file, which the app then shows")
+    adding.add_argument("file", type=Path)
+    adding.add_argument("--replace", action="store_true", help="replace other results kept under the same id")
 
     activity = commands.add_parser("activity", help="show what KnowItAll2 did recently, newest first")
     activity.add_argument("--limit", type=int, default=30)
@@ -335,6 +341,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_server_command(arguments)
     if arguments.command == "app":
         return _run_app(arguments)
+    if arguments.command == "did-it-help":
+        return _did_it_help(arguments)
     if arguments.command == "source":
         from .sources.command import run as run_source
 
@@ -899,6 +907,19 @@ def _ledger_lines(since: datetime) -> list[str]:
     return lines
 
 
+def _did_it_help(arguments: argparse.Namespace) -> int:
+    if arguments.did_it_help_command == "add":
+        try:
+            sample = samples.add(arguments.file, replace=arguments.replace)
+        except (samples.SampleError, OSError) as exc:
+            print(f"Not kept: {arguments.file.name}: {exc}", file=sys.stderr)
+            return 1
+        print(f"Kept {sample['id']}: {sample['from']} to {sample['to']}. The app's \"Did it help?\" page shows it.")
+        return 0
+    print("\n".join(samples.lines(*samples.load())))
+    return 0
+
+
 def _format_stats(store: Store) -> str:
     from .learning.maintenance import REASON_PREFIX
     from .learning.state import CALL_HISTORY_DAYS, LearnerState
@@ -930,10 +951,10 @@ def _format_stats(store: Store) -> str:
         lines.append(f"  used {item['count']}x: [{item['id']}] {' '.join(item['text'].split())[:90]}")
     times = store.answer_times(since=(now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ"))
     for kind, name in (("recall", "searches"), ("briefing", "briefings")):
-        if taken := times.get(kind):
-            lines.append(f"Speed of {name}, last 7 days: half within {taken[len(taken) // 2] / 1000:.1f} s, "
-                         f"nine in ten within {taken[len(taken) * 9 // 10] / 1000:.1f} s, "
-                         f"slowest {taken[-1] / 1000:.1f} s ({len(taken)} timed)")
+        if speed := samples.speed(times.get(kind) or []):
+            lines.append(f"Speed of {name}, last 7 days: half within {speed['half'] / 1000:.1f} s, "
+                         f"nine in ten within {speed['nine_in_ten'] / 1000:.1f} s, "
+                         f"slowest {speed['slowest'] / 1000:.1f} s ({speed['timed']} timed)")
     # The learner keeps its budget entries for CALL_HISTORY_DAYS (7): "30 days" here counted only 7.
     lines.append(
         f"Learner: {learner.calls_since(now - timedelta(days=1))} calls charged in the last 24 hours, "

@@ -351,7 +351,7 @@ function currentRoute() {
 
 // What a page looks like while its data loads: its frame at once, never the page that was there before.
 function skeleton(view) {
-  const titles = { home: 'Home', inventory: 'Inventory', knowledge: 'What it knows', memories: 'What it knows', questions: 'Questions', learning: 'Learning', activity: 'Activity', computers: 'Computers' };
+  const titles = { home: 'Home', inventory: 'Inventory', knowledge: 'What it knows', memories: 'What it knows', questions: 'Questions', learning: 'Learning', 'did-it-help': 'Did it help?', activity: 'Activity', computers: 'Computers' };
   return html`<div class="page" aria-busy="true">
     <header class="page-head"><div><h1>${titles[view] || ''}</h1><p class="muted">Loading…</p></div></header>
     <div class="skeleton" aria-hidden="true"><i></i><i></i><i class="short"></i><i></i><i class="short"></i></div>
@@ -2624,6 +2624,129 @@ function bindLearningSettings(data) {
       button.disabled = false;
     }
   });
+}
+
+/* ---------- Did it help? What reading samples of real chats found, never how often it was used ---------- */
+
+// Fewer chats than this say little about an agent by themselves.
+const FEW_CHATS = 10;
+
+// Each share is of the needs: the moments an agent needed something worth remembering.
+const HELP_SHARES = [
+  ['offered', 'Got the right information', 'KnowItAll2 showed the agent what it needed, and it was right.'],
+  ['acted_on', 'Used it', 'The agent also went on to use it.'],
+  ['in_time', 'Used it, and in time', 'It came before the agent had started looking for it another way.'],
+  ['held_missed', 'Missed, though all or part of it was in memory', 'KnowItAll2 held the answer, or part of it, and the agent did not get it.'],
+];
+
+VIEWS['did-it-help'] = async (args, params, token) => {
+  let last = '';
+  const render = async () => {
+    const data = await load(token, '/api/did-it-help');
+    const signature = JSON.stringify(data);
+    if (signature === last) return;
+    const open = last && main().querySelector('#help-method details')?.open;
+    last = signature;
+    setMain(helpPage(data), token);
+    const method = main().querySelector('#help-method details');
+    if (open && method) method.open = true;
+  };
+  await render();
+  state.refresh = render;
+};
+
+function helpPage(data) {
+  const [latest] = data.samples;
+  return html`<div class="page">
+    ${pageHead('Did it help?', 'Whether KnowItAll2 saves you from repeating yourself. Counting how often it is used cannot answer that, so a sample of real chats is read from start to end and judged.')}
+    ${data.unreadable.length ? html`<div class="notice" role="alert">${data.unreadable.map((item) => html`<p>The results file ${item.file} is not shown: ${item.problem}.</p>`)}</div>` : ''}
+    ${latest ? html`
+      <div class="notice info"><strong>What was seen in these chats, not proof of cause.</strong> The work and the mix of agents change from one sample to the next, so a difference can have other reasons. The two agents did different work: this does not rank them. A model did the judging, and it can be wrong.</div>
+      ${helpLatest(latest)}
+      ${helpHistory(data.samples)}
+      ${helpMethod()}` : html`<section class="card"><div class="empty"><h3>${data.unreadable.length ? 'No results to show' : 'No sample has been read yet'}</h3>
+        <p>When a sample of your chats has been read and judged, its results appear here. Until then, KnowItAll2 cannot say whether it helped.</p></div></section>`}
+    ${helpSpeed(data.speed)}
+  </div>`;
+}
+
+function dayWords(day, year = true) {
+  const [y, m, d] = day.split('-').map(Number);
+  return `${MONTHS[m - 1]} ${d}${year ? `, ${y}` : ''}`;
+}
+
+function sampleDates(sample) {
+  return `${dayWords(sample.from, sample.from.slice(0, 4) !== sample.to.slice(0, 4))} to ${dayWords(sample.to)}`;
+}
+
+function sharePercent(count, whole) { return whole ? Math.round((count * 100) / whole) : 0; }
+
+function helpAgents(sample) {
+  return Object.entries(sample.agents).sort(([a], [b]) => agentWord(a).localeCompare(agentWord(b)));
+}
+
+function helpLatest(sample) {
+  const agents = helpAgents(sample);
+  const total = (name) => agents.reduce((sum, [, counts]) => sum + counts[name], 0);
+  return html`<section class="card" aria-labelledby="help-latest-title">
+    <div class="card-head"><h2 id="help-latest-title">Latest sample: ${sampleDates(sample)}</h2>
+      <span class="sub">${plural(total('chats'), 'chat')} read${sample.chats_available ? ` of the ${number(sample.chats_available)} in those days` : ''}</span></div>
+    <div class="help-agents">${agents.map(([agent, counts]) => helpAgent(agent, counts))}</div>
+    ${sample.notes.length ? html`<ul class="help-notes">${sample.notes.map((note) => html`<li>${note}</li>`)}</ul>` : ''}
+  </section>`;
+}
+
+function helpAgent(agent, counts) {
+  return html`<div class="help-agent">
+    <h3>${agentWord(agent)} ${counts.chats < FEW_CHATS ? html`<span class="chip warn">only ${plural(counts.chats, 'chat')}</span>` : ''}</h3>
+    <p class="muted small">${plural(counts.chats, 'chat')}, with ${plural(counts.needs, 'moment')} when it needed something worth remembering</p>
+    <div class="help-facts">
+      <div><strong>${number(counts.questions)}</strong><span>${counts.questions === 1 ? 'time' : 'times'} it asked you something you should not have had to answer</span></div>
+      <div><strong>${number(counts.wrong)}</strong><span>${counts.wrong === 1 ? 'time' : 'times'} it was shown wrong or out-of-date advice; it acted on ${number(counts.wrong_acted)}</span></div>
+    </div>
+    ${counts.needs ? html`<ul class="help-shares">${HELP_SHARES.map(([name, label, meaning]) => html`<li>
+      <div class="top"><span title="${meaning}">${label}</span><span><strong>${sharePercent(counts[name], counts.needs)}%</strong> <span class="faint small">${number(counts[name])} of ${number(counts.needs)}</span></span></div>
+      <div class="bar ${name === 'held_missed' ? 'missed' : ''}" aria-hidden="true"><span data-width="${sharePercent(counts[name], counts.needs)}"></span></div></li>`)}</ul>` : ''}
+  </div>`;
+}
+
+function helpHistory(samples) {
+  const latest = samples[0];
+  const share = (counts, name) => (counts.needs ? `${sharePercent(counts[name], counts.needs)}%` : '–');
+  return html`<section class="card" aria-labelledby="help-history-title">
+    <div class="card-head"><h2 id="help-history-title">Every sample</h2><span class="sub">Newest first; the shares are of the moments an agent needed something</span></div>
+    <div class="table-wrap"><table class="table">
+      <thead><tr><th scope="col">Sample</th><th scope="col">Agent</th><th scope="col" class="n">Chats</th><th scope="col" class="n">Moments</th>
+        <th scope="col" class="n">Got the right information</th><th scope="col" class="n">Used it</th><th scope="col" class="n">Used, in time</th><th scope="col" class="n">Missed</th>
+        <th scope="col" class="n">Needless questions per chat</th><th scope="col" class="n">Wrong advice</th><th scope="col" class="n">Acted on it</th></tr></thead>
+      <tbody>${samples.map((sample) => helpAgents(sample).map(([agent, c], index, all) => html`<tr>
+        ${index ? '' : html`<th scope="rowgroup" rowspan="${all.length}">${sampleDates(sample)}${sample.method !== latest.method ? html`<br><span class="chip warn">judged differently</span>` : ''}</th>`}
+        <td class="nowrap">${agentWord(agent)}</td><td class="n">${number(c.chats)}</td><td class="n">${number(c.needs)}</td>
+        <td class="n">${share(c, 'offered')}</td><td class="n">${share(c, 'acted_on')}</td><td class="n">${share(c, 'in_time')}</td><td class="n">${share(c, 'held_missed')}</td>
+        <td class="n">${(c.questions / c.chats).toFixed(2)} <span class="faint">(${number(c.questions)})</span></td><td class="n">${number(c.wrong)}</td><td class="n">${number(c.wrong_acted)}</td></tr>`))}</tbody>
+    </table></div>
+    ${samples.some((sample) => sample.method !== latest.method) ? html`<p class="faint small mt-6">A sample marked “judged differently” was read by another model or by other rules, so do not compare it with the latest one.</p>` : ''}
+  </section>`;
+}
+
+function helpMethod() {
+  return html`<section class="card" id="help-method">${details(html`
+    <p>Chats are picked by a rule fixed beforehand, so nobody chooses the good ones. A model then reads each one and lists every moment the agent needed something reusable: how to reach a machine, a decision you made, a tool’s quirk. For each it looks up what KnowItAll2 held at that moment, and whether the agent got it.</p>
+    <p>“Got”, “Used” and “Used, in time” each hold the next one, so do not add them up. Whether something came in time was judged only for what the agent used. What is left over was already in front of the agent (the project’s own files, or your message), or was not in memory.</p>
+    <p>The judge is a model and can be wrong; another judge draws the line for a need elsewhere. One question to you can count for two moments. Few chats, or only a few questions, make a number jump by chance.</p>`,
+    { show: 'How this is measured, and its limits' })}</section>`;
+}
+
+function helpSpeed(speed) {
+  const seconds = (ms) => `${(ms / 1000).toFixed(1)} s`;
+  const rows = [['Starting a chat (briefing)', speed.briefings], ['Looking something up (search)', speed.searches]];
+  return html`<section class="card" aria-labelledby="help-speed-title">
+    <div class="card-head"><h2 id="help-speed-title">How quick it is</h2><span class="sub">The last ${speed.days} days on this computer. This is about waiting, not about helping</span></div>
+    ${rows.some(([, row]) => row) ? html`<div class="table-wrap"><table class="table">
+      <thead><tr><th scope="col">What an agent waits for</th><th scope="col" class="n">Half took at most</th><th scope="col" class="n">Nine in ten took at most</th><th scope="col" class="n">Slowest</th><th scope="col" class="n">Timed</th></tr></thead>
+      <tbody>${rows.map(([name, row]) => html`<tr><td>${name}</td>${row ? html`<td class="n">${seconds(row.half)}</td><td class="n">${seconds(row.nine_in_ten)}</td><td class="n">${seconds(row.slowest)}</td><td class="n">${number(row.timed)}</td>` : html`<td class="muted" colspan="4">none timed yet</td>`}</tr>`)}</tbody>
+    </table></div>` : html`<p class="muted">Nothing timed yet. Times are kept from version 0.26.2 on and appear here as your agents work.</p>`}
+  </section>`;
 }
 
 /* ---------- Activity ---------- */

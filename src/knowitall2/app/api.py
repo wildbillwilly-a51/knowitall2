@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from .. import __version__, catalog, journal, problems as problem_log, review
+from .. import __version__, catalog, journal, problems as problem_log, review, samples
 from ..agents import AGENT_NAMES, adapter_for, server_launch
 from ..agents.setup_state import SetupState, setup_note, setup_state
 from ..learning import finder, health as learning_health, moments
@@ -37,6 +37,8 @@ CHART_DAYS = 14
 RECENT_EVENTS = 8
 # How far back the Hiccups page reaches by default (the log itself keeps more, capped by size).
 PROBLEM_DAYS = 30
+# The days whose searches and briefings the "Did it help?" page times, as `knowitall2 stats` does.
+SPEED_DAYS = 7
 # The most tidy-up calls a day the Learning page sets (0 turns tidy-up off on this computer).
 MAINTENANCE_CALLS_MOST = 100
 # What each Activity filter shows. "all" leaves out single candidates, which a
@@ -341,6 +343,19 @@ def activity(query, body, match) -> dict[str, Any]:
         )
     more = len(events) > limit
     return {"events": events[:limit], "next": events[limit - 1]["seq"] if more else None}
+
+
+def did_it_help(query, body, match) -> dict[str, Any]:
+    """The kept samples of real chats (``samples``) and how quick answers were. No activity counts: how often
+    KnowItAll2 was used says nothing about whether it helped."""
+
+    found, unreadable = samples.load()
+    since = _iso(datetime.now(timezone.utc) - timedelta(days=SPEED_DAYS))
+    with open_store() as store:
+        times = store.answer_times(since=since)
+    return {"samples": found, "unreadable": unreadable, "speed": {
+        "days": SPEED_DAYS, "searches": samples.speed(times.get("recall") or []),
+        "briefings": samples.speed(times.get("briefing") or [])}}
 
 
 def problems(query, body, match) -> dict[str, Any]:
@@ -1431,6 +1446,7 @@ ROUTES: list[tuple[str, str, Any]] = [
     ("GET", r"/api/learning", learning),
     ("POST", r"/api/learning/settings", learning_settings),
     ("POST", r"/api/learning/run", learning_run),
+    ("GET", r"/api/did-it-help", did_it_help),
     ("GET", r"/api/questions", questions),
     ("POST", r"/api/questions/(?P<id>[A-Za-z0-9_-]{1,40})/answer", answer_question),
     ("GET", r"/api/inventory", inventory_home),

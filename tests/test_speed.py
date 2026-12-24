@@ -13,6 +13,7 @@ from unittest import mock
 from _support import make_repository
 from knowitall2 import chats, commands
 from knowitall2.memory import Memory
+from knowitall2.sources import evidence
 from knowitall2.store import Store
 
 
@@ -122,6 +123,19 @@ class AnswerTimeTests(unittest.TestCase):
                                   ("2026-12-21T00:00:00Z", "learning", {"ms": 7})):
             self.store.add_event(at=at, kind=kind, summary="x", details=details)
         self.assertEqual({"recall": [40, 900]}, self.store.answer_times(since="2026-12-15T00:00:00Z"))
+
+
+class RepeatedReadingTests(unittest.TestCase):
+    def test_a_name_or_address_is_worked_out_once_however_often_it_is_asked_for(self) -> None:
+        evidence._address.cache_clear()
+        evidence._name.cache_clear()
+        with mock.patch.object(evidence, "ip_address", wraps=evidence.ip_address) as parsed:
+            for _ in range(50):
+                self.assertEqual("host-1.example.test", evidence.name("Host-1.example.test."))
+                self.assertEqual("10.0.0.5", evidence.address("10.0.0.5/24"))
+                self.assertIsNone(evidence.name("10.0.0.5"))
+                self.assertIsNone(evidence.address(None))
+        self.assertLessEqual(parsed.call_count, 4)
 
 
 if __name__ == "__main__":

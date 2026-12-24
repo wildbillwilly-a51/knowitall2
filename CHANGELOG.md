@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.27.0 (2026-12-23)
+
+- **An agent's search shows at least 8 results.** Codex usually asked for
+  about 5, although 8 is the default. On 73 of its real searches, two
+  reviewers who did not know which answer was which found the answer with
+  8 results better 14 times, worse once and no different 58 times. The
+  answers are about 29% longer. A larger number still works, and
+  `knowitall2 recall --limit` on the command line shows the exact number
+  asked for. Tested on Codex's searches; it applies to every agent.
+- **The app has a "Did it help?" page.** How often KnowItAll2 is used
+  does not say whether it helps, so the page shows what reading a sample
+  of real chats found, for each agent and with the sample's dates and
+  size: how often the agent got the right information, used it, and had
+  it in time; how often it was in memory and missed; questions you should
+  not have had to answer; and wrong or out-of-date advice. It says what
+  such numbers cannot show. It also shows how long searches and briefings
+  took in the last 7 days.
+- **The first search after KnowItAll2 starts waits less.** Working out
+  which records of linked sources are one machine read the same names and
+  addresses again for every machine; each is now read once.
+- `knowitall2 did-it-help add FILE` keeps a sample's results, which the
+  page then shows; `knowitall2 did-it-help` prints them.
+
 ## 0.26.2 (2026-12-23)
 
 - **Starting a chat and sending a message wait less.** On a store of

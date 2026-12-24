@@ -346,6 +346,20 @@ textarea.input { width: 100%; resize: vertical; min-height: 80px; line-height: 1
 .bar > span { display: block; height: 100%; background: var(--accent); border-radius: 4px; }
 .bar.warn > span { background: var(--warn); }
 
+.bar.missed > span { background: var(--faint); box-shadow: none; }
+
+/* Did it help? */
+.help-agents { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 16px; }
+.help-agent { background: var(--surface-2); border-radius: var(--radius); padding: 14px 16px; min-width: 0; }
+.help-agent h3 { display: flex; gap: 8px; align-items: center; }
+.help-facts { display: grid; gap: 8px; margin: 12px 0; }
+.help-facts > div { display: grid; grid-template-columns: 48px minmax(0, 1fr); gap: 10px; align-items: baseline; }
+.help-facts strong { font-size: 20px; line-height: 1.1; text-align: right; font-variant-numeric: tabular-nums; }
+.help-shares { list-style: none; margin: 0; padding: 12px 0 0; border-top: 1px solid var(--border); display: grid; gap: 10px; }
+.help-shares .top { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 4px; font-variant-numeric: tabular-nums; }
+.help-shares .bar { background: var(--surface); }
+.help-notes { margin: 12px 0 0; padding-left: 18px; color: var(--muted); font-size: 13px; }
+
 .kinds { display: grid; gap: 7px; }
 .kinds .row { display: grid; grid-template-columns: 84px minmax(0, 1fr) 40px; gap: 10px; align-items: center; font-size: 13px; }
 .kinds .row .n { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
@@ -516,6 +530,7 @@ details.run > summary .n { color: var(--muted); font-variant-numeric: tabular-nu
 table.table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .table th, .table td { text-align: left; padding: 7px 8px; border-top: 1px solid var(--border); vertical-align: top; }
 .table th { color: var(--muted); font-weight: 500; border-top: none; }
+.table tbody th { border-top: 1px solid var(--border); color: var(--text); }
 .table td.n, .table th.n { text-align: right; font-variant-numeric: tabular-nums; }
 .table-wrap { overflow-x: auto; }
 

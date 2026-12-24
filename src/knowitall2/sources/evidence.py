@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from functools import lru_cache
 from ipaddress import ip_address
 from typing import Any
 
@@ -136,7 +137,13 @@ def mac(value: Any, *, interface: str = "", interface_type: str = "") -> str | N
 def address(value: Any) -> str | None:
     """An IP address a machine can be told apart by: not loopback, link-local, multicast or unspecified."""
 
-    text = str(value or "").strip().split("/")[0].split("%")[0]
+    return _address(str(value or ""))
+
+
+# The resolver asks about the same few names and addresses once for every machine and known system.
+@lru_cache(maxsize=8192)
+def _address(value: str) -> str | None:
+    text = value.strip().split("/")[0].split("%")[0]
     try:
         found = ip_address(text)
     except ValueError:
@@ -147,7 +154,12 @@ def address(value: Any) -> str | None:
 
 
 def name(value: Any) -> str | None:
-    text = str(value or "").strip().rstrip(".").casefold()
+    return _name(str(value or ""))
+
+
+@lru_cache(maxsize=8192)
+def _name(value: str) -> str | None:
+    text = value.strip().rstrip(".").casefold()
     if not text or text in _NAME_PLACEHOLDERS or len(text) > 253 or any(ch.isspace() for ch in text):
         return None
     if address(text) is not None:

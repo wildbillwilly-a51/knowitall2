@@ -364,6 +364,20 @@ class McpServerTests(unittest.TestCase):
         self.assertTrue(secret["isError"])
         self.assertIn("never stores secrets", secret["content"][0]["text"])
 
+    def test_a_search_shows_at_least_eight_results_whatever_smaller_number_is_asked_for(self) -> None:
+        for number in range(12):
+            self.store_note(f"The nas export number {number} is /volume{number}.")
+        def shown(**limit) -> int:
+            answer = self.call("recall", query="nas export", **limit)
+            self.assertFalse(answer["isError"])
+            return len(re.findall(r"^\d+\. \[k-", answer["content"][0]["text"], re.MULTILINE))
+        self.assertEqual([8, 8, 8, 8, 10], [shown(), shown(limit=1), shown(limit=5), shown(limit=8), shown(limit=10)])
+        for limit in (0, -3):
+            self.assertTrue(self.call("recall", query="nas export", limit=limit)["isError"])
+
+    def store_note(self, text: str) -> None:
+        self.assertFalse(self.call("remember", text=text, distinct=True)["isError"])
+
     def test_a_limit_that_is_not_a_finite_whole_number_is_a_tool_error(self) -> None:
         for limit in (float("inf"), float("-inf"), float("nan"), 2.5, "1e999", 10 ** 400):
             with self.subTest(limit=limit):
