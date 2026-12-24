@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.28.1 (2026-12-24)
+
+- **No false alarm once conversation history is on.** The health check said
+  that KnowItAll2's server did not start and should be reinstalled, because
+  history gives agents one more tool than the check expected. Nothing was
+  wrong with the server.
+
 ## 0.28.0 (2026-12-24)
 
 - **KnowItAll2 can keep a history of your conversations, if you turn it

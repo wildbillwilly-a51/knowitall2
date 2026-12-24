@@ -12,10 +12,11 @@ from unittest import mock
 
 import _support  # noqa: F401
 
-from knowitall2 import doctor
+from knowitall2 import conversation_settings, doctor
 from knowitall2.agents import adapter_for, claude_code, codex, instructions, server_launch
 from knowitall2.agents.base import cli_command, render_hook_launcher
 from knowitall2.cli import main
+from knowitall2.mcp_server import TOOLS
 from knowitall2.paths import database_path
 from knowitall2.store import Store, StoreError
 
@@ -60,6 +61,20 @@ class SetupCommandTests(unittest.TestCase):
         self.assertEqual(0, code, output)
         self.assertIn("OK   server starts: MCP handshake completed", output)
         self.assertIn("KnowItAll2 is healthy.", output)
+        offered = len(TOOLS)
+        self.assertIn(f", {offered} tools", output)
+
+        # Conversation history adds a tool, which is no fault of the server's.
+        conversation_settings.save(conversation_settings.turned_on(conversation_settings.load()))
+        code, output, _ = self.run_cli("doctor")
+        self.assertEqual(0, code, output)
+        self.assertIn(f", {offered + 1} tools", output)
+        self.assertIn("OK   conversation history: on", output)
+        self.assertIn("KnowItAll2 is healthy.", output)
+        with mock.patch("knowitall2.agents.base.TOOLS", [*TOOLS, {"name": "missing"}]):
+            code, output, _ = self.run_cli("doctor")
+        self.assertEqual(1, code)
+        self.assertIn("FAIL server starts", output)
 
         code, output, _ = self.run_cli("uninstall", "codex")
         self.assertEqual(0, code)

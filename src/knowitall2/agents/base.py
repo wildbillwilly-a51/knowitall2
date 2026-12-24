@@ -435,7 +435,8 @@ def probe_server(launch: ServerLaunch, *, timeout: float = 20.0) -> Check:
             responses[message["id"]] = message
     server = (responses.get(1) or {}).get("result", {}).get("serverInfo", {})
     tools = [tool.get("name") for tool in (responses.get(2) or {}).get("result", {}).get("tools", [])]
-    if server.get("name") != SERVER_NAME or sorted(tools) != sorted(tool["name"] for tool in TOOLS):
+    # More tools than these are fine: one is offered only while the user has conversation history on.
+    if server.get("name") != SERVER_NAME or not {tool["name"] for tool in TOOLS} <= set(tools):
         detail = completed.stderr.decode("utf-8", errors="replace").strip().splitlines()[-1:] or ["no MCP handshake"]
         return Check("server starts", False, f"unexpected server response ({detail[0]})", "Reinstall KnowItAll2, then run setup again.")
     return Check("server starts", True, f"MCP handshake completed; version {server.get('version')}, {len(tools)} tools")

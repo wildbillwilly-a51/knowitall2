@@ -643,9 +643,9 @@ class SecretDetectionTests(unittest.TestCase):
         for label, text in {"identifier characters": ("a_" * size)[:size],
                             "base64url": fake(size, _ALNUM + "-_")}.items():
             with self.subTest(label):
-                started = time.perf_counter()
+                started = time.thread_time()   # its own processor time: other work on the computer is not its slowness
                 redact(text)
-                self.assertLess(time.perf_counter() - started, 1.0)
+                self.assertLess(time.thread_time() - started, 1.0)
 
     def test_repeated_shapes_are_checked_in_linear_time(self) -> None:
         # Each would take several seconds if a pattern read on to the end of the text from every start.
@@ -678,9 +678,9 @@ class SecretDetectionTests(unittest.TestCase):
         }
         for label, text in texts.items():
             with self.subTest(label):
-                started = time.perf_counter()
+                started = time.thread_time()
                 redact(text)
-                self.assertLess(time.perf_counter() - started, 2.0)
+                self.assertLess(time.thread_time() - started, 2.0)
 
     def test_command_forms_are_checked_in_linear_time(self) -> None:
         # Release candidate 0.10.6, R-M4: "htpasswd -" and 16,000 b's took over 3 seconds, and 50,000 took half a
@@ -724,9 +724,9 @@ class SecretDetectionTests(unittest.TestCase):
             }
             for shape, text in texts.items():
                 with self.subTest(f"{label}: {shape}"):
-                    started = time.perf_counter()
+                    started = time.thread_time()
                     redact(text)
-                    self.assertLess(time.perf_counter() - started, 0.5)
+                    self.assertLess(time.thread_time() - started, 0.5)
 
 
 if __name__ == "__main__":
