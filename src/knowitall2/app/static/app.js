@@ -6,7 +6,7 @@
 'use strict';
 
 // The same page runs on the KnowItAll2 server, under /dashboard/, where it shows the shared memory and every
-// connected computer; there it only reads, behind the admin's sign-in. Under /dashboard/computers/<id>/ it is
+// connected computer behind the admin's sign-in. Under /dashboard/computers/<id>/ it is
 // one computer's own app, exactly as it looks there, with every read answered live by that computer.
 const PLACE = document.body.dataset.place || 'local';
 const SERVER = PLACE === 'server';
@@ -32,6 +32,8 @@ const state = {
   updated: null,    // when the page's data last came in
   timers: [],       // the page's own timers, stopped when it is left
   traceSkip: 0,
+  computer: null,
+  homeRefresh: null,
   profile: null,
 };
 
@@ -140,6 +142,7 @@ function updateStatus() {
 }
 
 function heartbeat() {
+  if (COMPUTER) refreshComputerFrame();
   api('/api/ping').then((data) => {
     document.getElementById('version').textContent = (SERVER ? 'Server version ' : 'Version ') + data.version;
     if (COMPUTER) setOnline(true);
@@ -380,6 +383,7 @@ async function route({ scroll = true, quiet = false } = {}) {
   state.profile = null;
   state.view = view;
   state.refresh = null;
+  state.homeRefresh = null;
   if (!profile) state.updated = null;
   stopTimers();
   if (!quiet && !profile) setMain(skeleton(view));
@@ -394,6 +398,75 @@ async function route({ scroll = true, quiet = false } = {}) {
 }
 
 window.addEventListener('hashchange', () => route());
+
+// The dashboard's "Update all computers" and "Update this computer": a request each computer acts on at its next
+// report. Like the server page's own changes, it carries the signed-in session's form token.
+document.addEventListener('click', async (event) => {
+  const button = event.target.closest('[data-request-update]');
+  if (!button || (!SERVER && !COMPUTER)) return;
+  const target = button.dataset.requestUpdate;
+  const slot = button.closest('#update-all, #computer-update');
+  const hadFocus = document.activeElement === button;
+  let queued = false;
+  button.disabled = true;
+  try {
+    const session = await fetch('/admin/api/state', { cache: 'no-store' }).then((response) => response.json());
+    if (!session.form) throw new AppError('Sign in on the server page first.');
+    const response = await fetch('/dashboard/api/computers/update', {
+      method: 'POST', cache: 'no-store', body: JSON.stringify(target === 'all' ? { all: true } : { computer: target }),
+      headers: { 'Content-Type': 'application/json', 'X-KnowItAll2-Form': session.form },
+    });
+    const answer = await response.json().catch(() => ({}));
+    if (!response.ok) throw new AppError(answer.error || `The server answered ${response.status}.`);
+    queued = true;
+    toast(target === 'all' ? 'Update requested. Computers check when they next report.'
+      : 'Update requested. This computer checks when it next reports.');
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    button.disabled = false;
+    if (queued) {
+      if (COMPUTER) await refreshComputerFrame();
+      else await tick();
+      if (hadFocus && !button.isConnected && slot?.isConnected && document.activeElement === document.body) {
+        slot.tabIndex = -1;
+        (slot.textContent.trim() ? slot : main()).focus({ preventScroll: true });
+      }
+    }
+  }
+});
+
+// "Update now", and whether new versions go in by themselves, wherever Home shows them (this computer's app only).
+document.addEventListener('click', async (event) => {
+  const button = event.target.closest('[data-update-now], [data-update-auto]');
+  if (!button || SERVER || COMPUTER) return;
+  const token = state.gen;
+  const hadFocus = document.activeElement === button;
+  const body = button.dataset.updateAuto ? { automatic: button.dataset.updateAuto === 'on' } : { now: true };
+  button.disabled = true;
+  try {
+    const result = await api('/api/update', { method: 'POST', body });
+    if (body.now) {
+      toast(result.started ? 'Updating KnowItAll2. This window reopens by itself when it is done.'
+        : result.update.running ? 'KnowItAll2 is already updating.'
+        : result.update.requested ? 'Update approved. It starts when KnowItAll2 is ready.'
+        : result.update.available ? 'Could not queue the update. Try again.'
+        : 'KnowItAll2 is already up to date.');
+    } else {
+      toast(body.automatic ? 'New versions now go in by themselves.' : 'New versions now wait for you to choose.');
+    }
+    if (token === state.gen && state.homeRefresh) {
+      await state.homeRefresh();
+      if (hadFocus && !button.isConnected && token === state.gen && document.activeElement === document.body) {
+        (document.querySelector(body.now ? '[data-update-now]' : '[data-update-auto]') || main()).focus({ preventScroll: true });
+      }
+    }
+  } catch (error) {
+    if (!(error instanceof Stale)) toast(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+});
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') tick(); });
 
 async function tick() {
@@ -643,6 +716,7 @@ VIEWS.home = async (args, params, token) => {
     updateQuestionCount(fresh.questions);
     updateHome(fresh);
   };
+  state.homeRefresh = summaries;
   // Home keeps its own pace: the cheap feed every few seconds, the summaries after news or every half minute.
   const poll = async () => {
     if (document.visibilityState !== 'visible' || state.busy) return;
@@ -671,6 +745,7 @@ function greeting() {
 function homePage(data) {
   return html`<div class="page">
     ${pageHead(greeting(), 'KnowItAll2 remembers useful things from your coding agents’ work and gives them back when an agent needs them. This page shows it happening.')}
+    ${COMPUTER ? html`<div id="computer-update">${computerUpdate(state.computer)}</div>` : ''}
     <div id="needs-you">${needsYou(data)}</div>
     <section class="card flow-card" aria-labelledby="flow-title">
       <div class="card-head"><h2 id="flow-title">How it works, today</h2><span class="sub">Each box lights up when something happens there</span></div>
@@ -700,7 +775,7 @@ function homePage(data) {
 }
 
 function needsYou(data) {
-  const items = data.health.items;
+  const items = data.health.items.filter((item) => !(COMPUTER || SERVER) || item.source !== 'update');
   if (!items.length) {
     return html`<section class="all-clear" aria-label="Needs you">
       <span class="ok-icon">${icon('ok')}</span>
@@ -714,7 +789,7 @@ function needsYou(data) {
       <span class="stripe"></span>
       <div><div class="t">${item.text}</div>${item.detail || (item.action && item.action.hint) ? details(html`
         ${item.detail ? html`<p class="exact">${item.detail}</p>` : ''}${item.action && item.action.hint ? html`<p class="small">What to do: ${item.action.hint}</p>` : ''}`) : ''}</div>
-      <div class="attn-actions">${item.action && item.action.route ? html`<a class="btn ${item.level === 'problem' ? '' : 'primary'}" href="${item.action.route}">${item.action.label}</a>` : ''}</div>
+      <div class="attn-actions">${item.action && item.action.route ? html`<a class="btn ${item.level === 'problem' ? '' : 'primary'}" href="${item.action.route}">${item.action.label}</a>` : ''}${item.action && item.action.update === 'now' && !SERVER && !COMPUTER ? html`<button type="button" class="btn primary" data-update-now>${item.action.label}</button>` : ''}</div>
     </div>`)}
   </section>`;
 }
@@ -782,8 +857,22 @@ function connections(data, { checkable = true } = {}) {
     </li>`) : ''}
     <li><span>Model calls today</span><span class="muted">${number(learning.calls_today)} of ${number(learning.calls_per_day)} allowed for background learning</span></li>
     ${sharing ? html`<li><span>Sharing with your other computers</span>${sharing.problem ? html`<span class="chip warn">last try failed</span>` : html`<span class="muted">last synced ${timeTag(sharing.last_success)}</span>`}</li>` : ''}
+    ${!SERVER && !COMPUTER ? updateRow(data.update) : ''}
   </ul>
   ${checkable ? html`<p class="faint small">The agent checks look at each agent’s settings; “Check everything” also starts KnowItAll2 the way an agent does.</p>` : ''}`;
+}
+
+// Whether this computer is up to date, and whether new versions go in by themselves (on the server's dashboard,
+// what a computer last reported, without the buttons).
+function updateRow(update) {
+  if (!update?.installed) return '';
+  const chip = update.running ? html`<span class="chip learns">updating now</span>`
+    : update.available ? html`<span class="chip warn">version ${update.available} is available</span>`
+    : update.last && !update.last.ok ? html`<span class="chip bad">the last update did not work</span>`
+    : update.checked_at ? html`<span class="chip ok">up to date</span>`
+    : html`<span class="muted">not checked yet</span>`;
+  const how = update.automatic ? 'new versions go in by themselves' : 'new versions wait for you';
+  return html`<li><span>Updates <span class="muted small">${how}</span></span><span>${chip} <button type="button" class="btn small" data-update-auto="${update.automatic ? 'off' : 'on'}">${update.automatic ? 'Ask me first' : 'Update by itself'}</button></span></li>`;
 }
 
 function bindHome(token) {
@@ -3363,6 +3452,41 @@ function seenWords(item) {
     : html`<span class="chip">quiet</span><span class="muted small">last checked in ${timeTag(item.last_seen_at)}</span>`;
 }
 
+// Whether a computer is up to date, as it last reported (the dashboard).
+function updateWords(update) {
+  if (update.running) return html`<span class="chip learns">updating now</span>`;
+  if (update.request) {
+    const status = update.confirm_locally && update.behind
+      ? 'waiting for approval on the computer' : 'checks at its next report';
+    return html`<span class="chip warn">update requested</span><span class="muted small">${status}</span>`;
+  }
+  if (!update.reported) return html`<span class="muted small">version ${update.version} · first update is manual</span>`;
+  if (!update.installed) return html`<span class="muted small">version ${update.version} · manual updates only</span>`;
+  if (update.last && update.last.ok === false && update.behind) return html`<span class="chip bad">its last update did not work</span><span class="muted small">${update.last.detail || ''}</span>`;
+  if (update.behind) return html`<span class="chip warn">version ${update.available} available</span><span class="muted small">on ${update.version}</span>`;
+  if (update.check_failed) return html`<span class="muted small">could not check for updates</span>`;
+  if (!update.checked_at) return html`<span class="muted small">updates not checked yet</span>`;
+  return html`<span class="chip ok">up to date</span><span class="muted small">version ${update.version}</span>`;
+}
+
+function computerUpdate(item) {
+  const update = item?.update;
+  if (!update?.version) return '';
+  return html`<p class="computer-line">${updateWords(update)}
+    ${update.installed && !update.running && !update.request ? html`<button type="button" class="btn small" data-request-update="${item.id}">Update this computer</button>` : ''}
+  </p>`;
+}
+
+function updateAllButton(updates) {
+  return updates?.requestable ? html`<button type="button" class="btn small" data-request-update="all">Update all computers</button>` : '';
+}
+
+function refreshUpdateControls(id, content) {
+  const slot = document.getElementById(id);
+  const markup = part(content);
+  if (slot && !slot.querySelector('button:disabled') && slot.innerHTML !== markup) slot.innerHTML = markup;
+}
+
 function computerCard(item) {
   const today = item.today;
   // A computer whose app answers opens as its own app; one that does not shows what it last reported.
@@ -3371,6 +3495,7 @@ function computerCard(item) {
     <div class="card-head"><h2>${item.name}</h2>${item.live ? html`<span class="chip ok">live</span>` : ''}${item.problem ? html`<span class="chip bad">needs attention</span>` : item.needs_you.length ? html`<span class="chip warn">needs you</span>` : ''}</div>
     <p class="computer-line">${seenWords(item)}</p>
     <p class="computer-line">${computerState(item)}</p>
+    ${item.update && item.update.version ? html`<p class="computer-line">${updateWords(item.update)}</p>` : ''}
     ${today ? html`<p class="muted small">Today: ${plural(today.chats_read, 'chat')} read, ${plural(today.added, 'new thing')}, ${plural(today.looked_up, 'look-up')} that found something${today.projects.length ? html`; worked in ${listWords(today.projects)}` : ''}.</p>` : ''}
     ${item.latest ? html`<p class="faint small">Latest: ${item.latest.summary} · ${timeTag(item.latest.at)}</p>` : ''}
     <p class="faint small">${listWords(item.agents.map((agent) => agentWord(agent.agent) || agent.name), 4)}${item.versions.length ? ` · version ${item.versions.join(', ')}` : ''}${item.system ? ` · ${item.system}` : ''}</p>
@@ -3397,13 +3522,14 @@ VIEWS.home = ((localHome) => async (args, params, token) => {
       <div class="tile"><div class="big">${data.server.last_backup ? timeTag(data.server.last_backup) : 'none yet'}</div><div class="what">last backup of the shared memory</div></div>
     </div>
     <section class="card" aria-labelledby="computers-title">
-      <div class="card-head"><h2 id="computers-title">Computers</h2><a href="#/computers">All computers</a></div>
+      <div class="card-head"><h2 id="computers-title">Computers</h2><span class="btn-row"><span id="update-all">${updateAllButton(data.updates)}</span><a href="#/computers">All computers</a></span></div>
       <div id="computers">${computersList(data.computers)}</div>
     </section>
   </div>`, token);
   state.refresh = async () => {
     const fresh = await load(token, '/api/overview');
     document.getElementById('computers').innerHTML = part(computersList(fresh.computers));
+    refreshUpdateControls('update-all', updateAllButton(fresh.updates));
   };
 })(VIEWS.home);
 
@@ -3412,11 +3538,13 @@ VIEWS.computers = async (args, params, token) => {
   const data = await load(token, '/api/computers');
   setMain(html`<div class="page">
     ${pageHead('Computers', 'Each computer connected to this server, and what it last said it was doing. A computer reports every few minutes while it syncs or its app runs.')}
+    <p id="update-all">${updateAllButton(data.updates)}</p>
     <div id="computers">${computersList(data.computers)}</div>
   </div>`, token);
   state.refresh = async () => {
     const fresh = await load(token, '/api/computers');
     document.getElementById('computers').innerHTML = part(computersList(fresh.computers));
+    refreshUpdateControls('update-all', updateAllButton(fresh.updates));
   };
 };
 
@@ -3471,6 +3599,7 @@ async function computerPage(id, token) {
   setMain(html`<div class="page">
     ${pageHead(item.name, html`${seenWords(item)}`, { back: ['#/computers', 'Computers'] })}
     ${item.live ? html`<p><a class="btn primary" href="/dashboard/computers/${item.id}/">Open its app, live</a></p>` : html`<p class="muted small">Its app is not answering now, so this is what it last reported. When it runs, this computer opens as its own app.</p>`}
+    <div id="computer-update">${computerUpdate(item)}</div>
     <div id="computer" class="stack">${computerBody(item)}</div>
     ${traceCard()}
   </div>`, token);
@@ -3479,6 +3608,7 @@ async function computerPage(id, token) {
   loadTrace(token, trace);
   state.refresh = async () => {
     const fresh = await load(token, '/api/computers/' + encodeURIComponent(id));
+    refreshUpdateControls('computer-update', computerUpdate(fresh.computer));
     if (fresh.computer.reported_at !== item.reported_at || fresh.computer.last_seen_at !== item.last_seen_at) {
       Object.assign(item, fresh.computer);
       document.getElementById('computer').innerHTML = part(computerBody(item));
@@ -3496,18 +3626,19 @@ document.querySelector('.skip').addEventListener('click', (event) => {
 if (SERVER) serverNav();
 
 // One computer's app, seen from the server: the same page, plus its name and the way back to all computers.
-async function computerFrame() {
-  document.querySelector('.nav').insertAdjacentHTML('beforebegin', part(html`<p class="computer-back"><a href="/dashboard/#/computers">← All computers</a></p>`));
+async function refreshComputerFrame() {
   try {
     const response = await fetch('/dashboard/api/computers/' + COMPUTER, { cache: 'no-store', headers: { 'X-KnowItAll2-Window': state.window } });
     const data = await response.json();
     if (data.computer) {
+      state.computer = data.computer;
+      refreshUpdateControls('computer-update', computerUpdate(state.computer));
       document.querySelector('.brand span').textContent = data.computer.name;
       document.title = `${data.computer.name} · KnowItAll2`;
     }
   } catch (e) { /* the page still works */ }
 }
-if (COMPUTER) computerFrame();
+if (COMPUTER) document.querySelector('.nav').insertAdjacentHTML('beforebegin', part(html`<p class="computer-back"><a href="/dashboard/#/computers">← All computers</a></p>`));
 
 heartbeat();
 route();

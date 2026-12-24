@@ -267,6 +267,8 @@ def build_parser() -> argparse.ArgumentParser:
     update.add_argument("--finish", action="store_true", help=argparse.SUPPRESS)
     update.add_argument("--previous", default=__version__, help=argparse.SUPPRESS)
     update.add_argument("--unchanged", action="store_true", help=argparse.SUPPRESS)
+    update.add_argument("--background", action="store_true", help=argparse.SUPPRESS)
+    update.add_argument("--why", default="automatic", help=argparse.SUPPRESS)
 
     known = commands.add_parser(
         "known", help="write what KnowItAll2 knows as files in each project (knowitall2-known/) now",
@@ -360,6 +362,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if arguments.finish:
             return update.finish(previous=arguments.previous, unchanged=arguments.unchanged)
+        if arguments.background:
+            from .update_check import run_background
+
+            return run_background(arguments.why)
         return update.run()
     try:
         store = Store.open(database_path())

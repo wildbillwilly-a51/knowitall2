@@ -213,7 +213,11 @@ details, project paths, server addresses, and private session content.
 
 ## Updating
 
-When a new version is announced, tell your coding agent "update KnowItAll2".
+New versions go in by themselves: KnowItAll2 looks for one every six hours.
+Home in the app shows whether yours is up to date, and **Ask me first** there
+makes new versions wait until you choose **Update now**.
+
+You can also tell your coding agent "update KnowItAll2".
 It runs KnowItAll2's update script, which downloads the new version,
 refreshes every agent's setup, and tells you what changed and anything you
 need to do, such as starting new sessions.

@@ -621,6 +621,10 @@ def maybe_start_learner(
             pass
     if RunLock().busy():
         return False
+    from .update_check import in_progress
+
+    if in_progress():
+        return False   # an update is putting a new version in: learning starts after it, with the new code
     marker.parent.mkdir(parents=True, exist_ok=True)
     if not requests:
         marker.write_text(datetime.now(timezone.utc).isoformat() + "\n", encoding="utf-8")

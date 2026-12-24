@@ -2,9 +2,11 @@ import io
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -83,7 +85,8 @@ class DownloadTests(unittest.TestCase):
     def test_one_update_at_a_time(self) -> None:
         from knowitall2.learning.state import RunLock
 
-        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"KNOWITALL2_HOME": home}):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"KNOWITALL2_HOME": home}), \
+                mock.patch.object(update, "LOCK_WAIT", 0.05):
             with RunLock(Path(home) / update.UPDATE_LOCK):
                 code, output = self.run_update(FakeGit())
         self.assertEqual(1, code)
@@ -125,16 +128,22 @@ class InterruptedUpdateTests(unittest.TestCase):
         self.git(folder, "commit", "--quiet", "-m", message)
         return self.git(folder, "rev-parse", "HEAD")
 
-    def update(self, *, cut_short: str | None = None, broken: bool = False) -> tuple[int, str]:
+    def update(self, *, cut_short: str | None = None, broken: bool = False, starts=True,
+               finishes=True, **options) -> tuple[int, str]:
         """Run the update; ``cut_short`` names the Git verb killed partway (a reset first writes one file);
-        ``broken``: the new version does not start, and going back is cut short too."""
+        ``broken``: the new version does not start, and going back is cut short too; ``starts``: whether the new
+        version starts (or, in turn, each that is tried); ``finishes``: whether its finishing step works."""
 
         def runner(command, **options):
             if command[0] != "git":
                 if broken and "--version" in command:
                     cut.append("reset")  # the next reset, going back, is the one cut short
                     return subprocess.CompletedProcess(command, 1, "", "SyntaxError: invalid syntax")
-                return subprocess.CompletedProcess(command, 0, "", "")  # the new code starts, and finishes
+                self.programs.append(command)
+                works = finishes if isinstance(finishes, bool) or "--version" in command else next(finishes)
+                if "--version" in command:
+                    works = starts if isinstance(starts, bool) else next(starts)
+                return subprocess.CompletedProcess(command, 0 if works else 1, "", "")
             if cut and command[3] == "reset":
                 raise subprocess.TimeoutExpired(command, 180)
             if command[3] == cut_short:
@@ -144,10 +153,15 @@ class InterruptedUpdateTests(unittest.TestCase):
             return subprocess.run(command, **options)
 
         cut: list[str] = []
+        self.programs: list[list[str]] = []
         output = io.StringIO()
         with redirect_stdout(output), mock.patch.object(update, "checkout_root", return_value=self.clone):
-            code = update.run(runner=runner)
+            code = update._run(runner, **options) if options else update.run(runner=runner)
         return code, output.getvalue()
+
+    @property
+    def mark(self) -> Path:
+        return Path(os.environ["KNOWITALL2_HOME"]) / update.UPDATE_MARK
 
     def test_going_back_cut_short_still_says_how_to_finish(self) -> None:
         # The mark was gone before the new version was tried, and a failed way back
@@ -167,20 +181,145 @@ class InterruptedUpdateTests(unittest.TestCase):
         self.assertEqual((0, self.newer), (self.update()[0], self.git(self.clone, "rev-parse", "HEAD")))
         self.assertTrue((self.clone / "new.py").is_file())
 
-    def test_files_replaced_partway_say_how_to_finish_and_that_works(self) -> None:
-        code, output = self.update(cut_short="reset")
+    def test_files_replaced_partway_are_repaired_by_the_next_update(self) -> None:
+        code, output = self.update(cut_short="reset")   # going back is cut short too
         self.assertEqual(1, code)
-        finish = f'git -C "{self.clone}" reset --hard {self.newer}'
-        self.assertIn(finish, output)
+        self.assertIn(f'git -C "{self.clone}" reset --hard {self.newer}', output)
         self.assertNotEqual("", self.git(self.clone, "status", "--porcelain"))  # half of each version
-        code, output = self.update()  # the next update says the same, not just "local changes"
+        code, output = self.update(cut_short="reset")   # still no way: said, and the mark stays for the next one
         self.assertEqual(1, code)
         self.assertIn("cut short", output)
-        self.assertIn(finish, output)
-        self.git(self.clone, "reset", "--hard", self.newer)  # the command it gave
-        self.assertEqual(0, self.update()[0])
+        self.assertIn(f'git -C "{self.clone}" reset --hard {self.newer}', output)
+        self.assertTrue(self.mark.exists())
+        code, output = self.update()
+        self.assertEqual(0, code)
+        self.assertIn("whole again", output)
         self.assertEqual("VERSION = 2\n", (self.clone / "app.py").read_text(encoding="utf-8"))
-        self.assertFalse((Path(os.environ["KNOWITALL2_HOME"]) / update.UPDATE_MARK).exists())
+        self.assertEqual("", self.git(self.clone, "status", "--porcelain"))
+        self.assertTrue(any("--finish" in command and "--unchanged" not in command for command in self.programs))
+        self.assertFalse(self.mark.exists())
+
+    @unittest.skipUnless(sys.platform == "win32", "an open file stops Git from replacing it only on Windows")
+    def test_a_file_in_use_puts_the_old_version_back_whole(self) -> None:
+        # Release review 2026-12-24, item 2: the folder held files of both versions, and every later update refused.
+        before = self.git(self.clone, "rev-parse", "HEAD")
+        (self.origin / "aaa.py").write_text("FIRST = True\n", encoding="utf-8")
+        self.commit(self.origin, "three")
+        with (self.clone / "app.py").open(encoding="utf-8"):
+            code, output = self.update()
+        self.assertEqual(1, code)
+        self.assertIn("went back to the version you had", output)
+        self.assertEqual((before, ""), (self.git(self.clone, "rev-parse", "HEAD"),
+                                        self.git(self.clone, "status", "--porcelain", "--untracked-files=no")))
+        self.assertFalse(self.mark.exists())
+        self.assertEqual(0, self.update()[0])
+        self.assertTrue((self.clone / "aaa.py").is_file())
+
+    def test_a_version_put_in_but_not_finished_is_finished_by_the_next_update(self) -> None:
+        # Item 3: the folder was up to date, so nothing refreshed the agents, the app and the wakeup.
+        self.assertEqual(1, self.update(finishes=False)[0])
+        self.assertEqual(self.newer, self.git(self.clone, "rev-parse", "HEAD"))
+        self.assertTrue(self.mark.exists())
+        self.git(self.clone, "remote", "set-url", "origin", str(self.origin) + "-gone")   # and without the network
+        self.assertEqual(0, self.update(unattended=True)[0])
+        self.assertNotIn("--unchanged", self.programs[-1])
+        self.assertFalse(self.mark.exists())
+        self.git(self.clone, "remote", "set-url", "origin", str(self.origin))
+        self.update()
+        self.assertIn("--unchanged", self.programs[-1])
+
+    def test_an_unfinished_version_that_does_not_start_still_goes_back(self) -> None:
+        before = self.git(self.clone, "rev-parse", "HEAD")
+        self.update(finishes=False)
+        code, output = self.update(starts=False)
+        self.assertEqual(1, code)
+        self.assertIn("went back to the version you had", output)
+        self.assertEqual(before, self.git(self.clone, "rev-parse", "HEAD"))
+        self.assertFalse(self.mark.exists())
+
+    def test_finishing_takes_a_newer_version_only_when_allowed(self) -> None:
+        self.update(finishes=False)
+        (self.origin / "app.py").write_text("VERSION = 3\n", encoding="utf-8")
+        newest = self.commit(self.origin, "three")
+        self.assertEqual(1, self.update(finishes=False, unattended=True, newer=False)[0])
+        self.assertEqual(self.newer, self.git(self.clone, "rev-parse", "HEAD"))   # "Ask me first" is kept
+        finishes = iter([False, True])   # a newer one can mend one that never finishes
+        self.assertEqual(0, self.update(finishes=finishes, unattended=True)[0])
+        self.assertEqual(newest, self.git(self.clone, "rev-parse", "HEAD"))
+        self.assertFalse(self.mark.exists())
+
+    def test_the_users_own_changes_are_kept_while_an_update_is_unfinished(self) -> None:
+        # Second release review 2026-12-24: the mark of an unfinished update made any change look like the update's.
+        self.update(finishes=False)
+        (self.clone / "app.py").write_text("VERSION = 'mine'\n", encoding="utf-8")
+        code, output = self.update()
+        self.assertEqual(1, code)
+        self.assertIn("has local changes (app.py)", output)
+        self.assertEqual("VERSION = 'mine'\n", (self.clone / "app.py").read_text(encoding="utf-8"))
+        mine = self.commit(self.clone, "mine")
+        (self.clone / "app.py").write_text("VERSION = 'more'\n", encoding="utf-8")
+        self.assertEqual(1, self.update()[0])
+        self.assertEqual((mine, "VERSION = 'more'\n"), (self.git(self.clone, "rev-parse", "HEAD"),
+                                                        (self.clone / "app.py").read_text(encoding="utf-8")))
+
+    def test_changes_made_after_going_back_by_hand_are_the_users(self) -> None:
+        before = self.git(self.clone, "rev-parse", "HEAD")
+        self.update(finishes=False)
+        self.git(self.clone, "reset", "--hard", "--quiet", before)   # the command the failed update gave
+        (self.clone / "app.py").write_text("VERSION = 'mine'\n", encoding="utf-8")
+        code, output = self.update()
+        self.assertEqual(1, code)
+        self.assertIn("has local changes (app.py)", output)
+        self.assertEqual("VERSION = 'mine'\n", (self.clone / "app.py").read_text(encoding="utf-8"))
+
+    def test_going_back_that_changed_nothing_yet_is_still_done(self) -> None:
+        # The folder was clean on the version that does not start, so the way back was forgotten.
+        before = self.git(self.clone, "rev-parse", "HEAD")
+        self.update(broken=True)
+        self.assertEqual((self.newer, ""), (self.git(self.clone, "rev-parse", "HEAD"),
+                                            self.git(self.clone, "status", "--porcelain")))
+        code, output = self.update(starts=False)
+        self.assertEqual(1, code)
+        self.assertIn("whole again", output)
+        self.assertEqual(before, self.git(self.clone, "rev-parse", "HEAD"))
+
+    def test_a_newer_version_that_cannot_be_used_does_not_stop_an_unfinished_one(self) -> None:
+        self.update(finishes=False)
+        self.git(self.origin, "commit", "--quiet", "--amend", "-m", "rewritten")   # no longer follows
+        self.assertEqual(0, self.update(unattended=True)[0])
+        self.assertTrue(any("--finish" in command for command in self.programs))
+        self.assertFalse(self.mark.exists())
+
+    def test_going_back_to_an_unfinished_version_keeps_its_work_to_do(self) -> None:
+        old = self.git(self.clone, "rev-parse", "HEAD")
+        self.update(finishes=False)
+        (self.origin / "app.py").write_text("VERSION = 3\n", encoding="utf-8")
+        self.commit(self.origin, "three")
+        starts = iter([True, False])   # the unfinished one starts (and fails to finish); the newer one does not
+        self.update(finishes=False, starts=starts, unattended=True)
+        self.assertEqual(self.newer, self.git(self.clone, "rev-parse", "HEAD"))
+        self.assertEqual({"from": old, "to": self.newer, "whole": True}, json.loads(self.mark.read_text(encoding="utf-8")))
+        self.assertEqual(0, self.update(unattended=True)[0])
+        self.assertFalse(self.mark.exists())
+
+    def test_going_back_that_was_cut_short_is_repaired_to_the_old_version(self) -> None:
+        before = self.git(self.clone, "rev-parse", "HEAD")
+        self.update(broken=True)
+        (self.clone / "app.py").write_text("half", encoding="utf-8")
+        code, output = self.update(starts=False)
+        self.assertEqual(1, code)
+        self.assertEqual((before, "VERSION = 1\n"), (self.git(self.clone, "rev-parse", "HEAD"),
+                                                     (self.clone / "app.py").read_text(encoding="utf-8")))
+
+    def test_a_lock_a_stopped_git_left_is_removed_once_it_is_old(self) -> None:
+        self.update(cut_short="reset")
+        lock = self.clone / ".git" / "index.lock"
+        lock.write_text("", encoding="utf-8")
+        self.assertEqual(1, self.update()[0])   # just made: a Git may still be working there
+        self.assertTrue(lock.exists())
+        os.utime(lock, (1_700_000_000, 1_700_000_000))
+        self.assertEqual(0, self.update()[0])
+        self.assertFalse(lock.exists())
 
     def test_the_users_own_changes_are_named_with_the_way_back(self) -> None:
         (self.clone / "app.py").write_text("VERSION = 'mine'\n", encoding="utf-8")
@@ -203,6 +342,40 @@ class InterruptedUpdateTests(unittest.TestCase):
         self.assertEqual(1, code)
         self.assertIn("does not follow", output)
         self.assertEqual(before, self.git(self.clone, "rev-parse", "HEAD"))
+
+
+class ProgramTests(unittest.TestCase):
+    """Release review 2026-12-24, item 1: a stalled download kept the update's locks for ever."""
+
+    def test_a_time_limit_holds_for_the_programs_a_program_starts(self) -> None:
+        # The child keeps the output open, as Git's download helper does.
+        child = "import time; time.sleep(60)"
+        parent = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {child!r}])"
+        began = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            update.run_program([sys.executable, "-c", parent], capture_output=True, text=True, timeout=2)
+        self.assertLess(time.monotonic() - began, 30)
+
+    def test_output_and_the_result_are_as_from_subprocess(self) -> None:
+        code = "import sys; print('one'); print('two', file=sys.stderr); sys.exit(3)"
+        done = update.run_program([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+        self.assertEqual((3, "one\n", "two\n"), (done.returncode, done.stdout, done.stderr))
+
+    def test_a_silent_repository_does_not_hold_the_update(self) -> None:
+        with socket.create_server(("127.0.0.1", 0)) as silent, tempfile.TemporaryDirectory() as folder:
+            subprocess.run(["git", "init", "--quiet", folder], check=True)
+            address = f"http://127.0.0.1:{silent.getsockname()[1]}/x.git"
+            began = time.monotonic()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                update.run_program(["git", "-C", folder, "fetch", "--quiet", address], capture_output=True, text=True,
+                                   timeout=3, env=update.git_environment(unattended=True))
+            self.assertLess(time.monotonic() - began, 30)
+
+    def test_an_unattended_git_opens_no_window_to_sign_in(self) -> None:
+        self.assertEqual("never", update.git_environment(unattended=True)["GCM_INTERACTIVE"])
+        with mock.patch.dict(os.environ):
+            os.environ.pop("GCM_INTERACTIVE", None)
+            self.assertNotIn("GCM_INTERACTIVE", update.git_environment(unattended=False))
 
 
 class FinishTests(unittest.TestCase):

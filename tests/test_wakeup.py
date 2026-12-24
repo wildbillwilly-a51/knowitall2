@@ -93,3 +93,12 @@ class WindowsWakeupTests(unittest.TestCase):
             self.assertEqual(1, wakeup.tick())
             self.assertEqual("OSError", json.loads(wakeup._receipt(self.home).read_text())["error"])
         self.assertEqual([mock.call(), mock.call(), mock.call()], launch.call_args_list)
+
+    def test_a_tick_that_starts_an_update_does_not_start_learning_with_the_old_code(self):
+        with mock.patch.object(wakeup, "data_home", return_value=self.home), mock.patch(
+                "knowitall2.update_check.maybe_update", return_value="automatic"), mock.patch(
+                "knowitall2.hooks.maybe_start_learner") as launch:
+            self.assertEqual(0, wakeup.tick())
+        launch.assert_not_called()
+        receipt = json.loads(wakeup._receipt(self.home).read_text())
+        self.assertEqual((receipt["started"], receipt["update"]), (False, "automatic"))

@@ -1,8 +1,7 @@
 """The server's dashboard: the app's page, showing the shared memory and every connected computer.
 
 It is the same page as each computer's app (``app/static``), told it runs on
-the server, under ``/dashboard/``. It needs the admin's sign-in and only
-reads: changes to memories are made in a computer's app, which sends them
+the server, under ``/dashboard/``. It needs the admin's sign-in. It reads memories: changes to memories are made in a computer's app, which sends them
 here like any other change. Its routes, under ``/dashboard/api/``, are the
 app's own reading routes run against the server's database, plus the
 computers (``devices``).
@@ -13,6 +12,9 @@ the computer itself through the relay (``relay``). It only reads too. A
 computer whose app is not answering shows its last report instead, and
 Follow one memory built here from the shared memory: what it learned, and the
 lookups any computer later made that returned it (``_computer_trace``).
+
+The update route asks computers to check for a new version at their next
+report. It uses the signed-in admin session and form token.
 """
 
 from __future__ import annotations
@@ -103,6 +105,7 @@ def _overview(handler: Any, store: Store, query: dict[str, list[str]], match: re
     newest = backups.latest(handler.server.home / "backups")
     made = backups.made_at(newest) if newest else None
     systems = len([count for key, count in store.system_memory_counts().items() if key and count])
+    found = _live(handler, devices.computers(store, now=now))
     return {
         "version": __version__, "now": now, "place": "server",
         "server": {"version": __version__, "memories": exchange.summary(store)["memories"],
@@ -110,13 +113,31 @@ def _overview(handler: Any, store: Store, query: dict[str, list[str]], match: re
         "memories": {"active": stats["active"], "superseded": stats["superseded"], "retired": stats["retired"],
                      "by_kind": stats["by_kind"], "by_verification": stats["by_verification"],
                      "projects": stats["projects"], "systems": systems},
-        "computers": _live(handler, devices.computers(store, now=now)),
+        "computers": found,
+        "updates": devices.updates(found),
     }
 
 
 def _computers(handler: Any, store: Store, query: dict[str, list[str]], match: re.Match) -> dict[str, Any]:
     now = handler.server.clock()
-    return {"now": now, "computers": _live(handler, devices.computers(store, now=now))}
+    found = _live(handler, devices.computers(store, now=now))
+    return {"now": now, "computers": found, "updates": devices.updates(found)}
+
+
+def _request_update(handler: Any, store: Store, body: dict[str, Any], session: dict[str, Any]) -> dict[str, Any]:
+    """Ask one computer, or every computer when the request explicitly says so."""
+
+    identifier = body.get("computer")
+    if body == {"all": True} and body["all"] is True:
+        identifier = None
+    elif set(body) != {"computer"} or not isinstance(identifier, str) or not re.fullmatch(r"dev-[0-9a-f]{12}", identifier):
+        raise MemoryInputError("Use a computer's id, or set all to true.")
+    try:
+        request = devices.request_update(store, identifier, by=session.get("username") or "admin",
+                                         now=handler.server.clock())
+    except devices.ReportError as exc:
+        raise api.NotFound(str(exc)) from None
+    return {"ok": True, "request": request}
 
 
 def _computer(handler: Any, store: Store, query: dict[str, list[str]], match: re.Match) -> dict[str, Any]:
@@ -203,12 +224,34 @@ ROUTES: list[tuple[str, Callable[..., Any]]] = [
 ]
 
 
+CHANGES: dict[str, Callable[..., Any]] = {
+    "/dashboard/api/computers/update": _request_update,
+}
+
+
 def answer(handler: Any, method: str, path: str, query: dict[str, list[str]]) -> None:
-    """Answer one ``/dashboard/api/`` request (``web.ServerHandler``): signed in, reading only."""
+    """Answer one ``/dashboard/api/`` request (``web.ServerHandler``): signed in; one route changes something."""
 
     from .admin_routes import _signed_in
     from .web import RequestError
 
+    if path in CHANGES:
+        if method != "POST":
+            raise RequestError(HTTPStatus.METHOD_NOT_ALLOWED, "use POST")
+        store = handler.server.open()
+        try:
+            session = _signed_in(handler, store, change=True)
+            body = handler._read_json(path)
+            try:
+                result = CHANGES[path](handler, store, body, session)
+            except api.NotFound as exc:
+                raise RequestError(HTTPStatus.NOT_FOUND, str(exc)) from None
+            except MemoryInputError as exc:
+                raise RequestError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+        finally:
+            store.close()
+        handler._send_json(HTTPStatus.OK, result)
+        return
     for pattern, route in ROUTES:
         match = re.fullmatch(pattern, path)
         if match is None:

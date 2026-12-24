@@ -164,6 +164,72 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(self.browser.request("GET", "/dashboard/api/memories?kind=nonsense")[0], 400)
 
 
+    def test_the_dashboard_asks_one_or_all_capable_computers_to_check_for_updates(self) -> None:
+        self.sign_in()
+        laptop, desktop, legacy, source = (self.agent(name) for name in ("laptop", "desktop", "legacy", "source"))
+        laptop_report = a_report(version="0.15.0", update={"installed": True, "available": "0.16.0", "automatic": False})
+        desktop_report = a_report("desktop", version="0.15.0", update={"installed": True, "checked_at": "2026-12-11T12:00:00Z"})
+        laptop.report(laptop_report)
+        desktop.report(desktop_report)
+        legacy_report = a_report("legacy", version="0.14.10")
+        legacy.report(legacy_report)
+        source_report = a_report("source", version="0.15.0", update={"installed": False})
+        source.report(source_report)
+        overview = self.browser.request("GET", "/dashboard/api/overview")[1]
+        self.assertEqual(overview["updates"], {"requestable": 2})
+        by_name = {item["name"]: item["update"] for item in overview["computers"]}
+        self.assertTrue(by_name["laptop"]["behind"])
+        self.assertFalse(by_name["desktop"]["behind"])  # it did not find a release on its own channel
+        self.assertFalse(by_name["legacy"]["reported"])
+        self.assertTrue(by_name["source"]["reported"])
+        self.assertFalse(by_name["source"]["installed"])
+        path = "/dashboard/api/computers/update"
+        self.assertEqual(Browser(self.server.port).request("POST", path, {"all": True})[0], 401)
+        self.assertEqual(self.browser.request("POST", path, {"all": True}, form=False)[0], 403)
+        self.assertEqual(self.browser.request("POST", path, {"all": True}, origin="https://elsewhere")[0], 403)
+        self.assertEqual(self.browser.request("GET", path)[0], 405)
+        for body in ({}, {"computer": None}, {"computer": "laptop"}, {"all": 1}, {"all": True, "computer": None}):
+            self.assertEqual(self.browser.request("POST", path, body)[0], 400, body)
+        self.assertEqual(self.browser.request("POST", path, {"computer": "dev-000000000000"})[0], 404)
+
+        status, made, _ = self.browser.request("POST", path, {"computer": devices.device_id("laptop")})
+        self.assertEqual(status, 200, made)
+        self.assertEqual((made["request"]["computer"], made["request"]["requested_by"]), ("laptop", "keeper"))
+        request_id = made["request"]["id"]
+        self.assertEqual(laptop.report(laptop_report)["update"]["request"], request_id)
+        self.assertEqual(desktop.report(desktop_report), {"ok": True})
+        self.assertEqual(legacy.report(legacy_report), {"ok": True})
+        computers = self.browser.request("GET", "/dashboard/api/computers")[1]
+        self.assertEqual(computers["updates"], {"requestable": 1})
+        laptop_now = next(item for item in computers["computers"] if item["name"] == "laptop")
+        self.assertEqual(laptop_now["update"]["request"]["request"], request_id)
+        self.assertFalse(laptop_now["update"]["confirm_locally"])
+        laptop_path = f"/dashboard/api/computers/{devices.device_id('laptop')}"
+        laptop_report["update"]["confirm_locally"] = True
+        laptop.report(laptop_report)
+        self.assertTrue(self.browser.request("GET", laptop_path)[1]["computer"]["update"]["confirm_locally"])
+
+        # An acknowledgment clears the pending display and does not re-send the request.
+        laptop_report["update"].update({"acted": [request_id], "last": {"ok": False, "detail": "offline"}})
+        self.assertEqual(laptop.report(laptop_report), {"ok": True})
+        update = self.browser.request("GET", laptop_path)[1]["computer"]["update"]
+        self.assertIsNone(update["request"])
+        self.assertEqual(update["last"]["detail"], "offline")
+
+        everyone = self.browser.request("POST", path, {"all": True})[1]["request"]
+        self.assertIsNone(everyone["computer"])
+        self.assertEqual(desktop.report(desktop_report)["update"]["request"], everyone["id"])
+        self.assertEqual(laptop.report(laptop_report)["update"]["request"], everyone["id"])
+        self.assertEqual(legacy.report(legacy_report), {"ok": True})
+        self.assertEqual(source.report(source_report), {"ok": True})
+
+    def test_a_reported_version_that_is_not_one_is_not_believed(self) -> None:
+        self.sign_in()
+        self.agent("laptop").report(a_report(version="<b>9</b>", update={"available": "999999.0.0.0.0"}))
+        laptop = self.browser.request("GET", "/dashboard/api/overview")[1]["computers"][0]["update"]
+        self.assertIsNone(laptop["available"])
+        self.assertNotEqual(laptop["version"], "<b>9</b>")
+
     def test_a_computers_page_follows_one_memory_it_learned(self) -> None:
         self.sign_in()
         self.agent("laptop")

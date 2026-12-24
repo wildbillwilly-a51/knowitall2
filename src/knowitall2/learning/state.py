@@ -560,6 +560,20 @@ class LockBusy(RuntimeError):
     """Another learner run holds the lock."""
 
 
+class UpdateInProgress(LockBusy):
+    """An update is putting a new version in: learning work waits for it, like for another run."""
+
+
+def step_aside_for_update() -> None:
+    """Raise ``UpdateInProgress`` when an update is putting a version in; called with the learner lock held, so a
+    learning task and an update that start together never both go on (``update_check``)."""
+
+    from ..update_check import in_progress
+
+    if in_progress():
+        raise UpdateInProgress("KnowItAll2 is putting in a new version; this waits until it is done")
+
+
 class RunLock:
     """An exclusive lock, so only one learner runs at a time.
 
@@ -658,6 +672,7 @@ def learner_lock() -> Iterator[RunLock]:
     taken = False
     try:
         with RunLock() as lock:
+            step_aside_for_update()
             taken = True
             yield lock
     finally:

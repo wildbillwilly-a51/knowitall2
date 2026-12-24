@@ -49,8 +49,9 @@ from .maintenance import (
 from .settle import confirm_stale
 from .state import (
     CLAUDE_MODEL, FORMER_CLAUDE_MODELS, FORMER_DAILY_LIMITS, MAINTENANCE_RESERVE, OBSERVATION_ONLY, LearnerSettings, LearnerState,
-    LockBusy, RunLock,
-    day_ago, learner_lock, load_settings, maintenance_reserve_left, save_settings, source_held, upkeep_allowance,
+    LockBusy, RunLock, UpdateInProgress,
+    day_ago, learner_lock, load_settings, maintenance_reserve_left, save_settings, source_held, step_aside_for_update,
+    upkeep_allowance,
 )
 from .transcripts import claude_code_logs, codex_logs, is_codex_log, read_session, session_folder, session_logs
 from .transcripts import line_boundary as _line_boundary
@@ -127,6 +128,13 @@ def run_learn(arguments: argparse.Namespace) -> int:
         sweep = not getattr(arguments, "requests", False)
         for _ in range(_REQUEST_ROUNDS):
             with RunLock():
+                # Each side takes its own lock, then looks at the other's, so a learner and an update that start
+                # together never both go on: the update replaces the code this run would use.
+                try:
+                    step_aside_for_update()
+                except UpdateInProgress:
+                    print("KnowItAll2 is putting in a new version; learning starts again after it.")
+                    return 0
                 try:
                     _learn_once(settings, extractor, sweep=sweep, override=override)
                 finally:

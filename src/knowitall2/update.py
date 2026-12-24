@@ -24,7 +24,10 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
+from typing import Any
 
 from . import __version__, journal
 from .files import write_text_atomic
@@ -33,9 +36,19 @@ from .paths import HOME_ENVIRONMENT_VARIABLE, data_home
 LAUNCHER = "update.py"
 VERSION_FILE = "installed-version"
 UPDATE_LOCK = "update-run.lock"
-# Written just before the new version's files replace the old ones, and removed once they have: found with a
-# folder that has changes, it says an update was cut short there, and which version it was putting in.
+FINISHING_ENV = "KNOWITALL2_UPDATING"
+# Written just before the new version's files replace the old ones, and removed once the new version has finished
+# its work (or the old one is back): found later, it says an update was cut short, and which version it was
+# putting in, so the next update repairs the folder or finishes that work by itself.
 UPDATE_MARK = "update-in-progress.json"
+# How long to wait for the update lock: looking whether it is taken takes it for a moment, and that look is not
+# another update.
+LOCK_WAIT = 5.0
+# Git's own lock in the folder, left by a Git that was stopped: older than this, no Git still works with it.
+STALE_GIT_LOCK = 600.0
+# The new version's finishing step, stopped after this long: while it runs, learning waits.
+FINISH_LIMIT = 1800
+_COMMIT = re.compile(r"[0-9a-f]{3,64}")
 _VERSION = re.compile(r'__version__ = "([^"]+)"')
 # Set while the update script runs itself again with the Python KnowItAll2 was set up with.
 _RELAUNCHED = "KNOWITALL2_UPDATE_RELAUNCHED"
@@ -48,6 +61,72 @@ def checkout_root() -> Path | None:
 
     root = Path(__file__).resolve().parents[2]
     return root if (root / "pyproject.toml").is_file() and (root / ".git").exists() else None
+
+
+def run_program(command: list[str], **options: Any) -> subprocess.CompletedProcess:
+    """``subprocess.run``, with a time limit that also holds for the programs ``command`` starts.
+
+    Git downloads through helper programs. On Windows ``subprocess.run`` stops only Git itself when the time is
+    up, then waits without limit for the helpers to let go of the output it reads: one stalled download kept
+    the update's locks, and with them learning, for ever. Here the output goes to files, which nothing waits
+    for, and there the helpers are stopped too.
+    """
+
+    if not options.pop("capture_output", False):
+        return subprocess.run(command, **options)
+    from .learning.runner import STOP_WAIT, _job_for, _stop_tree
+
+    timeout = options.pop("timeout", None)
+    options.pop("text", None)
+    options.setdefault("stdin", subprocess.DEVNULL)
+    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+        process = subprocess.Popen(command, stdout=output, stderr=errors, **options)
+        job = _job_for(process) if sys.platform == "win32" else None
+        try:
+            process.wait(timeout)
+        except BaseException:
+            if sys.platform == "win32":
+                _stop_tree(process, job)
+            else:
+                process.kill()
+            try:
+                process.wait(STOP_WAIT)
+            except subprocess.SubprocessError:
+                pass
+            raise
+        finally:
+            if job is not None:
+                job.close()
+        texts = []
+        for stream in (output, errors):
+            stream.seek(0)
+            texts.append(stream.read().decode("utf-8", errors="replace").replace("\r\n", "\n"))
+    return subprocess.CompletedProcess(command, process.returncode, *texts)
+
+
+def git_environment(*, unattended: bool) -> dict[str, str]:
+    """What Git runs with: it never asks in a terminal and gives up on a connection that stalls. ``unattended``:
+    it opens no sign-in window either, which nobody may be there to answer."""
+
+    environment = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    environment.setdefault("GIT_HTTP_LOW_SPEED_LIMIT", "100")
+    environment.setdefault("GIT_HTTP_LOW_SPEED_TIME", "60")
+    if unattended:
+        environment["GCM_INTERACTIVE"] = "never"
+    return environment
+
+
+def cut_short() -> dict[str, Any] | None:
+    """The update that was cut short here, as its mark says (``from`` and ``to``: commits; ``back``: it was going
+    back to ``to``; ``whole``: all files of ``to`` had gone in), or None."""
+
+    try:
+        found = json.loads((data_home() / UPDATE_MARK).read_text(encoding="utf-8"))
+        ends = {name: str(found[name]) for name in ("from", "to")}
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    ends = {**ends, "back": found.get("back") is True, "whole": found.get("whole") is True}
+    return ends if all(_COMMIT.fullmatch(ends[name]) for name in ("from", "to")) else None
 
 
 def launcher_path() -> Path:
@@ -114,46 +193,93 @@ def update_command() -> str:
     return f"{shlex.quote(console_python())} {shlex.quote(str(launcher_path()))}"
 
 
-def run(*, runner=subprocess.run) -> int:
+def run(*, runner=run_program) -> int:
     """Download the new version, then finish with its code; one update at a time on this computer."""
 
-    from .learning.state import LockBusy, RunLock
+    from .learning.state import LockBusy, waiting_lock
 
     try:
-        with RunLock(data_home() / UPDATE_LOCK):
+        with waiting_lock(data_home() / UPDATE_LOCK, timeout=LOCK_WAIT):
             return _run(runner)
     except LockBusy:
         print("Another KnowItAll2 update is running on this computer; let it finish. Nothing was changed.")
         return 1
 
 
-def _run(runner) -> int:
+def _run(runner, *, unattended: bool = False, newer: bool = True) -> int:
+    """The update, with the update lock held. ``unattended``: nobody is there to answer a question. Without
+    ``newer``, only an update that was cut short is finished: a newer version still waits for the user."""
+
     root = checkout_root()
     if root is None:
         print("This copy of KnowItAll2 was not installed from a Git clone, so it cannot update itself. "
               "Install it again by following docs/install-for-agents.md.")
         return 1
-    environment = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    environment = git_environment(unattended=unattended)
 
     def git(*arguments: str) -> subprocess.CompletedProcess:
         return runner(["git", "-C", str(root), *arguments], capture_output=True, text=True, timeout=180,
                       env=environment)
+
+    def replace(commit: str) -> str | None:
+        """Put ``commit``'s files in the folder; what went wrong, or None."""
+
+        try:
+            done = git("reset", "--hard", "--quiet", commit)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return str(exc)
+        return None if done.returncode == 0 else _last(done.stderr) or "Git did not say why"
 
     # Download first, check, then put the new files in (review 2026-10-24, F-32): a download cut short leaves
     # the folder as it was, and the files are replaced in one step that can be finished by running it again.
     # ``git pull`` did both at once, so a pull killed mid-checkout left a half-written folder that every later
     # update refused, with no way out given.
     mark = data_home() / UPDATE_MARK
+    earlier = cut_short()
     try:
+        if earlier:
+            _clear_stale_git_lock(root)
         dirty = git("status", "--porcelain", "--untracked-files=no")
         if dirty.returncode != 0:
             print(f"KnowItAll2 could not check its folder {root}: {_last(dirty.stderr)}")
             return 1
-        if dirty.stdout.strip():
-            print(_dirty_message(root, dirty.stdout, mark))
-            return 1
-        mark.unlink(missing_ok=True)  # a folder with no changes holds one version whole, whatever came before
         before = git("rev-parse", "HEAD").stdout.strip()
+        # Git names the new version only once all its files are in. Still on the one before, the changes are the
+        # cut-short update's own (its mark is written only for a folder without any); on the new one, or any
+        # other, they are the user's.
+        # So they are when every file had gone in and someone put the version before back by hand.
+        halfway = earlier is not None and earlier["from"] == before and not earlier["whole"]
+        if halfway and (dirty.stdout.strip() or earlier["back"]):
+            if (problem := replace(earlier["to"])) and (earlier["back"] or replace(earlier["from"])):
+                print(f"KnowItAll2 was not updated: an earlier update was cut short while it put version "
+                      f"{earlier['to'][:12]} into {root}, and its files could not be repaired: {problem}\n"
+                      + _finish_hint(root, earlier["to"]))
+                journal.problem("update", f"an update cut short could not be repaired: {problem}")
+                return 1
+            print("An earlier update was cut short; its files are whole again.")
+            before = git("rev-parse", "HEAD").stdout.strip()
+        elif dirty.stdout.strip():
+            print(_dirty_message(root, dirty.stdout))
+            return 1
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"KnowItAll2 could not run Git to download the update: {exc}")
+        return 1
+    # Whole on the version it was putting in: that version still has to start and finish its work.
+    unfinished = earlier if earlier and not earlier["back"] and earlier["to"] == before else None
+    if unfinished is None:
+        mark.unlink(missing_ok=True)  # the folder holds one version whole, whatever came before
+        if not newer:
+            print("The update that was cut short was undone. The new version waits for \"Update now\".")
+            return 1
+    else:
+        code = _put_to_work(runner, root, replace, before=unfinished["from"], after=before)
+        if code == 0:
+            unfinished = None
+        # Finished: a person's own update goes on to look for a newer version, others leave that to the next check.
+        # Not finished: a newer version may be the one that mends it, unless this one just went back.
+        if not newer or (code == 0 and unattended) or cut_short() is None and code != 0:
+            return code
+    try:
         failed = fetched = git("fetch", "--quiet")
         if fetched.returncode == 0:
             target = git("rev-parse", "--verify", "--quiet", "@{upstream}^{commit}")
@@ -169,66 +295,112 @@ def _run(runner) -> int:
         journal.problem("update", f"git fetch failed: {detail}")
         return 1
     after = target.stdout.strip()
-    if after != before:
+    if after == before:
+        return 1 if unfinished else _finish_with_new_code(runner, root, unchanged=True)
+    try:
+        # Only forward: a version that does not follow this one (a rewritten history) is not put in.
+        ahead = git("merge-base", "--is-ancestor", before, after)
+        if ahead.returncode != 0:
+            print(f"KnowItAll2 was not updated: the version offered ({after[:12]}) does not follow the one "
+                  f"here ({before[:12]}). Nothing was changed.")
+            journal.problem("update", f"the upstream version {after} does not follow {before}")
+            return 1
+        write_text_atomic(mark, json.dumps({"from": before, "to": after}) + "\n")
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"KnowItAll2 could not put the new version in: {exc}\nNothing was changed.")
+        return 1
+    if problem := replace(after):
+        # A file in use, a full disk: some files may be from each version, so put the old ones back.
+        journal.problem("update", f"git reset to {after} failed: {problem}")
+        if replace(before) is None:
+            _went_back(mark, unfinished)
+            print(f"KnowItAll2 could not put the new version in: {problem}\nIt went back to the version you had.")
+        else:
+            print(f"KnowItAll2 could not put the new version in: {problem}\n" + _finish_hint(root, after))
+        return 1
+    return _put_to_work(runner, root, replace, before=before, after=after, unfinished=unfinished)
+
+
+def _put_to_work(runner, root: Path, replace, *, before: str, after: str,
+                 unfinished: dict[str, Any] | None = None) -> int:
+    """Start the version ``after``, whose files are in the folder, and have it finish the update; when it does not
+    start, go back to ``before`` (which ``unfinished`` says still has its own work to finish)."""
+
+    mark = data_home() / UPDATE_MARK   # stays until the new version has finished, or the old one is back
+    write_text_atomic(mark, json.dumps({"from": before, "to": after, "whole": True}) + "\n")
+    # The new code must at least start before every agent is pointed at it; otherwise go back at once
+    # (the folder had no changes of its own, so nothing of the user's is lost).
+    try:
+        started = runner([sys.executable, "-B", "-P", "-m", "knowitall2", "--version"], capture_output=True,
+                         text=True, timeout=120, env=_new_code_environment(root))
+        failed = started.returncode != 0
+        detail = _last(started.stderr) or _last(started.stdout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        failed, detail = True, str(exc)
+    if failed:
+        # Going back is putting a version in too: the mark names it until the folder holds it whole.
         try:
-            # Only forward: a version that does not follow this one (a rewritten history) is not put in.
-            ahead = git("merge-base", "--is-ancestor", before, after)
-            if ahead.returncode != 0:
-                print(f"KnowItAll2 was not updated: the version offered ({after[:12]}) does not follow the one "
-                      f"here ({before[:12]}). Nothing was changed.")
-                journal.problem("update", f"the upstream version {after} does not follow {before}")
-                return 1
-            write_text_atomic(mark, json.dumps({"from": before, "to": after}) + "\n")
-            replaced = git("reset", "--hard", "--quiet", after)
-        except (OSError, subprocess.SubprocessError) as exc:
-            print(f"KnowItAll2 could not put the new version in: {exc}\n" + _finish_hint(root, after))
+            write_text_atomic(mark, json.dumps({"from": after, "to": before, "back": True}) + "\n")
+            undone = replace(before) is None
+        except OSError:
+            undone = False
+        if not undone:
+            print(f"KnowItAll2 downloaded a new version that does not start ({detail}), and could not go back "
+                  "to the version you had.\n" + _finish_hint(root, before))
+            journal.problem("update", f"the new version did not start, and going back to {before} failed: {detail}")
             return 1
-        if replaced.returncode != 0:
-            print(f"KnowItAll2 could not put the new version in: {_last(replaced.stderr)}\n" + _finish_hint(root, after))
-            journal.problem("update", f"git reset to {after} failed: {_last(replaced.stderr)}")
-            return 1
-        # The mark stays until the new version has started, or the folder is back on the old one.
-    # Finish with the new code, not the code of this already-running process.
-    finish = [sys.executable, "-B", "-P", "-m", "knowitall2", "update", "--finish", "--previous", __version__]
-    if before == after:
-        finish.append("--unchanged")
-    environment["PYTHONPATH"] = str(root / "src") + (os.pathsep + environment["PYTHONPATH"]
-                                                     if environment.get("PYTHONPATH") else "")
-    if before != after:
-        # The new code must at least start before every agent is pointed at it; otherwise go back at once
-        # (the folder had no changes of its own, so nothing of the user's is lost).
-        try:
-            started = runner([sys.executable, "-B", "-P", "-m", "knowitall2", "--version"], capture_output=True,
-                             text=True, timeout=120, env=environment)
-            failed = started.returncode != 0
-            detail = _last(started.stderr) or _last(started.stdout)
-        except (OSError, subprocess.SubprocessError) as exc:
-            failed, detail = True, str(exc)
-        if failed:
-            # Going back is putting a version in too: the mark names it until the folder holds it whole.
-            try:
-                write_text_atomic(mark, json.dumps({"from": after, "to": before}) + "\n")
-                undone = git("reset", "--hard", "--quiet", before).returncode == 0
-            except (OSError, subprocess.SubprocessError):
-                undone = False
-            if not undone:
-                print(f"KnowItAll2 downloaded a new version that does not start ({detail}), and could not go back "
-                      "to the version you had.\n" + _finish_hint(root, before))
-                journal.problem("update", f"the new version did not start, and going back to {before} failed: "
-                                          f"{detail}")
-                return 1
-            mark.unlink(missing_ok=True)
-            print(f"KnowItAll2 downloaded a new version that does not start ({detail}), so it went back to the "
-                  "version you had. Nothing else was changed.")
-            journal.problem("update", f"the new version did not start, so the update was undone: {detail}")
-            return 1
+        _went_back(mark, unfinished)
+        print(f"KnowItAll2 downloaded a new version that does not start ({detail}), so it went back to the "
+              "version you had. Nothing else was changed.")
+        journal.problem("update", f"the new version did not start, so the update was undone: {detail}")
+        return 1
+    code = _finish_with_new_code(runner, root, unchanged=False)
+    if code == 0:
         mark.unlink(missing_ok=True)
-    environment.pop("GIT_TERMINAL_PROMPT", None)
-    code = runner(finish, env=environment).returncode
-    if code != 0 and before != after:
+    else:
         print(f"The update did not finish. To go back to the version you had, run: git -C \"{root}\" reset "
               f"--hard {before}")
     return code
+
+
+def _went_back(mark: Path, unfinished: dict[str, Any] | None) -> None:
+    """The folder is back on the version before: what that version had not finished is still to do."""
+
+    if unfinished:
+        write_text_atomic(mark, json.dumps({"from": unfinished["from"], "to": unfinished["to"], "whole": True}) + "\n")
+    else:
+        mark.unlink(missing_ok=True)
+
+
+def _finish_with_new_code(runner, root: Path, *, unchanged: bool) -> int:
+    """Finish with the code now in the folder, not the code of this already-running process."""
+
+    finish = [sys.executable, "-B", "-P", "-m", "knowitall2", "update", "--finish", "--previous", __version__]
+    if unchanged:
+        finish.append("--unchanged")
+    try:
+        return runner(finish, env=_new_code_environment(root), timeout=FINISH_LIMIT).returncode
+    except subprocess.TimeoutExpired:
+        return 1
+
+
+def _new_code_environment(root: Path) -> dict[str, str]:
+    # The new code finishes the update itself: what it runs does not wait for the update it is part of.
+    environment = dict(os.environ, **{FINISHING_ENV: "1"})
+    environment["PYTHONPATH"] = str(root / "src") + (os.pathsep + environment["PYTHONPATH"]
+                                                     if environment.get("PYTHONPATH") else "")
+    return environment
+
+
+def _clear_stale_git_lock(root: Path) -> None:
+    """Remove the lock a stopped Git left in the folder, which every later change of its files would stop at."""
+
+    lock = root / ".git" / "index.lock"
+    try:
+        if time.time() - lock.stat().st_mtime > STALE_GIT_LOCK:
+            lock.unlink()
+    except OSError:
+        pass   # none there, or still in use: Git says so
 
 
 def finish(*, previous: str, unchanged: bool, codex_running=None) -> int:
@@ -467,18 +639,9 @@ def _finish_hint(root: Path, target: str) -> str:
     return f"To finish putting it in, run: git -C \"{root}\" reset --hard {target}\nThen run the update again."
 
 
-def _dirty_message(root: Path, porcelain: str, mark: Path) -> str:
+def _dirty_message(root: Path, porcelain: str) -> str:
     """Why the update stops at a folder with changes, and the exact command that gets it going again."""
 
-    try:
-        cut_short = json.loads(mark.read_text(encoding="utf-8"))
-        target = str(cut_short["to"])
-    except (OSError, ValueError, TypeError, KeyError):
-        target = None
-    if target:
-        return (f"KnowItAll2 was not updated: an earlier update was cut short while it put version {target[:12]} "
-                f"into {root}, so some files there are from each version. Nothing was changed.\n"
-                + _finish_hint(root, target))
     files = [line[3:].strip() for line in porcelain.splitlines() if line.strip()]
     shown = ", ".join(files[:5]) + (f" and {len(files) - 5} more" if len(files) > 5 else "")
     return (f"KnowItAll2 was not updated: its folder {root} has local changes ({shown}). Nothing was changed.\n"

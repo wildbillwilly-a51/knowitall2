@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.29.0 (2026-12-24)
+
+The computers and the server both change. Computers update themselves from
+this version on; this one is put in by hand (or by the agent) as before.
+
+- **New versions put themselves in.** Every six hours a computer looks for a
+  new version in the release repository it came from, without changing
+  anything. When one is there, it is put in in the background by the usual
+  update (forward only, back to the old version if the new one does not
+  start), with "What's new" in the app. It waits while learning runs, and
+  for up to a day while Codex is open, whose settings can only change while
+  it is closed. A version that could not be put in is tried again the next
+  day. Only the installed copy updates itself, never a developer's checkout.
+  In the app, Home shows the version and whether it is up to date; "Ask me
+  first" turns automatic updates off, and then "Update now" puts a new
+  version in.
+- **Update every computer from the server's dashboard.** Each computer's
+  card says whether it is up to date or behind, and "Update all computers"
+  (or "Update this computer") asks them to update at their next report,
+  when they next check in. Each computer checks its own release repository
+  and follows its update setting. Computers set to "Ask me first" wait for
+  someone to choose "Update now" on that computer. Older computers need
+  their first update installed by hand.
+- **An update that is cut short is repaired or finished by the next
+  one.** When a file is in use while the files are replaced, the old
+  version is put back at once. When the computer is turned off halfway,
+  the next check, within about an hour, finishes the work. Before, every
+  later update refused until someone ran a command. (A computer whose
+  KnowItAll2 no longer starts still needs that command.) A download that stalls is now stopped, with everything
+  it started, so it no longer holds up learning.
+
 ## 0.28.1 (2026-12-24)
 
 - **No false alarm once conversation history is on.** The health check said

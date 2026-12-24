@@ -129,6 +129,7 @@ def ensure_running() -> str | None:
     runs, one starts if the user has the sign-in entry (it was not removed).
     """
 
+    from ..update import FINISHING_ENV
     from .shortcut import launcher_path, load_state
 
     existing = running_instance()
@@ -144,8 +145,11 @@ def ensure_running() -> str | None:
     python = Path(sys.executable)
     windowless = python.with_name("pythonw.exe")
     command = [str(windowless if windowless.is_file() else python), str(launcher), "--background"]
+    environment = os.environ.copy()
+    # The new server outlives the update and must observe future update locks.
+    environment.pop(FINISHING_ENV, None)
     options: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
-                     "close_fds": True, "cwd": str(data_home())}
+                     "close_fds": True, "cwd": str(data_home()), "env": environment}
     if sys.platform == "win32":
         options["creationflags"] = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
                                     | subprocess.CREATE_NO_WINDOW)

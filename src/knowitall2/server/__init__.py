@@ -97,6 +97,13 @@ CREATE TABLE IF NOT EXISTS server_reports (
     at TEXT NOT NULL,
     report TEXT NOT NULL
 );
+-- "Update now" from the dashboard: computer is a computer's name, or NULL for every computer.
+CREATE TABLE IF NOT EXISTS server_update_requests (
+    id TEXT PRIMARY KEY,
+    computer TEXT,
+    requested_by TEXT NOT NULL,
+    requested_at TEXT NOT NULL
+);
 """
 
 

@@ -20,7 +20,7 @@ from .conversation_store import WITHHELD, Archive, folder
 from .conversations import Source
 from .learning import codex_store, transcripts
 from .learning.log_identity import same_log
-from .learning.state import LockBusy, RunLock
+from .learning.state import LockBusy, RunLock, step_aside_for_update
 from .store import Store
 
 PASS_SECONDS = 60
@@ -49,6 +49,7 @@ def run(*, seconds: float = PASS_SECONDS, now: datetime | None = None) -> PassRe
         from .paths import database_path
 
         with RunLock(folder() / LOCK_NAME), Archive() as archive:
+            step_aside_for_update()   # an update replaces the code this pass would use: it waits for the next one
             store = Store.open(database_path())
             try:
                 return _pass(archive, store, seconds=seconds, now=now or datetime.now(timezone.utc))

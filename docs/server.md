@@ -122,8 +122,9 @@ computer, whether it is active, and what it is doing: learning or idle,
 chats waiting, today's work, what needs you, and what it did lately. Each
 computer sends this every few minutes while it syncs or its app is open; a
 computer with a version before 0.14.0 is listed without a report. The
-dashboard also shows the shared memory. It only reads: make changes in a
-computer's app. A computer marked **live** opens as its own app, exactly as
+dashboard also shows the shared memory. It does not change memories: make
+changes in a computer's app. The one thing it can ask of a computer is to
+update (see [Updating](#updating)). A computer marked **live** opens as its own app, exactly as
 it looks on that computer, read live from it; one whose app is not running
 shows what it last reported, with Follow one memory built from the shared memory.
 
@@ -168,6 +169,13 @@ docker compose -f deploy/compose.yaml up -d --build
 
 Computers with an older or newer KnowItAll2 keep working with it; each one
 uses what both understand.
+
+This updates the server only. **Update all computers** on the dashboard (or
+**Update this computer** on one computer's page) asks connected computers to
+look for a new version at their next report. Each takes it from the release
+repository it was installed from, never from the server, and one set to
+**Ask me first** waits for someone to choose **Update now** there. A
+computer whose version does not have this yet is updated by hand once.
 
 ## Forgot the password and lost the recovery code
 

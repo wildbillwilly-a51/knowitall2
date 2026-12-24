@@ -115,6 +115,9 @@ class AppServer(ThreadingHTTPServer):
                 send_now()
             except Exception as exc:  # never let the report stop the app
                 journal.problem("app", f"could not send this computer's report to the server: {exc}")
+            from ..update_check import maybe_update
+
+            maybe_update()   # never raises; while the app runs, the server's "update now" arrives within minutes
             if self._stopping.wait(REPORT_SECONDS):
                 return
 

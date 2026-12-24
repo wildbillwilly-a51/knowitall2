@@ -674,6 +674,9 @@ def run(arguments):
         if engine is None:
             raise ValueError("neither Claude Code nor Codex is available")
         with RunLock():
+            from .state import step_aside_for_update
+
+            step_aside_for_update()
             store = Store.open(database_path())
             try:
                 result = execute(store, LearnerState(), manifest, engine,

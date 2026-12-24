@@ -176,11 +176,16 @@ def _receipt(home: Path) -> Path:
 
 
 def tick() -> int:
-    """Nudge the normal learner and report whether the task was able to check."""
+    """Put in a new version when one is due, else nudge the normal learner; report whether the task could check."""
     from ..hooks import maybe_start_learner
+    from ..update_check import maybe_update
 
     now = datetime.now(timezone.utc).isoformat()
     path = _receipt(data_home())
+    if updating := maybe_update():
+        # The update refreshes this task and starts learning again itself; learning now would run the old code.
+        write_text_atomic(path, json.dumps({"at": now, "started": False, "update": updating}) + "\n")
+        return 0
     try:
         started = maybe_start_learner()
     except Exception as exc:

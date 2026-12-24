@@ -17,7 +17,8 @@ Routes, all JSON unless noted:
 - ``POST /api/v1/usage``: briefings and recalls made on a computer.
 - ``POST /api/v1/lease``: hold or release a job such as maintenance.
 - ``GET /api/v1/copy``: a full copy of the shared memory (an SQLite file).
-- ``POST /api/v1/report``: what the calling computer is doing, for the dashboard.
+- ``POST /api/v1/report``: what the calling computer is doing, for the dashboard; the answer carries
+  the dashboard's request to update, if one waits for that computer.
 - ``GET /api/v1/relay`` and ``POST /api/v1/relay``: a computer's open request for
   reads from its page on the dashboard, and its answers (``relay``).
 
@@ -725,11 +726,18 @@ def _usage(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, 
 def _report(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, Any]) -> None:
     def work(store: Store) -> dict[str, Any]:
         connection = handler.authenticated(store)
+        report = body.get("report")
+        now = handler.server.clock()
         try:
-            devices.save(store, connection["id"], body.get("report"), now=handler.server.clock())
+            devices.save(store, connection["id"], report, now=now)
         except devices.ReportError as exc:
             raise RequestError(HTTPStatus.BAD_REQUEST, str(exc)) from None
-        return {"ok": True}
+        name = connection["computer"] or connection["name"]
+        request = devices.report_request(store, name, report, now=now)
+        answer: dict[str, Any] = {"ok": True}
+        if request is not None:
+            answer["update"] = request
+        return answer
 
     _with_store(handler, work)
 

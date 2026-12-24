@@ -56,6 +56,7 @@ def snapshot() -> dict[str, Any]:
         "recent": overview["recent"][:RECENT_EVENTS],
         "stages": overview["stages"],
         "daily": overview["daily"],
+        "update": overview.get("update"),   # whether it is up to date, for "Update all computers"
     }
     if len(json.dumps(report, ensure_ascii=False).encode("utf-8")) > MAX_BYTES:
         # Long details first: the sentences on the page come from each event's summary.
@@ -101,7 +102,7 @@ def send(remote: Any, *, force: bool = False) -> bool:
         journal.problem("report", f"could not put together this computer's report for the server: {exc}")
         return False
     try:
-        remote.report(report)
+        answer = remote.report(report)
     except RemoteError as exc:
         if exc.status in (404, 405):
             _save(unsupported_at=_iso(datetime.now(timezone.utc)))   # an older server: ask again tomorrow
@@ -110,6 +111,12 @@ def send(remote: Any, *, force: bool = False) -> bool:
         journal.problem("report", f"could not send this computer's report to the server: {exc}")
         return False
     _save(sent_at=_iso(datetime.now(timezone.utc)), unsupported_at=None)
+    try:
+        from .update_check import note_request
+
+        note_request(answer)   # "update now" from the server's dashboard, acted on by the next update check
+    except Exception as exc:
+        journal.problem("report", f"could not keep the server's request to update: {exc}")
     return True
 
 

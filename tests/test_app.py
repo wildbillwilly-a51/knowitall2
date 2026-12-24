@@ -226,12 +226,17 @@ class LifetimeTests(AppTestCase):
         with mock.patch.object(app_module.subprocess, "Popen") as popen:
             self.assertIsNone(app_module.ensure_running())  # the same version keeps running
             shortcut.launcher_path().write_text("launcher", encoding="utf-8")
-            with mock.patch.object(app_module, "__version__", "99.0.0"):
+            with mock.patch.object(app_module, "__version__", "99.0.0"), \
+                    mock.patch.dict(os.environ, {"KNOWITALL2_UPDATING": "1"}):
                 self.assertIn("restarted", app_module.ensure_running())
+                self.assertEqual(os.environ["KNOWITALL2_UPDATING"], "1")
         self.thread.join(timeout=5)
         self.assertFalse(self.thread.is_alive())
         command = popen.call_args.args[0]
         self.assertEqual(command[1:], [str(shortcut.launcher_path()), "--background"])
+        environment = popen.call_args.kwargs["env"]
+        self.assertNotIn("KNOWITALL2_UPDATING", environment)
+        self.assertEqual(environment["KNOWITALL2_HOME"], os.environ["KNOWITALL2_HOME"])
 
     def test_setup_starts_the_app_in_the_background_when_none_runs(self) -> None:
         from knowitall2.app import shortcut

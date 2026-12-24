@@ -206,10 +206,14 @@ def overview(query, body, match) -> dict[str, Any]:
     sharing = _sharing()
     health = _health(learning, agents, questions, updated=updated)
     _add_sharing_health(health, sharing)
+    update_state = _update_status()
+    if not updated:   # a window that is older than the code set up now already says to reopen it
+        _add_update_health(health, update_state)
     return {
         "version": __version__, "now": _iso(now), "updated_to": updated,
         "health": health,
         "sharing": sharing,
+        "update": update_state,
         "learning": learning,
         "periods": periods,
         "memories": {
@@ -1406,6 +1410,72 @@ def _sharing() -> dict[str, Any] | None:
             "unresolved_rejections": status.get("unresolved_rejections", 0), "set_aside": status.get("set_aside", 0)}
 
 
+def _update_status() -> dict[str, Any] | None:
+    try:
+        from ..update_check import status
+
+        return status()
+    except Exception as exc:  # Home shows the rest whatever happens here
+        journal.problem("app", f"could not read whether a new version is available: {exc}")
+        return None
+
+
+def _add_update_health(health: dict[str, Any], update: dict[str, Any] | None) -> None:
+    """A new version to put in, an update going on, or one that did not work, in "Needs you"."""
+
+    if not update or not update.get("installed"):
+        return
+    items = health["items"]
+    now = {"label": "Update now", "update": "now"}   # the page posts {"now": true} to /api/update
+    available, running, last = update.get("available"), update.get("running"), update.get("last")
+    if running:
+        items.append({"source": "update", "level": "attention", "action": None, "detail": "",
+                      "text": "KnowItAll2 is putting in a new version now. This window reopens by itself when "
+                              "it is done."})
+    elif update.get("requested") and not update.get("confirm_locally") and available:
+        items.append({"source": "update", "level": "attention", "action": None, "detail": "",
+                      "text": f"Version {available} goes in as soon as learning finishes what it is doing.",
+                      })
+    elif update.get("cut_short"):
+        items.append({"source": "update", "level": "problem", "action": {**now, "label": "Finish now"},
+                      "detail": (last or {}).get("detail") or "",
+                      "text": f"Putting in version {available} was cut short. KnowItAll2 finishes it by itself "
+                              "within about an hour."})
+    elif last and not last.get("ok") and available:
+        items.append({"source": "update", "level": "problem", "action": {**now, "label": "Try again"},
+                      "detail": last.get("detail") or "",
+                      "text": f"KnowItAll2 could not put in version {available}."})
+    elif available and update.get("waiting_for_codex"):
+        items.append({"source": "update", "level": "attention", "action": now, "detail": (
+            "Codex's settings can only be changed while it is closed. After a day the update goes in anyway, "
+            "and then says what to do."),
+            "text": f"Version {available} goes in by itself when Codex is closed."})
+    elif available and not update.get("automatic"):
+        items.append({"source": "update", "level": "attention", "action": now, "detail": "",
+                      "text": f"KnowItAll2 {available} is available (this computer has {__version__})."})
+    order = {"ok": 0, "attention": 1, "problem": 2}
+    level = max([health["level"], *(item["level"] for item in items)], key=order.__getitem__)
+    health["level"] = level
+    health["headline"] = {"ok": "Everything is working", "attention": "Working, and a few things need you",
+                          "problem": "Something needs fixing"}[level]
+
+
+def update(query, body, match) -> dict[str, Any]:
+    """Updates from the app: "Update now", or whether new versions go in by themselves."""
+
+    from ..update_check import maybe_update, set_automatic, status
+
+    if "automatic" in body:
+        if not isinstance(body["automatic"], bool):
+            raise MemoryInputError("automatic must be true or false.")
+        try:
+            set_automatic(body["automatic"])
+        except OSError as exc:
+            raise MemoryInputError(f"The choice could not be saved: {exc}") from None
+    started = maybe_update(asked=True) if body.get("now") is True else None
+    return {"started": started, "update": status()}
+
+
 def _add_sharing_health(health: dict[str, Any], sharing: dict[str, Any] | None) -> None:
     if not sharing:
         return
@@ -1501,6 +1571,7 @@ ROUTES: list[tuple[str, str, Any]] = [
     ("GET", r"/api/problems", problems),
     ("POST", r"/api/problems/clear", problems_clear),
     ("POST", r"/api/doctor", doctor),
+    ("POST", r"/api/update", update),
     ("GET", r"/api/memories", memories),
     ("GET", r"/api/projects", projects),
     ("GET", r"/api/memories/(?P<id>[A-Za-z0-9_.:-]{1,64})", memory_detail),
