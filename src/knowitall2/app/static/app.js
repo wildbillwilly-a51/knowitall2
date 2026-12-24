@@ -351,7 +351,7 @@ function currentRoute() {
 
 // What a page looks like while its data loads: its frame at once, never the page that was there before.
 function skeleton(view) {
-  const titles = { home: 'Home', inventory: 'Inventory', knowledge: 'What it knows', memories: 'What it knows', questions: 'Questions', learning: 'Learning', 'did-it-help': 'Did it help?', activity: 'Activity', computers: 'Computers' };
+  const titles = { home: 'Home', inventory: 'Inventory', knowledge: 'What it knows', memories: 'What it knows', questions: 'Questions', learning: 'Learning', conversations: 'Conversation history', 'did-it-help': 'Did it help?', activity: 'Activity', computers: 'Computers' };
   return html`<div class="page" aria-busy="true">
     <header class="page-head"><div><h1>${titles[view] || ''}</h1><p class="muted">Loading…</p></div></header>
     <div class="skeleton" aria-hidden="true"><i></i><i></i><i class="short"></i><i></i><i class="short"></i></div>
@@ -370,7 +370,7 @@ async function route({ scroll = true, quiet = false } = {}) {
     return route({ scroll, quiet });
   }
   const view = VIEWS[name] && (!SERVER || SERVER_VIEWS.includes(name)) ? name : 'home';
-  const section = view === 'memories' ? 'knowledge' : view;
+  const section = { memories: 'knowledge', conversations: 'learning' }[view] || view;
   document.querySelectorAll('.nav a').forEach((link) => {
     if (link.dataset.view === section) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
@@ -2007,6 +2007,7 @@ async function memoryDetail(id, token) {
         ${details(html`<dl class="kv"><dt>Id</dt><dd class="mono">${item.id}</dd>
           ${item.source_session ? html`<dt>Chat</dt><dd class="mono">${item.source_session}</dd>` : ''}
           ${item.subjects.length ? html`<dt>Labels</dt><dd>${item.subjects.join(', ')}</dd>` : ''}</dl>`, { show: 'Technical details' })}
+        <div id="memory-sources"></div>
       </section>
     </div>
     <section class="card">
@@ -2016,6 +2017,7 @@ async function memoryDetail(id, token) {
     </section>
   </div>`, token);
   bindMemoryActions(item);
+  await loadMemorySources(item.id, token);
 }
 
 function bindMemoryActions(item) {
@@ -2274,8 +2276,148 @@ function learningPage(data) {
       <p class="muted">Chats from before KnowItAll2 was set up, or skipped because an older system was thought to have learned them. Learning from them costs model calls, so you choose. Looking for them reads every chat file, which can take a while.</p>
       <div class="btn-row mt-8"><button type="button" class="btn" id="catch-up-start">Look for past chats</button></div>
     </section>
+    <section class="card">
+      <h2 class="card-title">Conversation history</h2>
+      <p class="muted">A record on this computer of what was said in your chats, which your agents can search. It is apart from learning, and off unless you turn it on.</p>
+      <div class="btn-row mt-8"><a class="btn" href="#/conversations">Open conversation history</a></div>
+    </section>
     <section class="card">${learningSettings(data)}</section>
   </div>`;
+}
+
+/* ---------- Conversation history: off until the user turns it on; its chats are read only by the page on this computer ---------- */
+
+VIEWS.conversations = async (args, params, token) => {
+  const data = await load(token, '/api/conversations');
+  const kept = data.kept;
+  const holds = Boolean(kept && kept.chats);
+  setMain(html`<div class="page">
+    ${pageHead('Conversation history', 'What was said in your Claude Code and Codex chats, kept on this computer.', { back: ['#/learning', 'Learning'], status: false })}
+    <section class="card">
+      <div class="card-head"><h2>Right now</h2>${data.on ? html`<span class="chip ok">On</span>` : html`<span class="chip">Off</span>`}</div>
+      ${data.problem ? html`<p class="notice">${data.problem}</p>` : ''}
+      <p>${data.on ? html`On since ${fullTime(data.since)}.` : 'It is off: nothing is being kept, and agents cannot search it.'}
+        ${kept ? `It holds ${plural(kept.chats, 'chat')} and uses ${megabytes(kept.bytes)}.` : ''}</p>
+      ${data.on && kept && kept.waiting ? html`<p class="muted small">${plural(kept.waiting, 'chat log')} still to read, in the background.</p>` : ''}
+      ${kept && kept.pending_deletions ? html`<p class="muted small">${plural(kept.pending_deletions, 'deleted memory', 'deleted memories')} will be deleted on your KnowItAll2 server at the next sync.</p>` : ''}
+    </section>
+    <section class="card">
+      <h2 class="card-title">${data.on ? 'What you agreed to' : 'Before you turn it on'}</h2>
+      ${data.consent.map((text) => { const lead = text.match(/^[A-Z][a-z ]{3,20}:/); return html`<p>${lead ? html`<strong>${lead[0]}</strong>` : ''}${lead ? text.slice(lead[0].length) : text}</p>`; })}
+      ${COMPUTER ? '' : html`<div class="btn-row mt-12">${data.on
+        ? html`<button type="button" class="btn" data-history='{"on":false}'>Turn it off</button>`
+        : html`<button type="button" class="btn primary" data-history='{"on":true}'>Turn it on</button>`}</div>`}
+    </section>
+    ${data.on ? html`<section class="card">
+      <h2 class="card-title">Older chats</h2>
+      <p>${data.consent_old}</p>
+      ${COMPUTER ? '' : html`<div class="btn-row mt-12">${data.old_chats
+        ? html`<button type="button" class="btn" data-history='{"old_chats":false}'>Stop adding older chats</button>`
+        : html`<button type="button" class="btn" data-history='{"old_chats":true}'>Add older chats too</button>`}</div>`}
+    </section>` : ''}
+    ${COMPUTER ? '' : html`<section class="card">${details(html`
+      <div class="form-grid">
+        <label for="history-days">Keep a chat for (days after it goes quiet)</label>
+        <input class="input" id="history-days" type="number" min="7" max="3650" value="${data.keep_days}">
+        <label for="history-size">Use at most (MB)</label>
+        <input class="input" id="history-size" type="number" min="50" max="20000" value="${data.max_megabytes}">
+      </div>
+      <div class="btn-row mt-12"><button type="button" class="btn" id="history-limits">Save limits</button></div>`, { show: 'How long and how much' })}</section>`}
+    ${holds && !COMPUTER ? html`<section class="card">
+      <div class="card-head"><h2>Chats it holds</h2><span class="sub">Latest first</span></div>
+      <div id="history-chats"><p class="muted">Loading…</p></div>
+    </section>` : ''}
+  </div>`, token);
+  const change = async (button, body) => {
+    button.disabled = true;
+    try {
+      const result = await api('/api/conversations/settings', { method: 'POST', body });
+      toast(result.message);
+      route({ scroll: false, quiet: true });
+    } catch (error) { toast(error.message, true); button.disabled = false; }
+  };
+  document.querySelectorAll('[data-history]').forEach((button) => {
+    button.addEventListener('click', () => change(button, JSON.parse(button.dataset.history)));
+  });
+  document.getElementById('history-limits')?.addEventListener('click', (event) => change(event.currentTarget, {
+    keep_days: Number.parseInt(document.getElementById('history-days').value, 10),
+    max_megabytes: Number.parseInt(document.getElementById('history-size').value, 10),
+  }));
+  if (holds && !COMPUTER) await loadHistoryChats(token);
+};
+
+function megabytes(size) {
+  const amount = size / (1024 * 1024);
+  return amount >= 1000 ? `${(amount / 1024).toFixed(1)} GB` : `${Math.max(1, Math.round(amount))} MB`;
+}
+
+async function loadHistoryChats(token) {
+  const { chats } = await api('/api/conversations/list', { method: 'POST', body: {} });
+  const place = document.getElementById('history-chats');
+  if (token !== state.gen || !place) return;
+  place.innerHTML = part(chats.length ? html`<ul class="plain-list">${chats.map((chat) => html`
+    <li class="history-chat" data-session="${chat.session}">
+      <p class="exact">${chat.begins || 'No words of yours are kept from it.'}</p>
+      <p class="meta">${agentWord(chat.agent)} · ${chat.last_at ? fullTime(chat.last_at) : 'time unknown'} · ${plural(chat.passages, 'passage')}${chat.folder ? ` · ${chat.folder}` : ''}${chat.partial ? ' · only part of it' : ''}</p>
+      <div class="btn-row mt-6"><button type="button" class="btn danger" data-delete>Delete…</button></div>
+      <div data-plan></div>
+    </li>`)}</ul>` : html`<p class="muted">None.</p>`);
+  place.querySelectorAll('[data-delete]').forEach((button) => {
+    button.addEventListener('click', () => askHistoryDeletion(button));
+  });
+}
+
+async function askHistoryDeletion(button) {
+  const row = button.closest('[data-session]');
+  const place = row.querySelector('[data-plan]');
+  const session = row.dataset.session;
+  button.disabled = true;
+  let plan;
+  try { plan = await api('/api/conversations/plan', { method: 'POST', body: { session } }); } catch (error) {
+    toast(error.message, true);
+    button.disabled = false;
+    return;
+  }
+  const memories = (items) => html`<ul class="plain-list">${items.map((item) => html`<li><p class="exact">${item.text}</p>${item.reason ? html`<p class="meta">${item.reason}</p>` : ''}</li>`)}</ul>`;
+  place.innerHTML = part(html`<div class="notice info mt-12">
+    <p>Deleting takes this chat out of the history for good; it is not added again even if the chat goes on. The log that Claude Code or Codex keeps of it is not touched.${plan.branches ? ` It shares passages with ${plural(plan.branches, 'other chat')}, and those go from there too.` : ''}</p>
+    ${plan.erase.length ? html`<p>${plural(plan.erase.length, 'memory', 'memories')} came only from this chat. You can keep or delete what it taught:</p>
+      ${details(memories(plan.erase), { show: 'Memories that would be deleted' })}
+      ${plan.restore.length ? details(memories(plan.restore), { show: 'Earlier wordings that would be current again' }) : ''}
+      <p class="muted small">Deleted memories also go from your KnowItAll2 server and other computers as each one syncs. Backups keep their copies until they are replaced. If a chat on another computer taught the same thing, this computer may not know it, so look through the list first.</p>` : ''}
+    ${plan.keep.length ? details(memories(plan.keep), { show: plan.erase.length ? 'Memories that stay either way' : 'Memories linked to this chat that stay' }) : ''}
+    <div class="btn-row mt-8">
+      <button type="button" class="btn danger" data-with="false">${plan.erase.length ? 'Delete the chat, keep the memories' : 'Delete the chat'}</button>
+      ${plan.erase.length ? html`<button type="button" class="btn danger" data-with="true">Delete the chat and those memories</button>` : ''}
+      <button type="button" class="btn" data-cancel>Cancel</button>
+    </div></div>`);
+  place.querySelector('[data-cancel]').focus();
+  place.querySelector('[data-cancel]').addEventListener('click', () => { place.innerHTML = ''; button.disabled = false; button.focus(); });
+  place.querySelectorAll('[data-with]').forEach((choice) => choice.addEventListener('click', async () => {
+    place.querySelectorAll('button').forEach((one) => { one.disabled = true; });
+    try {
+      await api('/api/conversations/delete', { method: 'POST', body: { session, with_knowledge: choice.dataset.with === 'true' } });
+      toast('The chat was deleted from conversation history.');
+      route({ scroll: false, quiet: true });
+    } catch (error) {
+      toast(error.message, true);
+      place.querySelectorAll('button').forEach((one) => { one.disabled = false; });
+    }
+  }));
+}
+
+// The passages a memory came from, where this computer keeps conversation history.
+async function loadMemorySources(id, token) {
+  const place = document.getElementById('memory-sources');
+  if (!place || SERVER || COMPUTER) return;
+  let found;
+  try { found = await api('/api/conversations/sources', { method: 'POST', body: { id } }); } catch (error) { return; }
+  if (token !== state.gen || !(found.sources.length || found.notes.length)) return;
+  place.innerHTML = part(html`<h3>In your past conversations</h3>
+    ${found.sources.length ? html`<ul class="plain-list">${found.sources.map((source) => html`<li>
+      ${source.quote ? html`<p class="exact">“${source.quote}”</p>` : ''}
+      <p class="meta">${agentWord(source.agent)}${source.at ? html` · ${fullTime(source.at)}` : ''}${source.note ? ` · ${source.note}` : ''}</p></li>`)}</ul>` : ''}
+    ${found.notes.map((note) => html`<p class="muted small">${note}</p>`)}`);
 }
 
 const STEPS = [['reading', 'Reading the chat'], ['checking', 'Checking each idea'], ['saving', 'Saving the good ones']];

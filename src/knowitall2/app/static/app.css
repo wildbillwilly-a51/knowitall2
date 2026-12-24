@@ -481,6 +481,8 @@ dl.profile dd { margin: 0; min-width: 0; }
 dl.profile dd.unknown { color: var(--bad); }
 .plain-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .plain-list li { overflow-wrap: anywhere; }
+.history-chat { padding: 10px 0; }
+.history-chat + .history-chat { border-top: 1px solid var(--border); }
 .gap-list { list-style: none; margin: 0; padding: 0; }
 .gap-list li { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; padding: 8px 0; border-top: 1px solid var(--border); }
 .gap-list li:first-child { border-top: none; }

@@ -29,7 +29,7 @@ def run_checks(*, agents: Iterable[str] | None = None, user_home: Path | None = 
 
     launch = server_launch()
     checks = [_python_check(), _fts5_check(), _location_check(), *_store_checks(), _sharing_check(),
-              _engine_check(), _learning_progress_check(), _learning_backlog_check(), _maintenance_check(), _known_files_check(), *_refused_folder_checks(),
+              _engine_check(), _learning_progress_check(), _learning_backlog_check(), _maintenance_check(), _known_files_check(), *_conversation_checks(), *_refused_folder_checks(),
               *_cloud_folder_checks(),
               probe_server(launch)]
     from .connected import is_connected
@@ -50,6 +50,27 @@ def run_checks(*, agents: Iterable[str] | None = None, user_home: Path | None = 
         if wakeup := learning_wakeup_check():
             checks.append(wakeup)
     return checks
+
+
+def _conversation_checks() -> list[Check]:
+    """Conversation history, where the user turned it on or its file remains."""
+
+    from .conversation_settings import active
+
+    if not active():
+        return []
+    from .conversation_control import location, size_words, status
+
+    found = status()
+    kept = found["kept"] or {}
+    detail = (f"{'on' if found['on'] else 'off, and what it kept remains'}; {kept.get('chats', 0)} chats, "
+              f"{size_words(kept.get('bytes', 0))}" + (f"; {kept['waiting']} logs still to read" if kept.get("waiting") else "")
+              + (f"; {kept['pending_deletions']} deletions wait for a sync" if kept.get("pending_deletions") else ""))
+    if found["problem"]:
+        return [Check("conversation history", False, found["problem"],
+                      "Learning waits meanwhile, so it cannot learn from a chat you deleted. If this stays, the file is "
+                      f"damaged: move {location()} away to start over; chats deleted from it could then be learned from again.")]
+    return [Check("conversation history", True, detail)]
 
 
 def _app_check() -> Check:

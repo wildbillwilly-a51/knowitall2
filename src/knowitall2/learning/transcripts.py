@@ -84,6 +84,8 @@ class Session:
     started_at: str | None = None
     ended_at: str | None = None
     events: list[Event] = field(default_factory=list)
+    left_out: list[str | None] = field(default_factory=list)   # when its agent asked, with KnowItAll2's own tool, that
+    # the chat not be recorded or learned from
 
 
 def claude_code_log_root() -> Path:
@@ -386,7 +388,8 @@ def _claude_prefix(path: Path, end: int) -> tuple[Session, dict[str, tuple[str, 
 
 def _consume(record: dict[str, Any], session: Session, pending: dict[str, tuple[str, dict[str, Any]]]) -> None:
     kind = record.get("type")
-    if kind not in {"user", "assistant"} or record.get("isSidechain") or record.get("isMeta"):
+    queued = queued_words(record) if kind == "attachment" else []
+    if kind not in {"user", "assistant"} and not queued or record.get("isSidechain") or record.get("isMeta"):
         return
     if _headless_claude(record):
         return
@@ -400,6 +403,12 @@ def _consume(record: dict[str, Any], session: Session, pending: dict[str, tuple[
     if timestamp:
         session.started_at = session.started_at or timestamp
         session.ended_at = timestamp
+    if queued:
+        # Some logs may hold one as a message too. It then counts twice, which does no harm; guessing which later
+        # message is the repeat would lose a real one, such as a second "yes".
+        for text in queued:
+            _add_user_text(session, text)
+        return
     message = record.get("message") if isinstance(record.get("message"), dict) else {}
     content = message.get("content")
     if kind == "assistant":
@@ -413,6 +422,8 @@ def _consume(record: dict[str, Any], session: Session, pending: dict[str, tuple[
             elif block.get("type") == "tool_use" and isinstance(block.get("id"), str):
                 name = str(block.get("name") or "tool")
                 arguments = block.get("input") if isinstance(block.get("input"), dict) else {}
+                if name == "mcp__knowitall2__conversations" and arguments.get("action") == "exclude":
+                    session.left_out.append(timestamp)
                 pending[block["id"]] = (name, arguments)
         return
     if isinstance(content, str):
@@ -429,6 +440,23 @@ def _consume(record: dict[str, Any], session: Session, pending: dict[str, tuple[
                 event = _tool_event(call[0], call[1], _result_text(block.get("content")))
                 if event is not None:
                     session.events.append(event)
+
+
+def queued_words(record: dict[str, Any]) -> list[str]:
+    """What the user typed while the agent was working, which Claude Code logs as an attachment and not as a message.
+    Another chat's message and a finished background task arrive the same way; they are not the user's."""
+
+    given = record.get("attachment")
+    if not isinstance(given, dict) or given.get("type") != "queued_command" or given.get("commandMode") != "prompt":
+        return []
+    origin = given.get("origin") if isinstance(given.get("origin"), dict) else {}
+    if given.get("isMeta") or origin.get("kind") not in (None, "human"):
+        return []
+    prompt = given.get("prompt")
+    texts = [prompt] if isinstance(prompt, str) else [
+        block.get("text") for block in (prompt if isinstance(prompt, list) else [])
+        if isinstance(block, dict) and block.get("type") == "text"]
+    return [text for text in texts if isinstance(text, str) and text.strip()]
 
 
 def _add_user_text(session: Session, value: object) -> None:
@@ -456,8 +484,21 @@ def live_read(command: str, output: str = "") -> bool:
     return bool(_LIVE_READ.search(command or "")) or _LIVE_READ_MARKER in (output or "")
 
 
+# What a command showed of past conversations (``knowitall2 conversations``) was learned from when it was said, if at
+# all: read again it is neither new nor said in this chat.
+PAST_CONVERSATIONS = "[knowitall2 past conversations: not kept]"
+_PAST_READ = re.compile(
+    r"""knowitall2(?:\.exe)?[\\"',\s]+conversations[\\"',\s]+(?:search|show|sources|list|delete)\b""", re.I)
+
+
+def past_conversations(command: str, output: str = "") -> bool:
+    return PAST_CONVERSATIONS in (output or "") or bool(_PAST_READ.search(command or ""))
+
+
 def _tool_event(name: str, arguments: dict[str, Any], output: str) -> Event | None:
     if name.startswith(_OWN_TOOL_PREFIX) or name in _SKIPPED_TOOLS:
+        return None
+    if past_conversations(json.dumps(arguments, ensure_ascii=False), output):
         return None
     if live_read(json.dumps(arguments, ensure_ascii=False), output):
         return None
@@ -607,6 +648,9 @@ def _consume_codex(record: dict[str, Any], session: Session) -> None:
     if record.get("type") != "event_msg" or payload.get("type") != "item_completed":
         return
     item = payload.get("item") if isinstance(payload.get("item"), dict) else {}
+    if (item.get("type") == "McpToolCall" and item.get("server") in _CODEX_OWN_SERVERS and item.get("tool") == "conversations"
+            and isinstance(item.get("arguments"), dict) and item["arguments"].get("action") == "exclude"):
+        session.left_out.append(record.get("timestamp") if isinstance(record.get("timestamp"), str) else None)
     timestamp = record.get("timestamp") if isinstance(record.get("timestamp"), str) else None
     if timestamp:
         session.started_at = session.started_at or timestamp
@@ -639,7 +683,7 @@ def _codex_event(item: dict[str, Any]) -> Event | None:
             output = f"(exit code {exit_code})\n{output}"
         folder = item.get("cwd") if isinstance(item.get("cwd"), str) else None
         command = _codex_command(item.get("command"))
-        if live_read(command, str(output or "")):
+        if live_read(command, str(output or "")) or past_conversations(command, str(output or "")):
             return None
         return Event("tool", command, tool="shell", output=_clean(output), cwd=folder)
     if kind == "McpToolCall":

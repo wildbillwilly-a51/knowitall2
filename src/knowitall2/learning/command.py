@@ -95,6 +95,12 @@ def run_learn(arguments: argparse.Namespace) -> int:
         )
         print(report.describe(dry_run=True))
         return 0
+    if not getattr(arguments, "requests", False):
+        # Conversation history: its own lock and progress, whether or not learning is on or an engine can be used.
+        from .. import conversation_settings, conversation_work
+
+        if conversation_settings.active():
+            conversation_work.run()
     if not settings.enabled:
         let_provisional_stand()
         print(

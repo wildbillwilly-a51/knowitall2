@@ -5,7 +5,7 @@ learn about your projects, systems, and preferences, learns more as you work,
 and gives Codex, Claude Code, and other MCP-capable agents the right context
 when they need it, without you having to manage it.
 
-> **Status:** pre-release, version 0.27.0. Source-available: free to install
+> **Status:** pre-release, version 0.28.0. Source-available: free to install
 > and use on your own computers; see [`NOTICE`](NOTICE). Testers: start with [`docs/testing.md`](docs/testing.md).
 
 ## Installing
@@ -139,6 +139,14 @@ KnowItAll2 keeps working when the server is down.
   recognized secrets when saving memories and redacts recognized secrets
   from learning excerpts. Keep credentials and confidential material out of
   what you ask it to remember. See [what leaves your computer](docs/testing.md#what-leaves-your-computer).
+- Conversation history, off unless you turn it on: a screened record on this
+  computer of what you and your agents said in Claude Code and Codex, which
+  agents can search, with the passages your memories came from.
+  `knowitall2 conversations on` (or the app, under Learning) first says what
+  is kept, where, for how long and who can read it. `list`, `search`, `show`,
+  `sources`, `limits`, `off` and `delete` do the rest; `delete` first shows
+  what would go. Say "don't record this chat" to keep one out; `include`
+  undoes that if it was misread.
 - Learning from Claude Code and Codex session logs:
   - `knowitall2 learn --dry-run` lists sessions and planned calls.
     `knowitall2 learn --show <session>` displays the redacted session

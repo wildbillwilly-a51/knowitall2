@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.28.0 (2026-12-24)
+
+- **KnowItAll2 can keep a history of your conversations, if you turn it
+  on.** It is off until you do, in the app under Learning or with
+  `knowitall2 conversations on`, and both first say what is kept, where,
+  for how long and who can read it. It keeps what you and your agents say
+  in Claude Code and Codex, with known kinds of passwords removed, in one
+  file on this computer that is never sent to the server. Agents can then
+  look up what was said before, and see which passage a memory came from.
+  Older chats are added only if you choose that too.
+- **A chat can be deleted from it in two ways:** the conversation alone,
+  or also the memories that came only from it. The second empties those
+  memories on the server and your other computers as each one syncs. You
+  see what would go before it does.
+- **"Don't record this chat" is now also followed by learning**, whether
+  or not the history is on: nothing more is learned from that chat, and
+  what was learned from it on its own is taken back. If KnowItAll2 misread
+  you, `knowitall2 conversations include <session>` undoes it; the activity
+  list shows that command when a chat is left out.
+- **What you type while Claude Code is still working is read too.** It
+  logs those messages apart from the others, so learning missed them,
+  including a "don't record this chat" sent that way.
+- **A search with many words gets a fuller answer.** Agents often ask for
+  several things in one search. Few memories hold half of all those
+  words, so the answer had empty places, and the memory with the missing
+  step was left out or cut to one line. Those places are now filled, up
+  to the number of results asked for, with whole memories that share at
+  least two of the words, under their own heading below the answer.
+  Nothing that was shown before is dropped, and a search that finds no
+  match still says so. On 200 real searches, reviewers who did not know
+  which answer was which found the new one better 52 times, worse never
+  and no different 148 times. Answers are about 24% longer.
+
 ## 0.27.0 (2026-12-23)
 
 - **An agent's search shows at least 8 results.** Codex usually asked for

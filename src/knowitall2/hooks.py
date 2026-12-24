@@ -607,7 +607,10 @@ def maybe_start_learner(
     """
 
     if not load_settings().enabled:
-        return False
+        from .conversation_settings import active
+
+        if requests or not active():   # conversation history needs no engine and no learning
+            return False
     moment = time.time() if now is None else now
     marker = data_home() / "learner" / "last-start"
     if not requests:

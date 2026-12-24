@@ -546,7 +546,7 @@ class McpServer:
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                result = {"tools": TOOLS}
+                result = {"tools": tools()}
             elif method == "tools/call":
                 result = self._call_tool(params)
             elif method.startswith("notifications/"):
@@ -843,6 +843,12 @@ def _sources(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
     raise MemoryInputError("'action' must be list, add, discover, probe, test, link, poll or remove.")
 
 
+def _conversations(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
+    from .conversation_command import call
+
+    return call(memory, arguments, cwd)
+
+
 _HANDLERS: dict[str, Callable[[Memory, dict[str, Any], Path], str]] = {
     "briefing": _briefing,
     "recall": _recall,
@@ -854,6 +860,7 @@ _HANDLERS: dict[str, Callable[[Memory, dict[str, Any], Path], str]] = {
     "settle": _settle,
     "learn": _learn,
     "sources": _sources,
+    "conversations": _conversations,
 }
 
 
@@ -905,10 +912,22 @@ def _error(message_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": message_id, "error": {"code": code, "message": message}}
 
 
+def tools() -> list[dict[str, Any]]:
+    """The tools offered now: the one for past conversations only while the user has history turned on."""
+
+    from .conversation_settings import load
+
+    if not load().on:
+        return TOOLS
+    from .conversation_command import TOOL
+
+    return [*TOOLS, TOOL]
+
+
 def tools_fingerprint() -> str:
     """Identifies the tool list, so the front can tell the agent when an update changed it."""
 
-    return hashlib.sha256(json.dumps(TOOLS, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(json.dumps(tools(), sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
 
 def handle_once(request: dict[str, Any]) -> dict[str, Any]:

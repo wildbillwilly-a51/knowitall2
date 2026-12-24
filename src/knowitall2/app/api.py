@@ -585,6 +585,68 @@ def _engines_view(settings, *, today: datetime, now: datetime) -> list[dict[str,
     return rows
 
 
+def conversations_status(query, body, match) -> dict[str, Any]:
+    """Settings and counts. No chat's words are in a GET: the server's view of this computer reads those."""
+
+    from .. import conversation_control
+
+    return conversation_control.status()
+
+
+def conversations_settings(query, body, match) -> dict[str, Any]:
+    """The user's choices about conversation history; turning it on is their consent."""
+
+    from .. import conversation_control
+
+    chosen = {}
+    for name, kind in (("on", bool), ("old_chats", bool), ("keep_days", int), ("max_megabytes", int)):
+        if name in body:
+            if type(body[name]) is not kind:
+                raise MemoryInputError(f"'{name}' must be {'true or false' if kind is bool else 'a whole number'}.")
+            chosen[name] = body[name]
+    try:
+        said = conversation_control.change(**chosen, agent=APP_AGENT)
+    except ValueError as exc:
+        raise MemoryInputError(str(exc)) from None
+    return {**conversation_control.status(), "message": " ".join(said) or "Nothing changed."}
+
+
+def conversations_read(query, body, match) -> dict[str, Any]:
+    """The chats, or a memory's sources, read only by the page on this computer (a POST, which no server can ask)."""
+
+    from .. import conversation_command, conversation_delete, conversation_view
+    from ..conversation_store import Archive, exists
+
+    what = match["what"]
+    if not exists():
+        return {"chats": []} if what == "list" else {"sources": [], "notes": []}
+    with Archive() as archive, open_store() as store:
+        if what == "list":
+            return {"chats": [{key: value for key, value in row.items() if key != "family"}
+                              for row in archive.conversations(limit=200)]}
+        if what == "sources":
+            found = conversation_view.origins(archive, store, str(body.get("id") or ""))
+            if found is None:
+                raise NotFound("There is no such memory.")
+            return found
+        chosen = conversation_command.one_chat(archive, str(body.get("session") or ""))
+        return conversation_delete.plan(archive, store, *chosen).to_dict()
+
+
+def conversations_delete(query, body, match) -> dict[str, Any]:
+    from .. import conversation_command, conversation_delete
+    from ..conversation_store import Archive
+
+    with_knowledge = body.get("with_knowledge")
+    if not isinstance(with_knowledge, bool):
+        raise MemoryInputError("'with_knowledge' must be true or false.")
+    with Archive() as archive, open_store() as store:
+        chosen = conversation_command.one_chat(archive, str(body.get("session") or ""))
+        decided = conversation_delete.delete(archive, store, *chosen, with_knowledge=with_knowledge)
+        pending = conversation_delete.pending(archive)
+    return {**decided.to_dict(), "pending": pending}
+
+
 def learning_settings(query, body, match) -> dict[str, Any]:
     """The user's learning choices; turning it on is the user's consent."""
 
@@ -1446,6 +1508,10 @@ ROUTES: list[tuple[str, str, Any]] = [
     ("GET", r"/api/learning", learning),
     ("POST", r"/api/learning/settings", learning_settings),
     ("POST", r"/api/learning/run", learning_run),
+    ("GET", r"/api/conversations", conversations_status),
+    ("POST", r"/api/conversations/settings", conversations_settings),
+    ("POST", r"/api/conversations/(?P<what>list|sources|plan)", conversations_read),
+    ("POST", r"/api/conversations/delete", conversations_delete),
     ("GET", r"/api/did-it-help", did_it_help),
     ("GET", r"/api/questions", questions),
     ("POST", r"/api/questions/(?P<id>[A-Za-z0-9_-]{1,40})/answer", answer_question),

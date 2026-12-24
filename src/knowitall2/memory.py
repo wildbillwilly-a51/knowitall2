@@ -717,14 +717,12 @@ class Memory:
             records = self.store.substring_search(cleaned, project_id=project_id, scope=scope, limit=count)
         ways = self._ways_in(cleaned, shown={row.id for row in records + partial}, project_id=project_id,
                              scope=scope, now=now)
-        # Leads only below an answer: below none they were mostly off the point (4 of 9 such answers worse).
+        # Only below an answer: below none they were mostly off the point (4 of 9 such answers worse).
         also = self._sharing_some_keywords(
             candidates, list(weights), shown={row.id for row in [*records, *partial, *(row for _, _, row in ways)]},
-            room=min(count - len(records) - len(partial), SHARING_SOME_KEYWORDS_SHOWN),
-            project_id=project_id, now=now) if records or partial else []
+            room=count - len(records) - len(partial), project_id=project_id, now=now) if records or partial else []
         found = [row.id for row in [*records, *partial, *(row for _, _, row in ways), *also]]
-        text = _format_recall(cleaned, records, project, partial=partial, unknown=unknown, ways=ways)
-        text += _format_sharing_some_keywords(also, project)
+        text = _format_recall(cleaned, records, project, partial=partial, unknown=unknown, ways=ways, also=also)
         text += self._observed(cleaned)
         if not records:
             if partial:
@@ -752,13 +750,12 @@ class Memory:
         leaves empty.
 
         Agents' searches are often several needs in one ("Taskboard production updates local repository snapshot
-        deploy Saltbox override"): every keyword counts toward a memory's share, so the memories that hold the
-        broad words fill the answer and the specific one is not shown. Of 48 memories that held what weak answers
-        lacked, the answers showed 4; full-text order over the same query reached 16, without hiding anything
-        shown (docs/research/2026-12-15-learning-identity). They are shown as one-line leads below the answer,
-        never in its place: about as many are off the point as fit it. Each shares at least two of the keywords:
-        one shared word is no lead, as in the answer itself (that kept 87 of 95 useful leads and dropped 27 of
-        124 off the point)."""
+        deploy Saltbox override"): every keyword counts toward a memory's share, so the longer the search, the
+        fewer memories hold half of it. Answers showed 6.3 memories where 8 were asked for, and the one that held
+        the missing step was left out or cut to a line. Filling the places in full was better in 52 of 200 real
+        searches and worse in none, judged blind; choosing by a small matching model, or matching the catalog's
+        headlines and other names too, did no better (docs/research/2026-12-24-search-wording). Each shares at least two of
+        the keywords: one shared word is no lead, as in the answer itself."""
 
         if room <= 0 or not self.sharing_some_keywords:
             return []
@@ -2240,7 +2237,7 @@ def _confirmed_moment(row: RecordRow) -> float:
 def _format_recall(
     query: str, records: list[RecordRow], project: ProjectIdentity | None, *,
     partial: Sequence[RecordRow] = (), unknown: Sequence[str] = (),
-    ways: Sequence[tuple[str, str, RecordRow]] = (), show_versions: bool = False,
+    ways: Sequence[tuple[str, str, RecordRow]] = (), also: Sequence[RecordRow] = (), show_versions: bool = False,
 ) -> str:
     missing = f"No memory mentions: {', '.join(unknown)}." if unknown else ""
     if not records and not partial and not ways:
@@ -2255,13 +2252,16 @@ def _format_recall(
     else:
         lines = [f'No memories match "{query}".']
     added = {row.id: (name, facet) for name, facet, row in ways}
-    for index, row in enumerate([*records, *partial, *(row for _, _, row in ways)], 1):
+    answer = len(records) + len(partial) + len(ways)
+    for index, row in enumerate([*records, *partial, *(row for _, _, row in ways), *also], 1):
         if partial and index == len(records) + 1:
             lines.append("Partial matches (they share only some of the keywords; check that they fit):")
         if ways and index == len(records) + len(partial) + 1:
             names = ", ".join(dict.fromkeys(name for name, _, _ in ways))
             lines.append(f"How to reach {names}, which the search names (how to reach it, and where its sign-in "
                          "is kept):")
+        if index == answer + 1:
+            lines.append("Other memories that share some of these keywords (check that they fit):")
         details = [row.kind]
         if index > len(records) + len(partial) and row.id in added:
             name, facet = added[row.id]
@@ -2278,26 +2278,6 @@ def _format_recall(
             lines.append(f"   Correction version: {correction_version(row)}")
     if missing:
         lines.append(missing)
-    return "\n".join(lines)
-
-
-# A lead below a recall answer: its ID and about two lines of its text.
-SHARING_SOME_KEYWORDS_CHARACTERS = 160
-# At most this many leads: on 48 real answers, three kept 23 of the 26 that a lead helped, and showed a fifth fewer
-# leads that were off the point than no limit did (2026-12-15).
-SHARING_SOME_KEYWORDS_SHOWN = 3
-
-
-def _format_sharing_some_keywords(rows: Sequence[RecordRow], project: ProjectIdentity | None) -> str:
-    """The leads below a recall answer, one line each. Not numbered: they are not part of the answer itself, and
-    an agent told what is new is not told a lead was shown (``mcp_server._with_news`` reads numbered results)."""
-
-    if not rows:
-        return ""
-    lines = ["\nOther memories that share some of these keywords (not checked to fit; look one up by its ID):"]
-    # A provisional or disputed lead says so, as a result would (review, 2026-12-15).
-    lines.extend(f"- [{row.id}] {row.kind} | {_scope_label(row, project)} | {row.created_at[:10]}{_provisional(row)}: "
-                 f"{_shorten(row.text, SHARING_SOME_KEYWORDS_CHARACTERS)}" for row in rows)
     return "\n".join(lines)
 
 

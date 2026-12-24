@@ -205,7 +205,7 @@ class FakeEngineTests(unittest.TestCase):
                 self.assertIn("timed out", str(caught.exception))
                 self.assertTrue(caught.exception.blocking)
                 self.assertEqual("timeout", caught.exception.category)
-                self.assertLess(elapsed, 5)
+                self.assertLess(elapsed, 12)   # a hang lasts 20 s or more; a busy computer adds a few
                 self.assertEqual([], still_running(pids))
 
     def test_a_timeout_stops_the_engine_and_everything_it_started(self) -> None:

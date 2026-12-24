@@ -32,7 +32,7 @@ from . import ledger
 from .extractor import ExtractionError, Extractor
 from .state import (FINAL_WAITING_SINCE, MAX_FAILURES, LearnerSettings, LearnerState, chargeable, day_ago,
                     final_waiting_since)
-from .transcripts import line_boundary, read_session
+from .transcripts import is_delegated_task, line_boundary, read_session
 
 MIN_TEXT_CHARACTERS = 20
 # The model is asked for under 500 characters and to split larger knowledge; a little over is still kept.
@@ -54,6 +54,8 @@ _COMMAND_WORDS = frozenset({
 RELATED_WORDS = 2
 RELATED_SHARE = 0.25
 LEARNER_AGENT = "learner"
+# In a log's entry: the user asked that the chat not be recorded, or deleted it, so nothing is learned from it.
+NOT_RECORDED = "not_recorded"
 # What some work has not done yet ("not yet deployed"): a record of the moment, not knowledge. A condition
 # that is not about the work ("until the hook is trusted", "not yet in the pending list") is kept.
 _WORK_STATE = re.compile(
@@ -290,6 +292,7 @@ class LearnReport:
     set_aside: int = 0
     # Codex logs Codex compressed that cannot be read here now (no zstd decoder, or a damaged file); kept waiting.
     unreadable: int = 0
+    not_recorded: int = 0  # chats the user asked not to record, or deleted from this computer's history
     # Model calls by the engine that made them, and engines found unusable during the run (routing, plan step 2).
     engines: Counter = field(default_factory=Counter)
     engine_blocks: dict[str, str] = field(default_factory=dict)
@@ -305,6 +308,8 @@ class LearnReport:
             noun = "session" if self.set_aside == 1 else "sessions"
             lines.append(f"Set aside {self.set_aside} {noun} waiting more than {SET_ASIDE_DAYS} days; "
                          "`knowitall2 learn --catch-up` lists them.")
+        if self.not_recorded:
+            lines.append(f"Left out, as the user asked: {self.not_recorded}.")
         if self.held:
             lines.append(f"Transcript checkpoint conflicts held for repair: {len(self.held)}. Other sessions can continue.")
         if self.unreadable:
@@ -379,6 +384,7 @@ def learn(
         return min(settings.max_calls_per_run - report.calls, settings.max_calls_per_day - calls_today - report.calls)
 
     from . import codex_store
+    from ..conversation_delete import Unknown
 
     try:
         found = []
@@ -399,6 +405,11 @@ def learn(
             if entry.get("identity_conflicts"):
                 report.held.append(entry.get("session_id") or log.stem)
                 continue
+            if entry.get(NOT_RECORDED):
+                if memory is None or not _included(memory, entry.get("session_id"), since=entry[NOT_RECORDED]):
+                    report.not_recorded += 1
+                    continue
+                entry.pop(NOT_RECORDED)   # the user said its words were no request: learned from here on
             recovery = next(iter(entry.get("recovery_ranges", [])), None) if not quick else None
             if SETTLED not in entry:
                 # Learned before 0.11: what was read then was learned for good.
@@ -474,6 +485,18 @@ def learn(
                 # Kept as it is, never read as empty: it is learned once it can be read; doctor says what is missing.
                 report.unreadable += 1
                 journal.problem("learning", f"a compressed Codex log could not be read: {exc}")
+                continue
+            try:
+                left_out = _not_recorded(session, log, memory)
+            except Unknown as exc:
+                # Whether the user deleted this chat cannot be told now: it waits, with its place kept.
+                report.deferred += 1
+                journal.problem("learning", f"a chat waits, as the conversation history file could not be read: {exc}")
+                continue
+            if left_out:
+                report.not_recorded += 1
+                if not dry_run:
+                    _leave_out(entry, session, end, moment, memory, asked=left_out == "asked")
                 continue
             event_index = int(recovery["cursor_event_index"] if recovery else quick_position[1] if quick else entry.get(SETTLED_EVENT_INDEX, 0))
             session.events = [event for event in session.events if event.start != start or event.index >= event_index]
@@ -570,7 +593,18 @@ def learn(
                         settled = settle(memory, engine, dossiers, session=session, run=run, on_call=counted,
                                          partial=partial or bool(entry.get(LEARN_TO)), recovery=bool(recovery),
                                          review_start=(start, event_index),
+                                         before_apply=lambda: _still_learned(session, log),
                                          hold_undecided=not recovery and _repeatedly_undecided(entry))
+                except _LeftOut:
+                    report.calls += len(made)
+                    report.not_recorded += 1
+                    _leave_out(entry, session, end, moment, memory)
+                    continue
+                except Unknown as exc:
+                    report.calls += len(made)
+                    report.deferred += 1
+                    journal.problem("learning", f"a chat waits, as the conversation history file could not be read: {exc}")
+                    continue
                 except ExtractionError as exc:
                     report.calls += len(made)
                     if exc.blocking:
@@ -649,6 +683,7 @@ def learn(
                     state.record_call(at=datetime.now(timezone.utc), session=session.session_id, outcome="ok",
                                       origin=origin, attempt=attempt)
                     published: Counter = Counter()
+                    _still_learned(session, log)
                     for candidate in candidates:
                         outcome, record_ids = publish_with_ids(memory, candidate, dossier, run=run, provisional=True)
                         report.outcomes[outcome] += 1
@@ -660,6 +695,16 @@ def learn(
                     state.mark_seen(dossier.fingerprint)
                     run_seen.add(dossier.fingerprint)
                     progress = _checkpoint(dossier)
+            except _LeftOut:
+                report.not_recorded += 1
+                _leave_out(entry, session, end, moment, memory)
+                continue
+            except Unknown as exc:
+                if progress is not None:
+                    entry.update(progress)
+                report.deferred += 1
+                journal.problem("learning", f"a chat waits, as the conversation history file could not be read: {exc}")
+                continue
             except ExtractionError as exc:
                 if progress is not None:
                     entry.update(progress)
@@ -1732,6 +1777,59 @@ def _pending_review(entry, phase, start, event_index, end, end_index, session_id
     failures = max(entry.get(counter, 0), timeouts)
     if failures >= MAX_FAILURES:
         entry[f"{phase}_retry_at"] = (moment + timedelta(hours=min(24, 2 ** min(5, failures - MAX_FAILURES)))).isoformat()
+
+
+class _LeftOut(Exception):
+    """The user deleted this chat while the model was reading it."""
+
+
+def _included(memory: Memory, session_id: Any, *, since: Any) -> bool:
+    """Whether the user let the chat in again after it was left out at ``since``."""
+
+    from ..conversation_delete import still_asked
+
+    return not still_asked(memory.store, str(session_id or ""), [since if isinstance(since, str) else None])
+
+
+def _not_recorded(session, log: Path, memory: Memory | None) -> str:
+    """"asked" when the user asked, in this chat, that it not be recorded; "deleted" when they deleted it from this
+    computer's history (or history itself left it out); "" when neither. ``Unknown`` when the second cannot be told."""
+
+    from ..conversation_delete import is_left_out, still_asked
+    from ..conversation_log import asks_not_to_record
+
+    asked = [*session.left_out, *(event.at for event in session.events if (
+        event.kind == "user" or is_delegated_task(event)) and asks_not_to_record(event.text))]
+    if asked and (memory is None or still_asked(memory.store, session.session_id, asked)):
+        return "asked"
+    return "deleted" if is_left_out(session.agent, session.session_id, log) else ""
+
+
+def _still_learned(session, log: Path) -> None:
+    """Asked again right before anything is saved: a model call takes long enough for the user to delete the chat."""
+
+    from ..conversation_delete import is_left_out
+
+    if is_left_out(session.agent, session.session_id, log):
+        raise _LeftOut
+
+
+def _leave_out(entry: dict[str, Any], session, end: int, moment: datetime, memory: Memory | None, *,
+               asked: bool = False) -> None:
+    """Nothing learns from this chat, now or resumed. When its user asked for that, what an earlier pass learned from
+    it is taken back; when they deleted it, they chose then what happens to that."""
+
+    from ..conversation_delete import set_aside
+
+    if asked and memory is not None:
+        try:
+            set_aside(memory.store, session.session_id)
+        except (sqlite3.Error, StoreError, OSError, ValueError) as exc:   # the next run finds the request again
+            journal.problem("learning", f"what a chat taught before it asked not to be recorded was not taken back yet: {exc}")
+            return
+    entry[NOT_RECORDED] = journal.utc_now()
+    entry.pop("recovery_ranges", None)
+    _finish(entry, session.session_id, end, moment, settled=True, complete=True)
 
 
 def _finish(entry: dict[str, Any], session_id: str, end: int, moment: datetime, *,

@@ -32,7 +32,9 @@ def _installed_home() -> Path | None:
 
 
 def _active() -> bool:
-    return load_settings().enabled and any(was_set_up(adapter_for(name)) for name in AGENT_NAMES)
+    from ..conversation_settings import active
+
+    return (load_settings().enabled or active()) and any(was_set_up(adapter_for(name)) for name in AGENT_NAMES)
 
 
 def _name(home: Path) -> str:
@@ -194,7 +196,8 @@ def check() -> Check | None:
     if home is None or not _active():
         return None
     label = "learning wakeup"
-    fix = f"Run {cli_command('learn', '--enable')} to repair the task."
+    repair = ("learn", "--enable") if load_settings().enabled else ("conversations", "on", "--yes")
+    fix = f"Run {cli_command(*repair)} to repair the task."
     try:
         task = _query(home)
         if task is None:

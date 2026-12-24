@@ -125,6 +125,7 @@ def tidy(store: Any, *, now: datetime | None = None) -> None:
             if not _tidy_due(store.get_meta(TIDIED_KEY), moment):
                 return  # another process just did it
             store.prune_events(before=_stamp(moment - timedelta(days=EVENTS_KEPT_DAYS)))
+            store.clear_erased()
             sent = store.get_meta(_USAGE_SENT_KEY)
             store.roll_up_usage(before=_stamp(moment - timedelta(days=USAGE_KEPT_DAYS)),
                                 sent_up_to=int(sent) if sent is not None else None)

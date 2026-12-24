@@ -361,6 +361,24 @@ def add_news(entry: dict[str, Any]) -> dict[str, Any]:
     return entry
 
 
+def forget_news(*, session: str, memories: Iterable[str] = ()) -> None:
+    """Take a deleted chat's own news out, and the words of these memories out of the rest."""
+
+    gone, items, changed = set(memories), news(), False
+    kept = []
+    for item in items:
+        if session in (item.get("sessions_learned") or []) and len(item["sessions_learned"]) == 1:
+            changed = True
+            continue
+        for name in ("saved", "updated"):
+            left = [one for one in item.get(name) or [] if not (isinstance(one, dict) and one.get("id") in gone)]
+            if len(left) != len(item.get(name) or []):
+                item, changed = {**item, name: left}, True
+        kept.append(item)
+    if changed:
+        write_text_atomic(learner_dir() / "news.json", json.dumps({"entries": kept}, indent=1) + "\n")
+
+
 def news() -> list[dict[str, Any]]:
     """Recent news, newest first."""
 

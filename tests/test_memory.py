@@ -850,13 +850,15 @@ class MemoryTests(unittest.TestCase):
         answer, _, leads = text.partition("Other memories that share some of these keywords")
         for saved in broad:
             self.assertRegex(answer, rf"\d+\. \[{saved.record.id}\]")
-        self.assertIn(f"- [{specific.record.id}] fact | this project |", leads)
+        self.assertRegex(leads, rf"\d+\. \[{specific.record.id}\] fact \| this project \|")
+        self.assertIn("Check the deploy lock before a release on the host.", leads)   # in full, not cut to a line
         self.assertNotIn(specific.record.id, answer)
         self.assertNotIn(unrelated.record.id, text)   # one shared word ("release") is no lead
         logged = json.loads(self.store.connection.execute(
             "SELECT result_ids FROM usage WHERE operation = 'recall' ORDER BY seq DESC LIMIT 1").fetchone()[0])
         numbered = re.findall(r"(?m)^\d+\. \[(k-[0-9a-f]{10})\]", text)
-        self.assertEqual(logged, [*numbered, specific.record.id])   # logged in the order shown
+        self.assertEqual(logged, numbered)   # logged in the order shown
+        self.assertEqual(numbered[-1], specific.record.id)
 
     def test_leads_take_only_places_the_answer_leaves_empty(self) -> None:
         _, specific, _ = self.several_needs_store()
@@ -868,19 +870,19 @@ class MemoryTests(unittest.TestCase):
         finally:
             Memory.sharing_some_keywords = True
         self.assertNotIn("Other memories that share", before)
-        # Leads are only added: without their lines, the answer is the same as before.
+        # They are only added below: the answer above them is the same as before.
         after = self.recall(self.SEVERAL_NEEDS)
-        without = "\n".join(line for line in after.split("\n")
-                            if not line.startswith(("Other memories that share", "- [k-")))
-        self.assertEqual(before, without)
+        self.assertEqual(after.partition("\nOther memories that share")[0], before.partition("\nNo memory mentions")[0])
 
-    def test_at_most_three_leads_and_none_below_an_empty_answer(self) -> None:
+    def test_every_empty_place_is_filled_and_none_below_an_empty_answer(self) -> None:
+        # Three one-line leads left places empty in the answers to long searches (2026-12-24).
         self.several_needs_store()
-        for n in range(4):
+        for n in range(6):
             self.remember(f"Check the deploy lock {n} before a release on the host.", scope="project")
-        leads = re.findall(r"(?m)^- \[k-", self.recall(self.SEVERAL_NEEDS, limit=12))
-        self.assertEqual(len(leads), 3)
-        # Two shared words, but nothing the answer itself shows: no leads (they were mostly off the point).
+        text = self.recall(self.SEVERAL_NEEDS)
+        self.assertEqual(len(re.findall(r"(?m)^\d+\. \[k-", text)), 8)
+        self.assertEqual(len(re.findall(r"(?m)^\d+\. \[k-", self.recall(self.SEVERAL_NEEDS, limit=10))), 10)
+        # Two shared words, but nothing the answer itself shows: none (they were mostly off the point).
         empty = self.recall("lock release zebra quagga okapi narwhal axolotl")
         self.assertNotRegex(empty, r"(?m)^\d+\. \[k-")
         self.assertNotIn("Other memories that share", empty)
@@ -890,7 +892,7 @@ class MemoryTests(unittest.TestCase):
         self.store.set_tags(specific.record.id, [*specific.record.tags, "provisional", "disputed"],
                             now=self.clock())
         line = next(line for line in self.recall(self.SEVERAL_NEEDS).splitlines()
-                    if line.startswith(f"- [{specific.record.id}]"))
+                    if f". [{specific.record.id}]" in line)
         self.assertIn("from a chat still in progress; may change", line)
         self.assertIn("another memory disagrees; not settled yet", line)
 

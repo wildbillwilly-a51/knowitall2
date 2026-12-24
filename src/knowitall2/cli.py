@@ -91,6 +91,10 @@ def build_parser() -> argparse.ArgumentParser:
     history = commands.add_parser("history", help="show recently retired or replaced memories")
     history.add_argument("--limit", type=int, default=20)
 
+    from .conversation_command import add_parser as add_conversations
+
+    add_conversations(commands)
+
     importing = commands.add_parser("import", help="import memories from a JSON Lines file (docs/import-format.md)")
     importing.add_argument("file", type=Path)
     importing.add_argument("--dry-run", action="store_true", help="report what would happen; save nothing")
@@ -343,6 +347,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_app(arguments)
     if arguments.command == "did-it-help":
         return _did_it_help(arguments)
+    if arguments.command == "conversations":
+        from .conversation_command import run as run_conversations
+
+        return run_conversations(arguments)
     if arguments.command == "source":
         from .sources.command import run as run_source
 

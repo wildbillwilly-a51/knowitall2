@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from ..quotes import same_statement_text
-from ..store import BY_KEY, SYNCED_TABLES, Store, SyncedTable
+from ..store import BY_KEY, ERASED_REASON, SYNCED_TABLES, Store, SyncedTable
 from ..sync import (SERVER_WRITTEN_TABLES, SyncError, check_key, check_row, delete_row, parent_links, read_row, screen_row, stamp,
                     table_for, write_row, history_witness, valid_lineage)
 from . import HISTORY_TRIGGER, later
@@ -898,6 +898,10 @@ def tidy(store: Store, *, now: str) -> None:
         )
         connection.execute("DELETE FROM server_applied WHERE at < ?", (later(now, seconds=-30 * 86400),))
         connection.execute("DELETE FROM server_conflicts WHERE at < ?", (later(now, seconds=-90 * 86400),))
+        # The user deleted these with the chat they came from: no earlier version of them stays here either.
+        connection.execute("DELETE FROM server_conflicts WHERE tbl = 'records' AND key IN "
+                           "(SELECT id FROM records WHERE retired_reason = ?)", (ERASED_REASON,))
+        store.clear_erased()
         connection.execute("DELETE FROM server_join_codes WHERE used_at IS NULL AND expires_at < ?",
                            (later(now, seconds=-86400),))
         connection.execute("DELETE FROM server_leases WHERE until < ?", (now,))

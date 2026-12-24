@@ -580,6 +580,12 @@ SYNCED_TABLES: dict[str, SyncedTable] = {table.name: table for table in (
 )}
 
 
+# What stands where a memory's words were, after the user deleted a chat with what was learned from it.
+ERASED_TEXT = "(deleted at the user's request)"
+ERASED_REASON = "deleted at the user's request"
+_CLEARED = "erased.cleared"   # the memories whose words the journal has already lost, as each was erased
+
+
 class SecretRefused(ValueError):
     """Memory content that holds a secret: refused where it is written, as ``remember`` refuses it."""
 
@@ -1489,6 +1495,115 @@ class Store:
             (scrub(reason), now, record_id),
         )
         return cursor.rowcount == 1
+
+    def erase(self, record_ids: Sequence[str], *, now: str) -> list[str]:
+        """Take the words of these memories out of everything kept here, at the user's request to delete them.
+
+        Retiring leaves the text to be restored. This overwrites it, in the memory and in what was written about it
+        (its headline, questions, requests to agents, the journal), as ordinary changes, so a server and the other
+        computers overwrite theirs when they next sync. Backups keep what they hold until they age out.
+        """
+
+        connection, erased = self._connection, []
+        self.overwrite_when_freed()
+        with self.transaction():
+            for record_id in dict.fromkeys(record_ids):
+                changed = connection.execute(
+                    "UPDATE records SET text = ?, subjects = '[]', tags = '[]', content_hash = ?, status = 'retired', "
+                    "superseded_by = NULL, retired_reason = ?, source_session = NULL, updated_at = ? "
+                    "WHERE id = ? AND text IS NOT ?",
+                    (ERASED_TEXT, f"erased:{record_id}", ERASED_REASON, now, record_id, ERASED_TEXT)).rowcount
+                if not changed:
+                    continue
+                erased.append(record_id)
+                named = f'%"{record_id}"%'
+                connection.execute("UPDATE record_notes SET headline = ?, written_at = ? WHERE record_id = ?",
+                                   (ERASED_TEXT, now, record_id))
+                for row in connection.execute("SELECT id, options, status FROM questions WHERE record_ids LIKE ?",
+                                              (named,)).fetchall():
+                    options = [{"key": item["key"], "label": item["key"]} for item in json.loads(row["options"])]
+                    if row["status"] == "open":
+                        self.close_question(row["id"], answer="withdrawn", now=now)
+                    connection.execute("UPDATE questions SET prompt = ?, options = ?, answered_at = ? WHERE id = ?",
+                                       (ERASED_TEXT, json.dumps(options), now, row["id"]))
+                    connection.execute("UPDATE question_stages SET plain = NULL, labels = '{}', reason = NULL, "
+                                       "findings = '[]', updated_at = ? WHERE question_id = ?", (now, row["id"]))
+                    connection.execute("UPDATE agent_tasks SET prompt = ?, result = ?, status = 'done', "
+                                       "updated_at = ? WHERE question_id = ?",
+                                       (ERASED_TEXT, ERASED_TEXT, now, row["id"]))
+                # What was written of the system it was filed under may repeat it: both are made again from what is left.
+                connection.execute(
+                    "UPDATE systems SET summary = '', gaps = '[]', profiled = NULL, updated_at = ? WHERE id IN "
+                    "(SELECT system_id FROM record_notes WHERE record_id = ?) AND summary != ''", (now, record_id))
+                for row in connection.execute("SELECT id, asset FROM systems WHERE asset LIKE ?", (named,)).fetchall():
+                    connection.execute("UPDATE systems SET asset = ?, asset_from = NULL, updated_at = ? WHERE id = ?",
+                                       (_without(row["asset"], record_id), now, row["id"]))
+                connection.execute("DELETE FROM retired_into WHERE key = ? OR successor = ?", (record_id, record_id))
+                connection.execute("DELETE FROM meta WHERE key IN (?, ?)",
+                                   (f"learning.source.{record_id}", f"learning.source-review.{record_id}"))
+            self._blank_events(set(erased))
+            if erased:   # the search index lets go of the old words now, not at some later merge
+                connection.execute("INSERT INTO records_fts(records_fts) VALUES ('optimize')")
+        return erased
+
+    def clear_erased(self) -> None:
+        """What this computer's journal still says of memories another computer erased, once they arrive erased."""
+
+        now = {row[0]: row[1] for row in self._connection.execute(
+            "SELECT id, updated_at FROM records WHERE retired_reason = ?", (ERASED_REASON,))}
+        if not now:
+            return
+        try:
+            cleared = json.loads(self.get_meta(_CLEARED) or "{}")
+        except ValueError:
+            cleared = {}
+        if not isinstance(cleared, dict):
+            cleared = {}
+        fresh = {record_id for record_id, at in now.items() if cleared.get(record_id) != at}
+        if not fresh:
+            return
+        self._blank_events(fresh)
+        self._connection.executemany("DELETE FROM retired_into WHERE key = ? OR successor = ?",
+                                     [(record_id, record_id) for record_id in fresh])
+        self.set_meta(_CLEARED, json.dumps(now))
+
+    def _blank_events(self, record_ids: set[str]) -> None:
+        """One reading of the journal, however many memories."""
+
+        if not record_ids:
+            return
+        named = []
+        for seq, ids in self._connection.execute(
+                "SELECT seq, record_ids FROM events WHERE record_ids != '[]' AND summary IS NOT ?", (ERASED_TEXT,)):
+            try:
+                if not record_ids.isdisjoint(json.loads(ids)):
+                    named.append((ERASED_TEXT, seq))
+            except (ValueError, TypeError):
+                continue
+        self._connection.executemany("UPDATE events SET summary = ?, details = '{}' WHERE seq = ?", named)
+
+    def overwrite_when_freed(self) -> None:
+        """Freed space is overwritten from here on; it cannot be asked for within a transaction."""
+
+        if not self._connection.in_transaction:
+            self._connection.execute("PRAGMA secure_delete=ON")
+
+    def empty_log(self) -> None:
+        """Move the write-ahead log into the database, so replaced words do not stay in it; if another process is
+        reading, SQLite does it later."""
+
+        try:
+            self._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        except sqlite3.OperationalError:
+            pass
+
+    def forget_quotes(self, session: str) -> None:
+        """Take what the journal quotes of a chat out of it; what was learned from the chat keeps its own words."""
+
+        self._connection.execute(
+            "UPDATE events SET details = json_remove(details, '$.evidence', '$.quote', '$.subjects'), summary = CASE WHEN "
+            "outcome NOT IN ('saved', 'saved with a question', 'updated') THEN ? ELSE summary END WHERE kind = 'candidate' AND session = ?",
+            (ERASED_TEXT, session))
 
     def search(
         self, match: str, *, project_id: str | None, scope: str, limit: int, other_projects: bool = False,
@@ -2750,6 +2865,24 @@ _BROWSE_ORDERS = {
     "oldest": "r.created_at ASC, r.seq ASC",
     "ids": "r.seq",
 }
+
+
+def _without(asset: str, record_id: str) -> str:
+    """A system's Inventory record without the values that cite a memory; the others keep theirs."""
+
+    def cut(value: Any) -> Any:
+        cites = lambda item: isinstance(item, dict) and record_id in (item.get("cite") or [])  # noqa: E731
+        if isinstance(value, dict):
+            return {key: cut(item) for key, item in value.items() if not cites(item)}
+        if isinstance(value, list):
+            return [cut(item) for item in value if not cites(item)]
+        return value
+
+    try:
+        left = json.dumps(cut(json.loads(asset)), ensure_ascii=False)
+    except ValueError:
+        return ""
+    return "" if f'"{record_id}"' in left else left
 
 
 def _observation_dict(row: sqlite3.Row) -> dict[str, Any]:

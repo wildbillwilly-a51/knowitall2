@@ -58,6 +58,9 @@ agents you choose. Afterwards:
   connect to [a server you run](server.md), it keeps a shared copy. Connected
   computers also send dashboard reports with their hostnames, operating
   systems, health and problem messages, and recent activity.
+- **Conversation history is off until you turn it on.** It stays on this
+  computer, in `.knowitall2/history`. What an agent looks up in it becomes
+  part of that agent's chat, and so reaches its provider.
 - **Searchable copies of memories** are created inside eligible Git projects
   by default. See [project knowledge files](#project-knowledge-files) for
   what those files contain and how to disable them.
