@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..files import write_text_atomic
+from ..files import read_bytes, write_text_over
 from .base import AgentError, Check
 
 BEGIN = "<!-- BEGIN knowitall2 (managed by KnowItAll2 setup; removed by `knowitall2 uninstall`) -->"
@@ -140,10 +140,10 @@ def check(display_name: str, path: Path, fix: str) -> Check:
 
 
 def _read(path: Path) -> str:
-    if not path.exists():
-        return ""
     try:
-        return path.read_bytes().decode("utf-8")
+        return read_bytes(path).decode("utf-8")
+    except FileNotFoundError:
+        return ""
     except (OSError, UnicodeDecodeError) as exc:
         raise AgentError(f"cannot read {path}: {exc}") from exc
 
@@ -159,9 +159,8 @@ def _replace_if_unchanged(path: Path, original: str, text: str | None) -> bool:
         return False
     if text is None:
         path.unlink()
-    else:
-        write_text_atomic(path, text)
-    return True
+        return True
+    return write_text_over(path, original, text)
 
 
 def _span(text: str, path: Path) -> tuple[int, int] | None:

@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from ..files import is_file, read_text
 from ..paths import data_home
 from . import instructions
 from .base import (
@@ -257,7 +258,7 @@ class ClaudeCodeAdapter(AgentAdapter):
                     "launcher is missing" if any(_registered_the_earlier_way(hook) for hook in found[event]) else
                     f"the {what} hook is installed with different options than this installation")
                 return Check(name, False, detail, f"Run: {self.setup_command()}")
-        if not launcher.is_file() or not launcher_matches(launcher.read_text(encoding="utf-8"), launch, "claude-code"):
+        if not is_file(launcher) or not launcher_matches(read_text(launcher), launch, "claude-code"):
             return Check(name, False, f"the hook launcher is missing or outdated: {launcher}",
                          f"Run: {self.setup_command()}")
         return Check(name, True, f"installed in {self.settings_path}")

@@ -554,7 +554,7 @@ def _engines_view(settings, *, today: datetime, now: datetime) -> list[dict[str,
     routed by source), which one also does the tidying and filing, its model, a pause, and what it did today and
     in the last 7 days, from the call ledger."""
 
-    from ..learning import availability, ledger
+    from ..learning import availability, cover, ledger
     from ..learning.engines import CLAUDE, CODEX
 
     windows = {"today": today, "week": now - timedelta(days=7)}
@@ -569,7 +569,7 @@ def _engines_view(settings, *, today: datetime, now: datetime) -> list[dict[str,
         if settings.route_by_source:
             learns = "own"            # chats with its own agent
         else:
-            learns = "all" if primary else "backup"
+            learns = "all" if primary else "none"
         if name == CODEX:
             model, effort = (settings.model if primary and not settings.route_by_source else settings.codex_model), \
                 settings.codex_effort
@@ -584,6 +584,8 @@ def _engines_view(settings, *, today: datetime, now: datetime) -> list[dict[str,
             "key": name, "name": _ENGINE_NAMES[name], "found": engine_path(name) is not None, "primary": primary,
             "learns": learns, "model": model or "", "effort": effort or "",
             "paused_until": paused.get("retry_at") if paused else None,
+            # Its chats that wait for it, and whether the user let the other engine learn them until it is back.
+            "waiting": cover.waiting(name), "covered": cover.covered(name),
             "today": counts.get("today", empty), "week": counts.get("week", empty),
         })
     return rows
@@ -657,7 +659,7 @@ def learning_settings(query, body, match) -> dict[str, Any]:
     from ..learning.command import BACKENDS, configure_learning
     from ..learning.state import save_settings
 
-    settings = load_settings()
+    settings = load_settings(to_change=True)
     before = asdict(settings)
     for name, low, high in (("max_calls_per_run", 1, 50), ("max_calls_per_day", 1, 500), ("settle_minutes", 15, 480),
                             ("maintenance_calls_per_day", 0, MAINTENANCE_CALLS_MOST)):
@@ -716,6 +718,20 @@ def _maintenance_view(settings, now: datetime) -> dict[str, Any] | None:
     if not settings.enabled or not settings.maintenance_calls_per_day:
         return None
     return {"calls_per_day": settings.maintenance_calls_per_day, "status": learning_health.maintenance_status(now)}
+
+
+def learning_waiting(query, body, match) -> dict[str, Any]:
+    """The user's answer in the app: whether the other engine learns a paused engine's waiting chats."""
+
+    from ..hooks import answer_waiting
+    from ..learning import cover
+
+    engine, answer = body.get("engine"), body.get("answer")
+    if engine not in cover.NAMES or answer not in cover.ANSWERS:
+        raise MemoryInputError("Choose Claude Code or Codex, and catch_up or wait.")
+    message = answer_waiting(engine, answer, by=APP_AGENT)
+    _waiting_count.stale()
+    return {"message": message}
 
 
 def learning_run(query, body, match) -> dict[str, Any]:
@@ -1579,6 +1595,7 @@ ROUTES: list[tuple[str, str, Any]] = [
     ("GET", r"/api/learning", learning),
     ("POST", r"/api/learning/settings", learning_settings),
     ("POST", r"/api/learning/run", learning_run),
+    ("POST", r"/api/learning/waiting", learning_waiting),
     ("GET", r"/api/conversations", conversations_status),
     ("POST", r"/api/conversations/settings", conversations_settings),
     ("POST", r"/api/conversations/(?P<what>list|sources|plan)", conversations_read),

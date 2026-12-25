@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, journal
-from .files import write_text_atomic
+from .files import read_text, write_text_atomic
 from .paths import HOME_ENVIRONMENT_VARIABLE, data_home
 
 LAUNCHER = "update.py"
@@ -121,7 +121,7 @@ def cut_short() -> dict[str, Any] | None:
     back to ``to``; ``whole``: all files of ``to`` had gone in), or None."""
 
     try:
-        found = json.loads((data_home() / UPDATE_MARK).read_text(encoding="utf-8"))
+        found = json.loads(read_text(data_home() / UPDATE_MARK))
         ends = {name: str(found[name]) for name in ("from", "to")}
     except (OSError, ValueError, TypeError, KeyError):
         return None
@@ -175,7 +175,7 @@ def write_launcher() -> bool:
     text = render_launcher()
     path = launcher_path()
     try:
-        if path.read_text(encoding="utf-8") == text:
+        if read_text(path) == text:
             return False
     except OSError:
         pass
@@ -569,7 +569,7 @@ def finish(*, previous: str, unchanged: bool, codex_running=None) -> int:
 
 def seen_version() -> str | None:
     try:
-        return (data_home() / VERSION_FILE).read_text(encoding="utf-8").strip() or None
+        return read_text(data_home() / VERSION_FILE).strip() or None
     except OSError:
         return None
 

@@ -734,12 +734,19 @@ _FROM = "FROM records r LEFT JOIN projects p ON p.id = r.project_id"
 
 
 _WAL_ATTEMPTS = 10
+_CREATE_ATTEMPTS = 10
 
 
 def _busy(exc: sqlite3.Error) -> bool:
     """Whether SQLite gave up because another connection held the lock it needed."""
 
     return getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_BUSY
+
+
+def _schema_moved(exc: sqlite3.Error) -> bool:
+    """Whether SQLite gave up because other connections kept changing the tables while it read them."""
+
+    return getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_SCHEMA
 
 
 class StoreError(RuntimeError):
@@ -1104,8 +1111,7 @@ class Store:
             self._connection.execute("PRAGMA foreign_keys = ON")
             if file_backed:
                 self._use_wal()
-            self._connection.executescript(_SCHEMA + _KNOWN_TRIGGERS)
-            self._ensure_local_sync()
+            self._create_tables()
             row = self._connection.execute(read_version).fetchone()
             if row is None:
                 # Several processes may create a new database together; the first to write the version wins.
@@ -1126,6 +1132,25 @@ class Store:
         elif int(row["value"]) < SCHEMA_VERSION:
             self._migrate()
         self._ensure_change_triggers()
+
+    def _create_tables(self) -> None:
+        """Create whatever tables and triggers the database lacks.
+
+        SQLite re-reads the schema when another connection changes it, but only
+        so many times for one statement; when several processes create a new
+        database together, one of them can run out. Every step here looks at
+        what is already there, so starting over is safe.
+        """
+
+        for attempt in range(1, _CREATE_ATTEMPTS + 1):
+            try:
+                self._connection.executescript(_SCHEMA + _KNOWN_TRIGGERS)
+                self._ensure_local_sync()
+                return
+            except sqlite3.OperationalError as exc:
+                if not _schema_moved(exc) or attempt == _CREATE_ATTEMPTS:
+                    raise
+            time.sleep(0.05 * attempt)
 
     def _ensure_local_sync(self) -> None:
         """Give a store this computer's current sync bookkeeping: the columns its tables gained, and its triggers

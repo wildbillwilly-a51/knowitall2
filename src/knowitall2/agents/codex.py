@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any
 
-from ..files import short_path as _short_path
+from ..files import is_file, read_bytes, read_text, short_path as _short_path, write_text_over
 from ..paths import data_home
 from . import instructions
 from .base import (
@@ -210,8 +210,7 @@ class CodexAdapter(AgentAdapter):
             if plan is None:
                 return None
             # Codex may have saved its settings meanwhile; then start again from what it wrote.
-            if self._read_config() == text:
-                write_text_atomic(self.config_path, plan[0])
+            if self._read_config() == text and write_text_over(self.config_path, text, plan[0]):
                 return plan[1]
         raise AgentError(f"{self.config_path} kept changing while setup ran; close Codex and run setup again.")
 
@@ -366,7 +365,7 @@ class CodexAdapter(AgentAdapter):
                 detail = f"the {what} hook is not installed" if not found[event] else (
                     f"the {what} hook is installed with different options than this installation")
                 return Check(name, False, detail, f"Run: {self.setup_command()}")
-        if not launcher.is_file() or not launcher_matches(launcher.read_text(encoding="utf-8"), launch, "codex"):
+        if not is_file(launcher) or not launcher_matches(read_text(launcher), launch, "codex"):
             return Check(name, False, f"the hook launcher is missing or outdated: {launcher}", f"Run: {self.setup_command()}")
         untrusted = [_EVENT_WORDS[event] for event in HOOK_EVENTS if not self._hook_trusted(event)]
         if not untrusted:
@@ -402,10 +401,10 @@ class CodexAdapter(AgentAdapter):
         return False
 
     def _read_config(self) -> str:
-        if not self.config_path.exists():
-            return ""
         try:
-            return self.config_path.read_bytes().decode("utf-8")
+            return read_bytes(self.config_path).decode("utf-8")
+        except FileNotFoundError:
+            return ""
         except (OSError, UnicodeDecodeError) as exc:
             raise AgentError(f"cannot read {self.config_path}: {exc}") from exc
 

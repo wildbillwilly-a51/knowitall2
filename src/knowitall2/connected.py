@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from . import journal, sync
-from .files import read_text, write_text_atomic
+from .files import is_file, read_text, write_text_atomic
 from .learning.state import LockBusy, RunLock
 from .paths import data_home, database_path
 from .remote import HistoryChanged, HistoryLost, RemoteClient, RemoteError
@@ -92,7 +92,7 @@ def folder() -> Path:
 
 
 def is_connected() -> bool:
-    return (folder() / "connection.json").is_file()
+    return is_file(folder() / "connection.json")
 
 
 def _agent_file(agent: str) -> str:

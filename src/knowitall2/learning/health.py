@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from ..files import read_text, write_text_atomic
+from ..files import is_file, read_text, write_text_atomic
 from ..paths import data_home
 from . import moments
 from .state import LearnerSettings, RunLock
@@ -212,6 +212,17 @@ def _maintenance_notice(now: datetime) -> tuple[Notice | None, datetime | None]:
     if observed is None or observed > now:
         return None, None
     ready = _ready_label(saved.get("ready"))
+    if now - observed >= STALE_MAINTENANCE or saved.get("issue") == "blocked":
+        from . import cover
+        from .state import load_settings
+
+        if out := cover.main_engine_out(load_settings(), now=now):
+            if not out["late"]:
+                return None, None   # it waits for the main engine, as intended
+            since = out["since"].isoformat()
+            return Notice("maintenance", "engine:" + since, since,
+                          f"KnowItAll2 has not tidied up its memories since {since[:10]}, because {out['name']}, its "
+                          f"main engine, cannot run. {cover.main_engine_help(out)}"), None
     if now - observed >= STALE_MAINTENANCE:
         try:
             last_start = _time(read_text(moments.learner_dir() / "last-start").strip())
@@ -274,7 +285,7 @@ def unseen(settings: LearnerSettings, chat: str, *, now: datetime | None = None)
     if settings.enabled and settings.maintenance_calls_per_day:
         checks.append(("maintenance", *_maintenance_notice(now)))
         checks.append(("publication", *_publication_notice(now)))
-    if (data_home() / "server" / "connection.json").is_file():
+    if is_file(data_home() / "server" / "connection.json"):
         checks.append(("sync", *_sync_notice(now)))
     if not checks:
         return []

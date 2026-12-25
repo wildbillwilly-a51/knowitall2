@@ -22,7 +22,7 @@ import urllib.request
 from pathlib import Path
 
 from .. import __version__, journal
-from ..files import write_text_atomic
+from ..files import read_text, write_text_atomic
 from ..paths import data_home
 from ..remote import direct_opener
 from .server import KEY_HEADER, AppServer
@@ -187,7 +187,7 @@ def running_instance() -> dict | None:
     """The app server that is already running for this user, if it answers, with its version."""
 
     try:
-        details = json.loads(instance_path().read_text(encoding="utf-8"))
+        details = json.loads(read_text(instance_path()))
         port, key = int(details["port"]), str(details["key"])
     except (OSError, ValueError, KeyError, TypeError):
         return None
@@ -210,7 +210,7 @@ def _window_url(port: int, key: str) -> str:
 
 def _forget_instance(port: int) -> None:
     try:
-        if json.loads(instance_path().read_text(encoding="utf-8")).get("port") == port:
+        if json.loads(read_text(instance_path())).get("port") == port:
             instance_path().unlink()
     except (OSError, ValueError):
         pass

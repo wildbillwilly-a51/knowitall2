@@ -18,7 +18,7 @@ from knowitall2.cli import main
 from knowitall2.corrections import Correction, Edit, correction_version
 from knowitall2.mcp_server import McpServer
 from knowitall2.memory import Memory, MemoryInputError, keywords
-from knowitall2.store import APPLYING_KEY, Store
+from knowitall2.store import APPLYING_KEY, Store, StoreError
 
 
 class ReviewTestCase(unittest.TestCase):
@@ -834,6 +834,33 @@ class StoreSafetyTests(unittest.TestCase):
                 child.stdout.close()
         self.assertEqual(processes * rounds, len(results))
         self.assertEqual([], [result for result in results if result != "ok"])
+
+    def test_creating_the_tables_starts_over_when_other_processes_keep_changing_them(self) -> None:
+        def moved() -> sqlite3.OperationalError:
+            error = sqlite3.OperationalError("database schema has changed")
+            error.sqlite_errorcode = sqlite3.SQLITE_SCHEMA
+            return error
+
+        class Crowded(sqlite3.Connection):
+            failures = 2
+
+            def executescript(self, script):
+                if self.failures:
+                    self.failures -= 1
+                    raise moved()
+                return super().executescript(script)
+
+        connect = sqlite3.connect
+        with mock.patch("knowitall2.store.time.sleep") as slept, \
+                mock.patch("knowitall2.store.sqlite3.connect",
+                           lambda *args, **options: connect(*args, factory=Crowded, **options)):
+            store = Store.open(self.folder / "crowded.db")
+            self.addCleanup(store.close)
+            self.assertEqual(2, slept.call_count)
+            self.assertIsNotNone(store.get_meta("schema_version"))
+            Crowded.failures = 1000
+            with self.assertRaisesRegex(StoreError, "database schema has changed"):
+                Store.open(self.folder / "never.db")
 
 
 class CheckedReportTests(ReviewTestCase):

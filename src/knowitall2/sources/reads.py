@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from ..files import read_text, write_text_atomic
 from .http import SourceError
 
 LOG_FILE = "reads.jsonl"
@@ -39,16 +40,9 @@ def _lock() -> Any:
     return _FileLock(LOCK_NAME, wait=2.0)
 
 
-def _write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(text, encoding="utf-8")
-    temporary.replace(path)
-
-
 def _lines() -> list[dict[str, Any]]:
     try:
-        text = (_folder() / LOG_FILE).read_text(encoding="utf-8")
+        text = read_text(_folder() / LOG_FILE)
     except FileNotFoundError:
         return []   # no read yet; any other failure is raised, so the log is never written over as if empty
     found = []
@@ -78,7 +72,8 @@ def record(entry: dict[str, Any]) -> None:
             raise OSError("the read log is busy")
         entries = [found for found in _lines() if str(found.get("at") or "") >= oldest] + [kept]
         entries = entries[-KEEP_LINES:]
-        _write(_folder() / LOG_FILE, "".join(json.dumps(found, ensure_ascii=False) + "\n" for found in entries))
+        write_text_atomic(_folder() / LOG_FILE,
+                          "".join(json.dumps(found, ensure_ascii=False) + "\n" for found in entries))
 
 
 def recent(link_id: str | None = None, *, limit: int = 10, skip: int = 0) -> list[dict[str, Any]]:
@@ -109,7 +104,7 @@ def admit(link_id: str, *, per_minute: int, per_hour: int, now: float | None = N
         if not lock.held:
             raise SourceError("The read budget is busy; ask again in a moment.")
         try:
-            found = json.loads(path.read_text(encoding="utf-8"))
+            found = json.loads(read_text(path))
         except FileNotFoundError:
             found = {}
         except (OSError, ValueError):
@@ -126,4 +121,4 @@ def admit(link_id: str, *, per_minute: int, per_hour: int, now: float | None = N
         found = {key: [stamp for stamp in value if isinstance(stamp, (int, float)) and now - stamp < 3600]
                  for key, value in found.items() if isinstance(value, list)}
         found[link_id] = times
-        _write(path, json.dumps(found))
+        write_text_atomic(path, json.dumps(found))

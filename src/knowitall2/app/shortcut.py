@@ -30,7 +30,7 @@ import sys
 from pathlib import Path
 
 from ..agents.base import cli_command, server_launch
-from ..files import write_text_atomic
+from ..files import read_text, write_text_atomic
 from ..paths import HOME_ENVIRONMENT_VARIABLE, data_home, in_package_storage
 
 LAUNCHER = "knowitall2-app.pyw"
@@ -185,7 +185,7 @@ def remove() -> list[str]:
 
 def load_state() -> dict[str, str]:
     try:
-        data = json.loads((data_home() / STATE_FILE).read_text(encoding="utf-8"))
+        data = json.loads(read_text(data_home() / STATE_FILE))
     except (OSError, ValueError):
         return {}
     return {key: value for key, value in data.items() if key in PLACES and isinstance(value, str)} if isinstance(
@@ -224,7 +224,7 @@ def _refresh_launcher(*, always: bool = False) -> list[str]:
     launcher = launcher_path()
     text = render_launcher()
     try:
-        current = launcher.read_text(encoding="utf-8")
+        current = read_text(launcher)
     except OSError:
         current = None
     if current == text and not always:

@@ -138,13 +138,18 @@ def _learning_backlog_check() -> Check:
     if not settings.enabled:
         return Check(name, True, "learning is off")
     now = time.time()
-    found = LearnerState().backlog(quiet_before=now - settings.settle_minutes * 60)
+    from .learning import cover
+
+    found = LearnerState().backlog(quiet_before=now - settings.settle_minutes * 60,
+                                   engine_waits=lambda agent: cover.waits_for(agent, settings))
     count, oldest, set_aside, held = found["waiting"], found["oldest"], found["set_aside"], found["held"]
     unreadable = found.get("unreadable", 0)
     parts = []
     if count and oldest is not None:
         since = datetime.fromtimestamp(oldest, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         parts.append(f"{count} chat(s) wait for learning; the longest-waiting has been quiet since {since}")
+    if found["engine_wait"]:
+        parts.append(f"{found['engine_wait']} chat(s) wait until the agent that did the work is back")
     if set_aside:
         parts.append(f"{set_aside} chat(s) were set aside without being learned after waiting {SET_ASIDE_DAYS} days")
     if held:
@@ -194,6 +199,11 @@ def _maintenance_check() -> Check:
     path = database_path()
     if not path.exists():
         return Check(name, True, "nothing to tidy up yet")
+    from .learning import cover
+
+    if out := cover.main_engine_out(settings):
+        detail = f"waits for {out['name']}, the main engine, out since {out['since']:%Y-%m-%d %H:%M} UTC"
+        return Check(name, False, detail, cover.main_engine_help(out)) if out["late"] else Check(name, True, detail)
     try:
         found = inspect_maintenance(path)
     except StoreError as exc:

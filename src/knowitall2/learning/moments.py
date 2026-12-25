@@ -248,7 +248,7 @@ def newest_session_log(cwd: str | os.PathLike[str], agent: str | None, *, within
 
 def _found_logs() -> dict[str, Any]:
     try:
-        found = json.loads((learner_dir() / FOUND_LOGS_FILE).read_text(encoding="utf-8"))
+        found = json.loads(read_text(learner_dir() / FOUND_LOGS_FILE))
     except (OSError, ValueError):
         return {}
     return found if isinstance(found, dict) else {}
@@ -507,6 +507,9 @@ def describe(entry: dict[str, Any], *, here: bool = True) -> str:
         used = f"today's limit of {limit} learning calls is used up" if limit else "today's learning limit is used up"
         return (f"KnowItAll2 has not learned from {what} yet: {used}. "
                 "To learn it now, open KnowItAll2, then Learning, then Learn anyway.")
+    if status == "waiting":
+        return (f"KnowItAll2 will learn from {what} later: {entry.get('problem') or 'its agent cannot run now'}. "
+                "Nothing is lost.")
     if status == "stopped":
         return f"KnowItAll2 could not learn from {what}: {entry.get('problem') or 'the model was not available'}. It will try again later."
     if status == "off":

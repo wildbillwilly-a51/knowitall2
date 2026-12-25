@@ -254,7 +254,8 @@ def stop(stdin_text: str, *, agent: str = "claude-code", start_learner: Callable
         if moments.request(transcript=transcript, session_id=_text(payload, "session_id"), agent=agent,
                            cwd=_text(payload, "cwd"), reason="commit", detail=detail):
             (start_learner or maybe_start_learner)(requests=True)
-            messages.append(moments.started_message("commit", detail))
+            if not _waits_for_engine(agent):   # else the news says, once, that this chat waits
+                messages.append(moments.started_message("commit", detail))
     if not shows_hook_messages(payload, agent, transcript=transcript):
         return ""  # the news waits for the user's next message (prompt_submit)
     news = _news_message(payload, agent, transcript=transcript)
@@ -289,7 +290,7 @@ def prompt_submit(stdin_text: str, *, agent: str = "claude-code") -> str:
         news: list[tuple[str, str]] = []
         now = moments.read_now()
         cwd = _text(payload, "cwd")
-        if now and now.get("folder") and cwd and _same_place(str(now["folder"]), cwd) and moments.first_mention(
+        if now and now.get("folder") and cwd and not _waits_for_engine(agent) and _same_place(str(now["folder"]), cwd) and moments.first_mention(
                 f"now-{now.get('since')}", transcript=transcript, session_id=_text(payload, "session_id")):
             news.append((STARTED, moments.started_message(str(now.get("reason") or "asked"),
                                                           str(now.get("detail") or ""))))
@@ -299,12 +300,65 @@ def prompt_submit(stdin_text: str, *, agent: str = "claude-code") -> str:
             blocks.append(RELAY + "\n\n" + "\n\n".join(relay))
     if health := _health_context(payload, agent, transcript=transcript):
         blocks.append(health)
+    if question := _waiting_question(payload, agent, transcript):
+        blocks.append(question)
     output: dict[str, Any] = {}
     if notice:
         output["systemMessage"] = "\n\n".join(notice)
     if blocks:
         output["hookSpecificOutput"] = {"hookEventName": "UserPromptSubmit", "additionalContext": "\n\n".join(blocks)}
     return json.dumps(output) if output else ""
+
+
+def _waiting_question(payload: dict[str, Any], agent: str, transcript: str | None) -> str:
+    """Whether this agent's engine should learn the other agent's waiting chats: for the user, through the agent
+    (``learning.cover``). Only in a chat a person has; a run a program started has nobody to ask."""
+
+    try:
+        from .learning import cover
+
+        if not cover.paused_engines() or not transcript or not load_settings().enabled:
+            return ""
+        from . import chats
+        from .learning.transcripts import session_folder
+
+        if session_folder(Path(transcript), interactive_only=True) is None:
+            return ""
+        return cover.offer(agent, chats.chat_key(_text(payload, "session_id"), transcript))
+    except Exception as exc:
+        journal.problem(f"message hook ({agent})", f"the question about waiting chats could not be added: {exc}")
+        return ""
+
+
+def _waits_for_engine(agent: str | None) -> str | None:
+    """The engine this agent's chats wait for now, so nothing promises that one is being learned."""
+
+    from .learning import cover
+
+    return cover.waits_for(agent, load_settings())
+
+
+def answer_waiting(engine: str | None, said: str, *, by: str,
+                   start_learner: Callable[..., object] | None = None) -> str:
+    """Keep the user's answer about ``engine``'s waiting chats and, for a yes, start on them; what to tell them."""
+
+    from .learning import cover
+
+    if not load_settings().enabled:
+        return "Learning is turned off in KnowItAll2, so no chats are waiting to be learned."
+    stand_in = cover.other(engine)
+    if said == "catch_up" and stand_in:
+        name = cover.NAMES[stand_in]
+        if not cover.installed(stand_in):
+            return f"{name} is not installed on this computer, so it cannot learn them. The chats wait."
+        if cover.pause(stand_in) is not None:
+            return f"{name} cannot run now either, so it cannot learn them. The chats wait."
+    text = cover.answer(engine, said, by=by)
+    if said == "catch_up" and text != cover.NOT_SAVED and cover.covered(engine):
+        started = (start_learner or maybe_start_learner)(force=True)
+        text += (" It starts now" if started else " It starts with the next learning run") + \
+            ", in the background, within the usual daily limit."
+    return text
 
 
 def _start_chat(payload: dict[str, Any], agent: str, *, since: str, project_id: str | None, briefing: str) -> None:
@@ -591,6 +645,12 @@ def request_now(*, cwd: str | os.PathLike[str], agent: str | None, reason: str,
                 "been idle for a while. Save anything important now with remember.")
     moments.request(transcript=str(log), session_id=None, agent=agent or "", cwd=str(cwd), reason=reason)
     (start_learner or maybe_start_learner)(requests=True)
+    if engine := _waits_for_engine(agent):
+        from .learning import cover
+
+        cover.already_told(engine)   # told here, so not again as news
+        return (f"KnowItAll2 will learn from this session later: {cover.problem(engine)}. Nothing is lost by waiting. "
+                "Tell the user in one short line, and save anything needed sooner with remember.")
     return ("KnowItAll2 is learning from this session now, in the background. Tell the user in one short line; "
             "what it learns will be shown to them when this turn ends and in the KnowItAll2 app.")
 

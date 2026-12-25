@@ -153,8 +153,10 @@ def read(since: datetime | None = None, *, folder: Path | None = None) -> list[d
     """Every readable event (``since`` a moment), oldest first; damaged lines are skipped."""
 
     file = (folder / "backend-attempts.jsonl") if folder is not None else path()
+    from ..files import read_text
+
     try:
-        text = file.read_text(encoding="utf-8", errors="replace")
+        text = read_text(file, errors="replace")
     except OSError:
         return []
     events = []
@@ -217,9 +219,9 @@ def _prune(file: Path) -> None:
     cutoff = datetime.now(timezone.utc) - timedelta(days=KEPT_DAYS)
     if oldest is not None and oldest >= cutoff - timedelta(days=1):
         return
-    from ..files import write_text_atomic
+    from ..files import read_text, write_text_atomic
 
-    lines = file.read_text(encoding="utf-8", errors="replace").splitlines()
+    lines = read_text(file, errors="replace").splitlines()
     parsed = []
     for line in lines:
         try:

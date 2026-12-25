@@ -11,9 +11,9 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Collection, Iterator
+from typing import Any, Callable, Collection, Iterator
 
-from ..files import read_text, write_text_atomic
+from ..files import changing, read_text, write_text_atomic
 from ..paths import data_home
 
 if sys.platform == "win32":
@@ -76,7 +76,7 @@ class LearnerSettings:
     project_calls_per_day: int = 3
     # Learning on the engine that did the work (``engines``; plan step 2, 2026-11-13), on by default: no engine may
     # be a requirement, and each learns in its own right (the user, 2026-11-15). ``backend``/``model`` stay the primary
-    # engine (upkeep, documents, finding out); either engine takes over when the other cannot run.
+    # engine (upkeep, documents, finding out). While an engine cannot run its chats wait (``engines``, ``cover``).
     route_by_source: bool = True
     claude_model: str = CLAUDE_MODEL
     codex_model: str = "gpt-6.1-sol"
@@ -126,10 +126,20 @@ def config_path() -> Path:
     return data_home() / "config.json"
 
 
-def load_settings() -> LearnerSettings:
+def load_settings(*, to_change: bool = False) -> LearnerSettings:
+    """The user's learning choices; the defaults when none were saved or they cannot be read now.
+
+    ``to_change``: for a caller that saves them again. Settings that exist but cannot be read are then an
+    ``OSError``, never the defaults, which would be written over the user's choices.
+    """
+
     try:
         data = json.loads(read_text(config_path()))
-    except (OSError, ValueError):
+    except (FileNotFoundError, ValueError):
+        return LearnerSettings()
+    except OSError:
+        if to_change:
+            raise
         return LearnerSettings()
     learning = data.get("learning") if isinstance(data, dict) else None
     if not isinstance(learning, dict):
@@ -161,15 +171,19 @@ def load_settings() -> LearnerSettings:
 
 
 def save_settings(settings: LearnerSettings) -> None:
+    """Save the learning section; ``OSError`` when the file is there but cannot be read, since the other choices
+    in it (conversation history, knowledge files) would be lost."""
+
     path = config_path()
-    try:
-        data = json.loads(read_text(path))
-    except (OSError, ValueError):
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
-    data["learning"] = asdict(settings)
-    write_text_atomic(path, json.dumps(data, indent=2) + "\n")
+    with changing(path):
+        try:
+            data = json.loads(read_text(path))
+        except (FileNotFoundError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data["learning"] = asdict(settings)
+        write_text_atomic(path, json.dumps(data, indent=2) + "\n")
 
 
 # When learning first saw a log (an entry made since 0.12.10). Set-aside uses it to tell a chat learning knew and
@@ -186,9 +200,41 @@ def source_held(entry: dict[str, Any]) -> bool:
     return bool(entry.get("history_hold") or entry.get("identity_conflicts"))
 
 
+# In a log's entry: when the last sweep found its chat waiting for its agent's engine (a POSIX time; gone once one
+# found it otherwise), and the seconds between such sweeps, which are no delay of learning's own.
+ENGINE_WAIT_SEEN, ENGINE_WAIT_TOTAL = "engine_wait_seen", "engine_wait_total"
+
+
 def final_waiting_since(entry: dict[str, Any], quiet_since: float) -> float:
     observed = entry.get(FINAL_WAITING_SINCE)
     return min(observed, quiet_since) if type(observed) in (int, float) and observed > 0 else quiet_since
+
+
+def _without_engine_wait(entry: dict[str, Any], since: float) -> float:
+    """``since``, moved on by the time the chat's engine was out, for what is said about learning's delay."""
+
+    total = entry.get(ENGINE_WAIT_TOTAL)
+    return min(since + total, time.time()) if type(total) in (int, float) and total > 0 else since
+
+
+def _count_engine_wait(entry: dict[str, Any], *, out: bool, quiet_since: float) -> bool:
+    """Note what a sweep found: the chat's engine ``out`` or not. Whether ``entry`` changed.
+
+    A chat written in again waits anew from there, unless it already waited for its final pass, so only the time
+    its engine was out after that counts."""
+
+    seen = entry.pop(ENGINE_WAIT_SEEN, None)
+    if type(seen) not in (int, float):
+        seen = None
+    if seen is not None and seen < quiet_since and FINAL_WAITING_SINCE not in entry:
+        entry.pop(ENGINE_WAIT_TOTAL, None)
+        seen = quiet_since
+    if out:
+        now = time.time()
+        if seen is not None and seen < now:
+            entry[ENGINE_WAIT_TOTAL] = entry.get(ENGINE_WAIT_TOTAL, 0) + now - seen
+        entry[ENGINE_WAIT_SEEN] = now
+    return out or seen is not None
 
 
 class LearnerState:
@@ -196,10 +242,13 @@ class LearnerState:
 
     def __init__(self, path: Path | None = None) -> None:
         self.path = path if path is not None else data_home() / "learner" / "state.json"
+        self._unread: OSError | None = None
         try:
             data = json.loads(read_text(self.path))
-        except (OSError, ValueError):
+        except (FileNotFoundError, ValueError):
             data = {}
+        except OSError as exc:
+            data, self._unread = {}, exc
         self.logs: dict[str, dict[str, Any]] = data.get("logs", {}) if isinstance(data, dict) else {}
         self.calls: list[dict[str, Any]] = data.get("calls", []) if isinstance(data, dict) else []
         self.fingerprints: list[str] = data.get("fingerprints", []) if isinstance(data, dict) else []
@@ -313,7 +362,8 @@ class LearnerState:
                 entries.setdefault(key, self.logs[name])
         return entries
 
-    def backlog(self, *, quiet_before: float, remember_waiting: bool = False) -> dict[str, Any]:
+    def backlog(self, *, quiet_before: float, remember_waiting: bool = False,
+                engine_waits: Callable[[str], Any] | None = None) -> dict[str, Any]:
         """The user's chats not yet learned: ``waiting`` (quiet since before ``quiet_before``, a POSIX time), when
         the longest-waiting of them went quiet (``oldest``), ``set_aside``, those the learner set aside unlearned,
         and ``held``, transcripts held for a history repair (learning waits for the repair, not for budget).
@@ -325,12 +375,16 @@ class LearnerState:
         Runs other programs started (Codex ``exec``, headless Claude Code) are not the user's chats. Logs held for a
         checkpoint conflict are reported by doctor's progress check. A sweep holding the learner lock may
         remember eligibility so reopening a chat does not reset the age of unfinished final work.
+
+        ``engine_waits`` tells whether an agent's chats wait for its engine: those are counted apart
+        (``engine_wait``), since waiting for it is as intended and no reason to warn.
         """
         from . import codex_store
         from .catchup import is_skipped
         from .learner import SET_ASIDE_AT
         from .transcripts import session_activity, session_folder
-        waiting, oldest, set_aside, held, unreadable = 0, None, 0, 0, 0
+        waiting, oldest, set_aside, held, unreadable, engine_wait = 0, None, 0, 0, 0, 0
+        agents: dict[str, bool] = {}
         resumed_oldest = None
         changed = False
         decodable = None
@@ -362,6 +416,18 @@ class LearnerState:
                 if remember_waiting and entry.pop(FINAL_WAITING_SINCE, None) is not None:
                     changed = True
                 continue
+            if engine_waits is not None:
+                agent = "codex" if path.name.startswith("rollout-") else "claude-code"
+                if agent not in agents:
+                    agents[agent] = bool(engine_waits(agent))
+                if agents[agent]:
+                    if status.st_mtime < quiet_before and interactive():
+                        engine_wait += 1
+                        if remember_waiting:
+                            changed = _count_engine_wait(entry, out=True, quiet_since=status.st_mtime) or changed
+                    continue
+                if remember_waiting:
+                    changed = _count_engine_wait(entry, out=False, quiet_since=status.st_mtime) or changed
             if status.st_mtime >= quiet_before:
                 quiet_since = status.st_mtime
             else:
@@ -369,7 +435,8 @@ class LearnerState:
             if quiet_since >= quiet_before:
                 age_from = final_waiting_since(entry, quiet_since)
                 if age_from < quiet_since:
-                    resumed_oldest = age_from if resumed_oldest is None else min(resumed_oldest, age_from)
+                    counted = _without_engine_wait(entry, age_from)
+                    resumed_oldest = counted if resumed_oldest is None else min(resumed_oldest, counted)
                 continue
             if status.compressed:
                 decodable = codex_store.decoder() is not None if decodable is None else decodable
@@ -383,10 +450,12 @@ class LearnerState:
             if remember_waiting and entry.get(FINAL_WAITING_SINCE) != age_from:
                 entry[FINAL_WAITING_SINCE] = age_from
                 changed = True
-            oldest = age_from if oldest is None else min(oldest, age_from)
+            counted = _without_engine_wait(entry, age_from)
+            oldest = counted if oldest is None else min(oldest, counted)
         if changed:
             self.save()
-        snapshot = {"waiting": waiting, "oldest": oldest, "set_aside": set_aside, "held": held, "unreadable": unreadable}
+        snapshot = {"waiting": waiting, "oldest": oldest, "set_aside": set_aside, "held": held, "unreadable": unreadable,
+                    "engine_wait": engine_wait}
         if remember_waiting:
             snapshot["resumed_oldest"] = resumed_oldest
         return snapshot
@@ -469,6 +538,8 @@ class LearnerState:
         return self.calls_since(moment, origins=("learning",))
 
     def save(self) -> None:
+        if self._unread is not None:   # it exists: saving would replace all progress with what this run added
+            raise OSError(f"learning's progress could not be read, so it is not written over: {self._unread}")
         # A log deleted long ago (an agent's old sessions cleaned up) needs no entry: the file stays small. A Codex
         # log compressed or archived still exists (review 2026-11-13: forgetting it would learn it again from 0).
         from . import codex_store

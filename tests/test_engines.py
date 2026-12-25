@@ -1,5 +1,6 @@
 """Learning on the engine that did the work, with no engine required (plan step 2 of the joint review,
-2026-11-13; the user's direction of 2026-11-15: each engine learns in its own right, failover both ways)."""
+2026-11-13; the user's direction of 2026-11-15: each engine learns in its own right; of 2026-12-25: a paused engine's chats
+wait for it unless the user lets the other one learn them)."""
 
 from __future__ import annotations
 
@@ -40,7 +41,8 @@ def settings(**overrides) -> LearnerSettings:
     return LearnerSettings(**{**values, **overrides})
 
 
-def router(chosen: LearnerSettings, primary, built: dict, *, paused=None, replaced=None, builds=None) -> Engines:
+def router(chosen: LearnerSettings, primary, built: dict, *, paused=None, replaced=None, builds=None,
+           covered=False) -> Engines:
     def build(backend, model, effort):
         if builds is not None:
             builds.append((backend, model, effort))
@@ -49,7 +51,8 @@ def router(chosen: LearnerSettings, primary, built: dict, *, paused=None, replac
             return Engine(CODEX, model=replaced)
         return built.get(backend)
 
-    return Engines(chosen, primary, build=build, paused=lambda backend: (paused or {}).get(backend))
+    return Engines(chosen, primary, build=build, paused=lambda backend: (paused or {}).get(backend),
+                   covered=lambda backend: covered)
 
 
 class RouteTests(unittest.TestCase):
@@ -112,7 +115,7 @@ class RouteTests(unittest.TestCase):
     def test_a_paused_engine_is_not_even_built(self) -> None:
         builds = []
         route = self.route("codex", paused={CODEX: {"retry_at": "later"}}, builds=builds)
-        self.assertIs(self.claude, route.engine)
+        self.assertIsNone(route.engine)
         self.assertNotIn(CODEX, [backend for backend, _model, _effort in builds])
 
     def test_retry_backend_tries_the_paused_engine_instead_of_routing_around_it(self) -> None:
@@ -138,8 +141,28 @@ class RouteTests(unittest.TestCase):
         self.assertTrue(engines.all_blocked())
         self.assertNotIn(CODEX, [backend for backend, _model, _effort in builds])
 
-    def test_a_blocked_or_paused_engine_hands_its_chats_to_the_other(self) -> None:
+    def test_a_blocked_or_paused_engines_chats_wait_for_it(self) -> None:
         engines = router(settings(), self.claude, {CLAUDE: self.claude, CODEX: self.codex})
+        self.assertIsNone(engines.waits_for("codex"))
+        engines.block(CODEX, "usage limit")
+        route = engines.for_source("codex")
+        self.assertIsNone(route.engine)
+        self.assertIn("usage limit", route.reason)
+        self.assertEqual(CODEX, engines.waits_for("codex"))
+        self.assertIsNone(engines.waits_for("claude-code"))
+        for chosen in (settings(), settings(route_by_source=False)):
+            paused = self.route("claude-code", chosen, paused={CLAUDE: {"retry_at": "2026-11-16T00:00:00+00:00"}})
+            self.assertIsNone(paused.engine)
+            self.assertIn("paused until 2026-11-16", paused.reason)
+
+    def test_a_pause_that_ends_between_two_looks_does_not_move_the_chat(self) -> None:
+        looks = iter([{"retry_at": "soon"}, {"retry_at": "soon"}])
+        engines = Engines(settings(), self.claude, build=lambda name, *_: {CLAUDE: self.claude, CODEX: self.codex}[name],
+                          paused=lambda name: next(looks, None) if name == CODEX else None, covered=lambda name: False)
+        self.assertIsNone(engines.for_source("codex").engine)
+
+    def test_with_the_users_yes_the_other_engine_learns_a_paused_engines_chats(self) -> None:
+        engines = router(settings(), self.claude, {CLAUDE: self.claude, CODEX: self.codex}, covered=True)
         engines.for_source("codex")
         engines.block(CODEX, "usage limit")
         route = engines.for_source("codex")
@@ -150,16 +173,15 @@ class RouteTests(unittest.TestCase):
         engines.block(CLAUDE, "signed out")
         self.assertIsNone(engines.for_source("codex").engine)
         self.assertTrue(engines.all_blocked())
-        paused = self.route("claude-code", paused={CLAUDE: {"retry_at": "2026-11-16T00:00:00+00:00"}})
+        self.assertEqual(CODEX, engines.waits_for("codex"))
+        paused = self.route("claude-code", paused={CLAUDE: {"retry_at": "2026-11-16T00:00:00+00:00"}}, covered=True)
         self.assertIs(self.codex, paused.engine)
         self.assertIn("paused until 2026-11-16", paused.reason)
 
-    def test_upkeep_runs_on_the_primary_or_else_the_other_engine(self) -> None:
+    def test_upkeep_runs_on_the_primary_and_waits_for_it(self) -> None:
         engines = router(settings(), self.claude, {CLAUDE: self.claude, CODEX: self.codex})
         self.assertIs(self.claude, engines.upkeep())
         engines.block(CLAUDE, "usage limit")
-        self.assertIs(self.codex, engines.upkeep())
-        engines.block(CODEX, "usage limit")
         self.assertIsNone(engines.upkeep())
         only_codex = router(settings(), self.codex, {CLAUDE: None, CODEX: self.codex})
         self.assertIs(self.codex, only_codex.upkeep())
@@ -235,7 +257,7 @@ class RoutingCommandTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()) as output:
                 command._set_routing(load_settings(), arguments)
             self.assertFalse(load_settings().route_by_source)
-            self.assertIn("other engine when it cannot run", output.getvalue())
+            self.assertIn("waits while it cannot run", output.getvalue())
             arguments = argparse.Namespace(route_by_source="on", codex_model=MODEL, codex_effort="high")
             with contextlib.redirect_stdout(io.StringIO()) as output:
                 command._set_routing(load_settings(), arguments)
@@ -282,7 +304,7 @@ class RoutedLearningTests(unittest.TestCase):
               extractor=claude, dry_run=False, quick=True, right_away=True, engines=engines)
         self.assertEqual({fixtures.SESSION, codex_fixtures.SESSION}, set(claude.sessions()))
 
-    def test_after_codex_hits_its_limit_the_next_codex_chat_learns_on_claude(self) -> None:
+    def test_after_codex_hits_its_limit_the_next_codex_chat_waits_too(self) -> None:
         t = self.fixture
         quota = ExtractionError("You've hit your weekly limit", blocking=True, category="quota")
         second = self.codex_log.with_name(self.codex_log.name.replace("10-00-00", "11-00-00").replace(
@@ -292,8 +314,9 @@ class RoutedLearningTests(unittest.TestCase):
         claude, codex = Engine(CLAUDE, [[]]), Engine(CODEX, [quota])
         report = self.run_both(claude, codex, logs=[self.codex_log, second])
         self.assertIsNone(report.blocked)
-        self.assertEqual(1, report.deferred)                       # the chat that met the limit keeps its place
-        self.assertEqual(["01a00000-0000-7000-8000-000000000002"], claude.sessions())   # the next one moved
+        self.assertEqual(2, report.deferred)                       # both keep their place
+        self.assertEqual([], claude.sessions())
+        self.assertEqual(2, len(report.waiting[CODEX]))
 
     def test_an_unusable_engine_stops_only_its_own_chats_in_either_order(self) -> None:
         quota = ExtractionError("You've hit your weekly limit", blocking=True, category="quota")

@@ -13,6 +13,8 @@ SOURCE_ROOT = Path(__file__).resolve().parents[1] / "src"
 if str(SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(SOURCE_ROOT))
 
+from knowitall2 import files  # noqa: E402 - it needs the path above
+
 # No test may touch the real data home, even one that forgets to set its own:
 # the journal writes problems there from deep inside the code.
 _TEST_HOME = tempfile.mkdtemp(prefix="knowitall2-tests-")
@@ -22,6 +24,8 @@ os.environ.pop("CLAUDE_CODE_ENTRYPOINT", None)
 os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
 # No test starts a background rewrite of knowledge files; test_known turns them on where it tests them.
 os.environ["KNOWITALL2_KNOWN_FILES"] = "0"
+# Setup makes many new files in tests; none waits for another program that may be replacing them.
+files.NEW_FILE_SECONDS = 0.0
 atexit.register(shutil.rmtree, _TEST_HOME, True)
 # Setup compiles the package (``claude_code.compile_hook_modules``): into the test home, not the source tree.
 sys.pycache_prefix = os.path.join(_TEST_HOME, "pycache")

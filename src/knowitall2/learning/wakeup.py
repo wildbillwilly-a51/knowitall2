@@ -14,7 +14,7 @@ from .. import journal
 from ..agents import AGENT_NAMES, Check, adapter_for
 from ..agents.base import cli_command, console_python, was_set_up
 from ..app.shortcut import ShortcutError, _powershell, quoted
-from ..files import read_text, write_text_atomic
+from ..files import is_file, read_text, write_text_atomic
 from ..paths import HOME_ENVIRONMENT_VARIABLE, data_home
 from .state import load_settings
 
@@ -154,7 +154,7 @@ def reconcile() -> str | None:
             raise ShortcutError("pythonw.exe is unavailable beside this installation's Python")
         launcher = home / _SCRIPT
         text = _launcher(home)
-        if not launcher.is_file() or read_text(launcher) != text:
+        if not is_file(launcher) or read_text(launcher) != text:
             write_text_atomic(launcher, text)
         sid, account = _identity()
         if task is not None and _matches(task, home, pythonw, sid, account):
@@ -209,10 +209,10 @@ def check() -> Check | None:
             return Check(label, False, "the Windows task is missing", fix)
         if not _matches(task, home, Path(console_python()).with_name("pythonw.exe"), *_identity()):
             return Check(label, False, "the Windows task is disabled or changed", fix)
-        if not (home / _SCRIPT).is_file() or read_text(home / _SCRIPT) != _launcher(home):
+        if not is_file(home / _SCRIPT) or read_text(home / _SCRIPT) != _launcher(home):
             return Check(label, False, "the Windows launcher is missing or changed", fix)
         path = _receipt(home)
-        if not path.is_file():
+        if not is_file(path):
             due = datetime.fromisoformat(_field(task, "Triggers/TimeTrigger/StartBoundary")).astimezone(timezone.utc)
             if datetime.now(timezone.utc) - due >= timedelta(minutes=30):
                 return Check(label, False, "the task has never checked despite being due", fix)

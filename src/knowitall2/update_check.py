@@ -524,7 +524,7 @@ def _update_python() -> str:
     from .update import launcher_path
 
     try:
-        found = _SETUP_PYTHON.search(launcher_path().read_text(encoding="utf-8"))
+        found = _SETUP_PYTHON.search(read_text(launcher_path()))
         python = ast.literal_eval(found.group(1)) if found else None
     except (OSError, ValueError, SyntaxError):
         python = None

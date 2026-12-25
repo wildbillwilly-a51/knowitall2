@@ -166,6 +166,9 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--enable", action="store_true", help="turn learning on (the user's consent)")
     mode.add_argument("--disable", action="store_true", help="turn learning off")
     mode.add_argument("--status", action="store_true", help="show learning settings and progress")
+    mode.add_argument("--waiting-chats", choices=("catch-up", "wait"),
+                      help="while Claude Code or Codex is out of usage: let the other one learn its waiting chats until "
+                           "it is back, or let them wait (the default)")
     mode.add_argument("--recovery-plan", type=Path, metavar="FILE", help="write a read-only historical recovery manifest")
     mode.add_argument("--recover", type=Path, metavar="FILE", help="queue ranges from a reviewed recovery manifest")
     mode.add_argument("--history-plan", type=Path, metavar="FILE", help="prepare a sealed alias-history repair plan")
@@ -206,8 +209,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     learn.add_argument("--model", help="model used for extraction (default: sonnet for Claude Code; Codex's everyday model)")
     learn.add_argument("--route-by-source", choices=("on", "off"),
-                       help="learn each chat on the engine that did the work (default: on); either engine takes "
-                            "over when the other is missing or paused")
+                       help="learn each chat on the engine that did the work (default: on); its chats wait while it "
+                            "is paused")
     learn.add_argument("--codex-model", help="the Codex model that learns Codex chats (default: gpt-6.1-sol)")
     learn.add_argument("--codex-effort", choices=("low", "medium", "high"), help="its reasoning effort")
 

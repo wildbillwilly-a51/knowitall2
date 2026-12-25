@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Collection, Sequence
 
 from . import commands, journal
-from .files import read_text, write_text_atomic
+from .files import changing, is_file, read_bytes, read_text, write_text_atomic
 from .identity import repository_dirs
 from .paths import data_home, database_path
 
@@ -337,14 +337,14 @@ def write_folder(root: Path, files: dict[str, str], *, recorded: bool = False,
     ignore = root / IGNORE_FILE
     linked = _linked(ignore)
     create = not linked and not os.path.lexists(ignore) and IGNORE_FILE not in tracked
-    own = create or (not linked and IGNORE_FILE not in tracked and ignore.is_file() and read_text(ignore) == IGNORE_TEXT)
+    own = create or (not linked and IGNORE_FILE not in tracked and is_file(ignore) and read_text(ignore) == IGNORE_TEXT)
     _ensure_excluded(common.resolve() / "info" / "exclude", ignore=own)
     if linked:
         result.notes.append(f"{ignore} is a link, which KnowItAll2 never writes through, so search tools that follow "
                             f"Git's ignore rules may skip {FOLDER}/")
     elif create:
         write_text_atomic(ignore, IGNORE_TEXT, follow_links=False)
-    elif not ignore.is_file() or IGNORE_LINE not in read_text(ignore).splitlines():
+    elif not is_file(ignore) or IGNORE_LINE not in read_text(ignore).splitlines():
         result.notes.append(f"{ignore} is not KnowItAll2's, so search tools that follow Git's ignore rules may skip "
                             f"{FOLDER}/; add the line {IGNORE_LINE} to it to let them search it")
     if not os.path.lexists(folder):
@@ -385,9 +385,9 @@ def _left_by_a_crash(root: Path, folder: Path) -> bool:
 
     ignore = root / IGNORE_FILE
     try:
-        if _linked(ignore) or not ignore.is_file() or read_text(ignore) != IGNORE_TEXT:
+        if _linked(ignore) or not is_file(ignore) or read_text(ignore) != IGNORE_TEXT:
             return False
-        return not (folder / INDEX).read_bytes().strip(b"\0")
+        return not read_bytes(folder / INDEX).strip(b"\0")
     except OSError:
         return False
 
@@ -509,7 +509,7 @@ def _own_ignore(ignore: Path, tracked: list[str] | None) -> bool | None:
     """Whether ``ignore`` is KnowItAll2's: a plain file with exactly its text, which Git does not track.
     None when that cannot be told: Git could not say what it tracks, or the file could not be read."""
 
-    if (tracked and IGNORE_FILE in tracked) or _linked(ignore) or not ignore.is_file():
+    if (tracked and IGNORE_FILE in tracked) or _linked(ignore) or not is_file(ignore):
         return False
     try:
         if read_text(ignore) != IGNORE_TEXT:
@@ -665,7 +665,7 @@ def _npm_publishes(root: Path) -> str | None:
     if isinstance(files, list) and not any(str(item).strip("./*") == "" for item in files):
         return None   # only the files it lists are published
     ignore = root / ".npmignore"
-    if _names_folder(ignore if ignore.is_file() else root / ".gitignore"):
+    if _names_folder(ignore if is_file(ignore) else root / ".gitignore"):
         return None
     return f"npm would publish this folder with the package; add {FOLDER}/ to .npmignore to allow it"
 
@@ -1084,17 +1084,18 @@ def set_enabled(on: bool) -> None:
     """Turn the knowledge files on or off in config.json, keeping its other settings."""
 
     path = data_home() / "config.json"
-    try:
-        data = json.loads(read_text(path))
-    except (OSError, ValueError):
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
-    if on:
-        data.pop("known_files", None)
-    else:
-        data["known_files"] = False
-    write_text_atomic(path, json.dumps(data, indent=2) + "\n")
+    with changing(path):
+        try:
+            data = json.loads(read_text(path))
+        except (FileNotFoundError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        if on:
+            data.pop("known_files", None)
+        else:
+            data["known_files"] = False
+        write_text_atomic(path, json.dumps(data, indent=2) + "\n")
 
 
 def project_policies() -> dict[str, bool]:
@@ -1107,17 +1108,19 @@ def project_policies() -> dict[str, bool]:
 
 def set_project_enabled(root: Path, on: bool) -> None:
     path = data_home() / "config.json"
-    try:
-        data = json.loads(read_text(path))
-    except FileNotFoundError:
-        data = {}
-    policies = project_policies()
-    if on:
-        policies.pop(_key(root.resolve()), None)
-    else:
-        policies[_key(root.resolve())] = False
-    data["known_files_projects"] = policies
-    write_text_atomic(path, json.dumps(data, indent=2) + "\n")
+    with changing(path):
+        try:
+            data = json.loads(read_text(path))
+        except FileNotFoundError:
+            data = {}
+        policies = data.get("known_files_projects", {})
+        policies = policies if isinstance(policies, dict) else {}
+        if on:
+            policies.pop(_key(root.resolve()), None)
+        else:
+            policies[_key(root.resolve())] = False
+        data["known_files_projects"] = policies
+        write_text_atomic(path, json.dumps(data, indent=2) + "\n")
 
 
 def read_status() -> dict[str, Any]:
@@ -1811,7 +1814,11 @@ def run_command(arguments: Any) -> int:
         if root is None or not (arguments.off or arguments.on):
             print("Use --project with a Git project folder and --off or --on.")
             return 1
-        set_project_enabled(root, arguments.on)
+        try:
+            set_project_enabled(root, arguments.on)
+        except OSError as exc:
+            print(f"knowitall2: the choice could not be saved: {exc}", file=sys.stderr)
+            return 1
         if arguments.off:
             print("\n".join([*remove_folder(root), f"Knowledge-file export is disabled in {root}."]))
         else:
@@ -1825,13 +1832,16 @@ def run_command(arguments: Any) -> int:
     lock = data_home() / LOCK_FILE
     try:
         connection = store._connection
+        if arguments.off or arguments.on:
+            try:
+                set_enabled(bool(arguments.on and not arguments.off))
+            except OSError as exc:
+                print(f"knowitall2: the choice could not be saved: {exc}", file=sys.stderr)
+                return 1
         if arguments.off:
-            set_enabled(False)
             changes = remove_all(connection)
             print("\n".join([*changes, "The knowledge files are off; `knowitall2 known --on` brings them back."]))
             return 0
-        if arguments.on:
-            set_enabled(True)
         if not enabled():
             print("The knowledge files are off; `knowitall2 known --on` brings them back.")
             return 0

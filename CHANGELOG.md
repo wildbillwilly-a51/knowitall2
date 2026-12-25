@@ -1,5 +1,53 @@
 # Changelog
 
+## Unreleased
+
+## 0.31.0 (2026-12-25)
+
+- **A chat is learned by the agent that did the work, and no other agent
+  takes over by itself.** When Claude Code or Codex ran out of usage, the
+  other one learned its chats without being asked, which used up an
+  allowance you may have wanted to keep and sent the chat's text to the
+  other company. Now those chats wait, with their place kept, until their
+  own agent is back. The daily tidy-up waits for the main engine in the same
+  way. Only when an agent's program is not installed on the computer does the
+  other one learn its chats, since they would wait forever.
+- **The other agent asks whether to catch up meanwhile.** When one agent is
+  out for an hour or more and its chats wait, the other one asks you, in at
+  most two chats and hours apart, whether to learn them until the first is
+  back. A yes ends by itself with the first call that works again. You can
+  also choose under Learning in the app, or with
+  `knowitall2 learn --waiting-chats catch-up` (or `wait`).
+- A chat that waits for its agent is no longer reported as waiting for the
+  daily limit, and is not read again on every run while it waits. It is
+  never set aside for its age, "don't record this chat" still works
+  meanwhile, and waiting raises no "falling behind" warning.
+- `learn --repair-history` uses the engine of the agent that did the work.
+- When the main engine stays out for days, or longer than a weekly limit, a
+  chat notice and `knowitall2 doctor` say that the tidy-up waits for it.
+- **Your choices hold while a settings file is being saved.** On Windows a
+  file that is being replaced is missing for a moment, and longer when the
+  disk is busy. Whatever read it then went on as if nothing had
+  been set: learning off, conversation history off, or automatic updates on
+  although you chose "Ask me first". KnowItAll2 now waits for the save to
+  finish and looks again. A file that really does not exist is still
+  answered at once.
+- **A choice is no longer lost when settings cannot be read.** Saving one
+  choice at such a moment could write the defaults over the others:
+  learning, conversation history and knowledge files share one settings
+  file. The same went for learning's progress and the list of linked
+  sources. Now nothing is changed and the command or the app says so. Two
+  choices saved at the same moment on Windows are both kept.
+- **Setup and updates keep Claude Code's and Codex's own settings.** Those
+  programs replace their settings files too, and at that moment the file
+  could look missing to KnowItAll2, which then could have left only its own
+  entry in it. A file that looks missing is now only made when it stays
+  missing, never put over one that comes back. The same goes for your
+  CLAUDE.md and AGENTS.md.
+- **Several programs can start a new store at once.** When many of them made
+  the same new store at the same moment, one could rarely stop with "database
+  schema has changed". It now starts over by itself.
+
 ## 0.30.2 (2026-12-25)
 
 - **Passwords are recognized in two more forms.** KnowItAll2 never saves a

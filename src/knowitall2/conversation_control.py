@@ -64,7 +64,7 @@ def change(*, on: bool | None = None, old_chats: bool | None = None, keep_days: 
            max_megabytes: int | None = None, agent: str = "cli") -> list[str]:
     """Apply the user's choices; what changed, in words."""
 
-    before = conversation_settings.load()
+    before = conversation_settings.load(to_change=True)
     settings = conversation_settings.limited(before, keep_days=keep_days, max_megabytes=max_megabytes)
     if on is not None:
         settings = conversation_settings.turned_on(settings) if on else conversation_settings.turned_off(settings)

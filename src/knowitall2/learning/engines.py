@@ -10,14 +10,13 @@ choice, which the call ledger records (``preferred_engine``, ``actual_engine``, 
 
 - Each chat learns on the engine of its source: Claude with ``claude_model``, Codex with ``codex_model`` at
   ``codex_effort``. When Codex no longer lists that model, its everyday model is used and the reason says so.
-- When that engine is not installed, paused (signed out, a usage limit, until its reset), or became unusable in
-  this run, the chat learns on the other engine: failover, both ways. A chat from an unknown source learns on the
-  primary engine, or the other one when the primary cannot.
-- With ``route_by_source`` off (the user's choice) every chat learns on the primary engine, with the same
-  failover.
-- Upkeep (maintenance, the catalog) runs on the primary engine, or the other one when the primary cannot
-  (``upkeep``).
-- Only when no engine can learn does a chat wait, with its place kept.
+- When that engine is paused (signed out, a usage limit, until its reset) or became unusable in this run, the chat
+  waits for it, with its place kept. No engine takes over by itself ("I don't want falling back on by default",
+  2026-12-25): the other one learns the chat only while the user said so for this pause (``cover``).
+- When that engine is not installed on this computer, waiting would never end, so the other one learns the chat. A
+  chat from an unknown source learns on the primary engine.
+- With ``route_by_source`` off (the user's choice) every chat learns on the primary engine, and waits for it alike.
+- Upkeep (maintenance, the catalog) runs on the primary engine and waits for it (``upkeep``).
 """
 
 from __future__ import annotations
@@ -63,10 +62,12 @@ class Engines:
     """The engines one learner run may use, built when first needed."""
 
     def __init__(self, settings: Any, primary: Any, *, build: Callable[[str, str | None, str | None], Any] | None = None,
-                 paused: Callable[[str], dict | None] | None = None) -> None:
+                 paused: Callable[[str], dict | None] | None = None,
+                 covered: Callable[[str], bool] | None = None) -> None:
         self.settings, self.primary = settings, primary
         self._build = build or _build
         self._paused = paused or _paused
+        self._covered = covered or _covered
         # ``learn --retry-backend``: the user asked to try a paused engine once; its pause is not a reason to route
         # around it (``availability.before_call`` spends the one try).
         self.retry = bool(getattr(primary, "retry_backend_once", False))
@@ -78,19 +79,18 @@ class Engines:
     # --- what one chat learns on
 
     def for_source(self, agent: str | None) -> Route:
-        preferred = SOURCE_ENGINES.get(agent or "")
+        preferred, first, reason = self._first(agent)
         primary = getattr(self.primary, "name", None)
-        if preferred is None:
-            first, reason = primary, "source unknown: primary engine"
-        elif not getattr(self.settings, "route_by_source", True):
-            first, reason = primary, "routing off: primary engine"
-        else:
-            first, reason = preferred, "routed to the chat's engine"
         # The primary as configured (its own model) when the chat goes to it; the source's learning model otherwise
         as_primary = first == primary and (preferred is None or reason.startswith("routing off"))
         order = [name for name in (first, _other(first)) if name in (CLAUDE, CODEX)]
         problems: list[str] = []
+        # Read once: a pause that ends between two looks must not send the chat to the other engine.
+        waits = self._waits(first)
         for position, backend in enumerate(order):
+            if position and (waits or self._waits(first)):
+                problems.append("the chat waits for it")
+                break
             route = self._try(backend, preferred, reason if position == 0 else f"{'; '.join(problems)}; on the other engine",
                               as_primary=as_primary and position == 0)
             if route.engine is not None:
@@ -98,13 +98,44 @@ class Engines:
             problems.append(route.reason)
         return Route(None, preferred, f"{'; '.join(problems) or 'no engine'}; no engine can learn it now")
 
+    def _first(self, agent: str | None) -> tuple[str | None, str | None, str]:
+        """The engine of the chat's source, the one that should learn it, and why that one."""
+
+        preferred, primary = SOURCE_ENGINES.get(agent or ""), getattr(self.primary, "name", None)
+        if preferred is None:
+            return None, primary, "source unknown: primary engine"
+        if not getattr(self.settings, "route_by_source", True):
+            return preferred, primary, "routing off: primary engine"
+        return preferred, preferred, "routed to the chat's engine"
+
+    def _waits(self, backend: str | None) -> bool:
+        """Whether ``backend``'s chats wait for it: it cannot run now, and the user did not let the other cover."""
+
+        return backend in (CLAUDE, CODEX) and self._unusable(backend) is not None and not self._covered(backend)
+
+    def waits_for(self, agent: str | None) -> str | None:
+        """The engine a chat of ``agent`` has to wait for now, or None when one can learn it: told without reading
+        the chat or building an engine."""
+
+        _preferred, first, _reason = self._first(agent)
+        if self._waits(first):
+            return first
+        if first in (CLAUDE, CODEX) and self._unusable(first) and self._unusable(_other(first)):
+            return first   # the user let the other one cover, but it cannot run either
+        # One that is not installed is covered by the other, so its chats wait for that one.
+        stand_in = _other(first)
+        if (first in (CLAUDE, CODEX) and first != getattr(self.primary, "name", None) and self._unusable(stand_in)
+                and not self._unusable(first) and not self.eligible(first)[0]):
+            return stand_in
+        return None
+
     def upkeep(self) -> Any:
-        """The engine for maintenance and the catalog: the primary as configured, or the other engine at its
-        learning model when the primary cannot run now; None when neither can."""
+        """The engine for maintenance and the catalog: the primary as configured; None while it cannot run now
+        (they wait: the user's say on waiting chats is about chats)."""
 
         primary = getattr(self.primary, "name", None)
-        if primary in (CLAUDE, CODEX) and self._unusable(primary) is None:
-            return self.primary
+        if primary in (CLAUDE, CODEX):
+            return self.primary if self._unusable(primary) is None else None
         other = _other(primary) or CLAUDE
         return self._try(other, None, "upkeep").engine
 
@@ -186,7 +217,8 @@ class Engines:
         return self._engines.get(name)
 
     def block(self, name: str, reason: str) -> None:
-        """``name`` turned out unusable (signed out, a usage limit): its chats move to the other engine."""
+        """``name`` turned out unusable (signed out, a usage limit): its chats wait for it, or move to the other
+        engine when the user said so for this pause."""
 
         self.blocked[name] = str(reason)[:200]
 
@@ -219,6 +251,12 @@ def _build(backend: str, model: str | None, effort: str | None) -> Any:
     if engine is not None and backend == CODEX and effort:
         engine.effort = effort
     return engine
+
+
+def _covered(backend: str) -> bool:
+    from . import cover
+
+    return cover.covered(backend)
 
 
 def _paused(backend: str) -> dict | None:

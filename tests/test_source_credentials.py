@@ -51,8 +51,12 @@ def running(pid):
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    status = Path(f"/proc/{pid}/status")
-    return not (status.exists() and "zombie" in status.read_text())
+    try:
+        return "zombie" not in Path(f"/proc/{pid}/status").read_text()
+    except ProcessLookupError:
+        return False   # it ended while its status was being read
+    except FileNotFoundError:
+        return not Path("/proc/self/status").exists()   # it ended just now, or this system has no /proc
 
 
 def vault(folder, value):

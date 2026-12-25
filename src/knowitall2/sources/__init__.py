@@ -30,6 +30,7 @@ from ipaddress import ip_address
 from pathlib import Path
 from typing import Any
 
+from ..files import read_text, write_text_atomic
 from ..paths import data_home
 from ..secrets import redact
 from ..store import Store, scrub
@@ -95,20 +96,24 @@ def label(item: dict[str, Any]) -> str:
 # --- links and credentials (this computer's own files) ---
 
 
-def links() -> list[dict[str, Any]]:
+def links(*, to_change: bool = False) -> list[dict[str, Any]]:
+    """The linked sources; none when there is no list or it cannot be read now. ``to_change``: for a caller that
+    saves the list again; a list that exists but cannot be read is then an error, never an empty one."""
+
     try:
-        found = json.loads((folder() / LINKS_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        found = json.loads(read_text(folder() / LINKS_FILE))
+    except (FileNotFoundError, ValueError):
+        return []
+    except OSError as exc:
+        if to_change:
+            raise SourceError(f"The list of links could not be read ({type(exc).__name__}); nothing was changed.") \
+                from None
         return []
     return [item for item in found.get("links", []) if isinstance(item, dict)] if isinstance(found, dict) else []
 
 
 def _save_links(items: list[dict[str, Any]]) -> None:
-    folder().mkdir(parents=True, exist_ok=True)
-    path = folder() / LINKS_FILE
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps({"links": items}, indent=1), encoding="utf-8")
-    os.replace(temporary, path)
+    write_text_atomic(folder() / LINKS_FILE, json.dumps({"links": items}, indent=1))
 
 
 def polls_here() -> bool:
@@ -143,7 +148,7 @@ def _update(link_id: str, *, when: Any = None, before: Any = None, after: Any = 
     with _links_lock() as lock:
         if not lock.held:
             raise SourceError("The list of links is busy; try again.")
-        items = links()
+        items = links(to_change=True)
         for item in items:
             if item.get("id") == link_id:
                 if when is not None and not when(item):
@@ -340,7 +345,7 @@ def add(kind: str, url: str, name: str = "", auth: Any = None, *, agent: bool = 
     with _links_lock() as lock:
         if not lock.held:
             raise SourceError("The list of links is busy; try again.")
-        _save_links([*links(), item])
+        _save_links([*links(to_change=True), item])
     return item
 
 
@@ -397,7 +402,7 @@ def remove(store: Store, link_id: str) -> int:
         with _links_lock() as links_held:
             if not links_held.held:
                 raise SourceError("The list of links is busy; try again.")
-            _save_links([entry for entry in links() if entry["id"] != link_id])
+            _save_links([entry for entry in links(to_change=True) if entry["id"] != link_id])
         try:
             _secret_path(link_id).unlink()
         except OSError:
@@ -759,7 +764,7 @@ def import_link(data: Any, *, by: str = COMMAND_LINE) -> dict[str, Any]:
                 raise SourceError(f"{item['id']} is already linked here.")
             if existing["type"] == kind and existing["url"].casefold() == url.casefold():
                 raise SourceError(f"{url} is already linked here as {existing['id']}; one link per system.")
-        _save_links([*links(), item])
+        _save_links([*links(to_change=True), item])
     return item
 
 
@@ -789,7 +794,7 @@ def handover(store: Store, link_id: str) -> str:
         with _links_lock() as links_held:
             if not links_held.held:
                 raise SourceError("The list of links is busy; try again.")
-            _save_links([entry for entry in links() if entry["id"] != link_id])
+            _save_links([entry for entry in links(to_change=True) if entry["id"] != link_id])
         try:
             _secret_path(link_id).unlink()
         except OSError:
@@ -837,7 +842,7 @@ class PollReport:
 
 def status() -> dict[str, Any]:
     try:
-        found = json.loads((folder() / STATUS_FILE).read_text(encoding="utf-8"))
+        found = json.loads(read_text(folder() / STATUS_FILE))
     except (OSError, ValueError):
         return {}
     return found if isinstance(found, dict) else {}
@@ -849,11 +854,7 @@ def _write_status(link_id: str, value: dict[str, Any] | None) -> None:
         found.pop(link_id, None)
     else:
         found[link_id] = value
-    folder().mkdir(parents=True, exist_ok=True)
-    path = folder() / STATUS_FILE
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(found, indent=1), encoding="utf-8")
-    os.replace(temporary, path)
+    write_text_atomic(folder() / STATUS_FILE, json.dumps(found, indent=1))
 
 
 def due(now: float | None = None) -> list[dict[str, Any]]:

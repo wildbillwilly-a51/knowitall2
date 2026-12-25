@@ -26,13 +26,14 @@ from ..secrets import contains_secret
 from ..store import Store, StoreError
 from . import provenance
 from .dossier import build_dossiers
+from .engines import Engines
 from .extractor import ExtractionError
 from .learner import LEARNER_AGENT, _finish
 from .log_identity import path_key, same_log
 from .recovery import prefix_hash
 from .settle import PART_CHARACTERS, settle
 from .state import LearnerState, RunLock, LockBusy, load_settings
-from .transcripts import line_boundary, read_session
+from .transcripts import is_codex_log, line_boundary, read_session
 
 FORMAT = "history-repair-v1"
 BRANCH_FORMAT = "history-repair-physical-v1"
@@ -670,9 +671,15 @@ def run(arguments):
             return 0
         manifest = json.loads(arguments.repair_history.read_text(encoding="utf-8"))
         settings = load_settings()
-        engine = primary_engine(settings)
-        if engine is None:
+        primary = primary_engine(settings)
+        if primary is None:
             raise ValueError("neither Claude Code nor Codex is available")
+        # The engine of the agent that did the work, as for all learning; it waits while that one cannot run.
+        route = Engines(settings, primary).for_source(
+            "codex" if is_codex_log(Path(manifest["source"]["path"])) else "claude-code")
+        if route.engine is None:
+            raise ValueError(route.reason)
+        engine = route.engine
         with RunLock():
             from .state import step_aside_for_update
 

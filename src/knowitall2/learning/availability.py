@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from ..files import write_text_atomic
+from ..files import read_text, write_text_atomic
 from ..paths import data_home
 from ..secrets import redact
 from .state import waiting_lock, LockBusy
@@ -25,7 +25,7 @@ def _path() -> Path:
 
 def read() -> dict:
     try:
-        value = json.loads(_path().read_text(encoding="utf-8"))
+        value = json.loads(read_text(_path()))
         return value if isinstance(value, dict) else {}
     except FileNotFoundError:
         return {}
@@ -80,16 +80,45 @@ def reset_time(envelope: dict, message: str, *, now: datetime | None = None) -> 
     return (now + timedelta(minutes=15)).isoformat(), "fallback probe interval; reset unknown"
 
 
+# What ``cover`` keeps on a pause: since when, the chats that wait, and what the user was asked and said.
+_KEPT = ("since", "waiting", "asked", "answer", "answered_by", "answered_at", "told")
+# A limit whose reset the service told is over an hour after it: a failure later than that is another limit.
+_ENDED = timedelta(hours=1)
+
+
+def goes_on(item: dict, now: datetime) -> bool:
+    """Whether a failure at ``now`` belongs to the pause ``item``, so that what the user answered about it holds.
+    Without a told end (signed out, a timeout) it goes on until a call works, whenever the next one is tried."""
+
+    told = str(item.get("reset_source") or "").startswith("backend")
+    return not told or now - datetime.fromisoformat(item["retry_at"]) <= _ENDED
+
+
+def _same_pause(previous: dict, now: datetime, *, told: bool = False) -> dict:
+    """What goes on when a paused engine fails again. A limit that ended is another one: the user's answer was about
+    that one, so it is asked again. So is a limit with a ``told`` reset met long after the retry of a pause of
+    another kind was due (a timeout before a week away)."""
+
+    try:
+        ended = told and now - datetime.fromisoformat(previous["retry_at"]) > _ENDED if previous else True
+        if ended or not goes_on(previous, now):
+            return {"since": now.isoformat()}
+        return {"since": previous["at"], **{name: previous[name] for name in _KEPT if name in previous}}
+    except (KeyError, TypeError, ValueError):
+        return {"since": now.isoformat()}
+
+
 def note(backend: str, error) -> None:
     now = datetime.now(timezone.utc)
     with waiting_lock(_path().with_suffix(".lock")):
         data = read()
         previous = data.get(backend, {})
+        kept = _same_pause(previous, now, told=str(error.reset_source or "").startswith("backend"))
         attempts = int(previous.get("attempts", 0)) + 1
         retry_at = error.retry_at or (now + timedelta(minutes=min(60, 2 * 2 ** min(attempts - 1, 5)))).isoformat()
         if error.reset_source and error.reset_source.startswith("fallback"):
             retry_at = (now + timedelta(minutes=min(360, 15 * 2 ** min(attempts - 1, 5)))).isoformat()
-        data[backend] = {"reason": redact(str(error))[:300], "category": error.category,
+        data[backend] = {**kept, "reason": redact(str(error))[:300], "category": error.category,
                          "retry_at": retry_at,
                          "reset_source": error.reset_source or "transient probe interval",
                          "at": now.isoformat(), "attempts": attempts}

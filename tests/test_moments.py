@@ -369,7 +369,8 @@ class HealthNoticeTests(MomentTestCase):
         self.assertNotIn(hooks.HEALTH_RELAY, self.prompt("claude-code"))
         state = LearnerState()
         result = {"waiting": 1, "oldest": (self.now - timedelta(hours=37)).timestamp(),
-                  "held": 0, "unreadable": 0, "set_aside": 0, "resumed_oldest": None}
+                  "held": 0, "unreadable": 0, "set_aside": 0, "engine_wait": 0,
+                  "resumed_oldest": None}
         with mock.patch.object(state, "backlog", return_value=result) as backlog:
             _note_learning_backlog(state, LearnerSettings(enabled=True), blocked=True)
         self.assertTrue(backlog.call_args.kwargs["remember_waiting"])

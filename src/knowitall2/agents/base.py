@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .. import __version__
-from ..files import write_text_atomic
+from ..files import is_file, read_bytes, read_text, write_text_atomic, write_text_over
 from ..mcp_server import TOOLS
 from ..paths import HOME_ENVIRONMENT_VARIABLE
 from .skill import SKILL_MARKDOWN
@@ -165,7 +165,7 @@ class JsonFile:
 
     def load(self) -> tuple[str, dict[str, Any]]:
         try:
-            text = self.path.read_bytes().decode("utf-8")
+            text = read_bytes(self.path).decode("utf-8")
         except FileNotFoundError:
             return "", {}
         except (OSError, UnicodeDecodeError) as exc:
@@ -187,8 +187,7 @@ class JsonFile:
             # missing settings file the same as an empty one.
             self.path.unlink()
             return True
-        write_text_atomic(self.path, render_json_like(original, data))
-        return True
+        return write_text_over(self.path, original, render_json_like(original, data))
 
 
 _INDENT = re.compile(r"\n([ \t]+)\S")
@@ -278,7 +277,7 @@ def write_hook_launcher(path: Path, launch: ServerLaunch, agent: str, *, create:
 
     text = render_hook_launcher(launch, agent)
     try:
-        if path.read_text(encoding="utf-8") == text:
+        if read_text(path) == text:
             return False
     except FileNotFoundError:
         if not create:
@@ -318,7 +317,7 @@ def remove_skill(skills_dir: Path) -> str | None:
     marker = target / MANAGED_MARKER
     if not target.exists():
         return None
-    if not marker.is_file():
+    if not is_file(marker):
         return None
     for name in ("SKILL.md", MANAGED_MARKER):
         (target / name).unlink(missing_ok=True)
@@ -335,10 +334,10 @@ def skill_state(skills_dir: Path) -> str:
     target = skills_dir / SKILL_NAME
     if not target.exists():
         return "missing"
-    if not (target / MANAGED_MARKER).is_file():
+    if not is_file(target / MANAGED_MARKER):
         return "foreign"
     try:
-        current = (target / "SKILL.md").read_text(encoding="utf-8") == SKILL_MARKDOWN
+        current = read_text(target / "SKILL.md") == SKILL_MARKDOWN
     except (OSError, UnicodeDecodeError):
         current = False
     return "current" if current else "outdated"

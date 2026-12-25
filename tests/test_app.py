@@ -846,7 +846,24 @@ class LearningScreenTests(AppTestCase):
 
         save_settings(LearnerSettings(enabled=True, backend="claude-cli", route_by_source=False))
         claude, codex = self.request("GET", "/api/learning")[1]["routing"]
-        self.assertEqual(("all", "backup"), (claude["learns"], codex["learns"]))
+        self.assertEqual(("all", "none"), (claude["learns"], codex["learns"]))
+
+    def test_the_user_lets_the_other_engine_learn_a_paused_engines_waiting_chats(self) -> None:
+        from knowitall2.learning import availability
+        from knowitall2.learning.extractor import ExtractionError
+        from knowitall2.learning.state import LearnerSettings, save_settings
+
+        save_settings(LearnerSettings(enabled=True, backend="claude-cli"))
+        availability.note("claude-cli", ExtractionError("You've hit your limit", blocking=True, category="quota"))
+        with mock.patch("knowitall2.hooks.maybe_start_learner", return_value=True) as start, \
+                mock.patch("knowitall2.learning.cover.installed", return_value=True):
+            body = {"engine": "claude-cli", "answer": "catch_up"}
+            status, data, _ = self.request("POST", "/api/learning/waiting", body=body)
+            self.assertEqual(400, self.request("POST", "/api/learning/waiting", body={**body, "answer": "yes"})[0])
+        self.assertEqual(200, status)
+        self.assertIn("Codex learns Claude Code's waiting chats", data["message"])
+        start.assert_called_once_with(force=True)
+        self.assertTrue(self.request("GET", "/api/learning")[1]["routing"][0]["covered"])
 
     def test_learning_shows_what_it_just_learned_and_learns_anyway(self) -> None:
         from knowitall2.learning import moments

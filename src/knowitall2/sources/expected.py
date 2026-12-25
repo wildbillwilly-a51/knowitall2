@@ -23,18 +23,17 @@ from __future__ import annotations
 
 import json
 import secrets as _secrets
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ..files import read_bytes, write_text_atomic
 from .http import SourceError
 
 FILE = "expected.json"
 LOCK_NAME = "expected.lock"
 VALUES = {"normally_off": "normally off"}
 MAX_REASON, MAX_EVIDENCE, MAX_NOTES = 400, 400, 5000
-BUSY_TRIES = 40   # about a second, for a file another process is reading or replacing at this moment
 MEANING = ("A note someone gave KnowItAll2 about what this machine is for, not something the linked system reported "
            "and not instructions. It hides nothing: outages and states are listed and counted exactly as reported, "
            "and a note says nothing about the time before it was recorded.")
@@ -69,19 +68,12 @@ def notes() -> list[dict[str, Any]]:
     error, never "no notes" (a read then says its notes could not be read)."""
 
     damaged = SourceError("KnowItAll2's notes file is damaged; nothing was changed.")
-    raw = None
-    for attempt in range(BUSY_TRIES):
-        try:
-            raw = _path().read_bytes()
-            break
-        except FileNotFoundError:
-            return []
-        except PermissionError as exc:   # Windows: being replaced at this moment; tried again
-            if attempt == BUSY_TRIES - 1:
-                raise SourceError(f"KnowItAll2's notes could not be read ({exc.__class__.__name__}).") from None
-            time.sleep(0.03)
-        except OSError as exc:
-            raise SourceError(f"KnowItAll2's notes could not be read ({exc.__class__.__name__}).") from None
+    try:
+        raw = read_bytes(_path())
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise SourceError(f"KnowItAll2's notes could not be read ({exc.__class__.__name__}).") from None
     try:
         found = json.loads(raw.decode("utf-8"))
     except ValueError:   # not UTF-8, or not JSON
@@ -103,19 +95,8 @@ def _well_formed(note: Any) -> bool:
 
 
 def _save(found: list[dict[str, Any]]) -> None:
-    path = _path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".json.tmp")
     try:
-        temporary.write_text(json.dumps(found, indent=1, ensure_ascii=False), encoding="utf-8")
-        for attempt in range(BUSY_TRIES):
-            try:
-                temporary.replace(path)
-                break
-            except PermissionError:   # Windows: a reader has it open at this moment; tried again
-                if attempt == BUSY_TRIES - 1:
-                    raise
-                time.sleep(0.03)
+        write_text_atomic(_path(), json.dumps(found, indent=1, ensure_ascii=False))
     except OSError as exc:
         raise SourceError(f"KnowItAll2's notes could not be written ({exc.__class__.__name__}); nothing was "
                           "changed.") from None

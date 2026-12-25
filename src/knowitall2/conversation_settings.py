@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
 
-from .files import read_text, write_text_atomic
+from .files import changing, read_text, write_text_atomic
 from .learning.state import config_path
 
 SECTION = "conversations"
@@ -47,10 +47,17 @@ class ConversationSettings:
         return "2:old" if self.old_chats else "2:new"
 
 
-def load() -> ConversationSettings:
+def load(*, to_change: bool = False) -> ConversationSettings:
+    """The user's choices; off when none were saved or they cannot be read now. ``to_change``: for a caller that
+    saves them again; choices that exist but cannot be read are then an ``OSError``, never taken as off."""
+
     try:
         data = json.loads(read_text(config_path()))
-    except (OSError, ValueError):
+    except (FileNotFoundError, ValueError):
+        return ConversationSettings()
+    except OSError:
+        if to_change:
+            raise
         return ConversationSettings()
     section = data.get(SECTION) if isinstance(data, dict) else None
     if not isinstance(section, dict):
@@ -70,17 +77,18 @@ def load() -> ConversationSettings:
 
 def save(settings: ConversationSettings) -> None:
     path = config_path()
-    try:
-        text = read_text(path)
-    except FileNotFoundError:
-        text = "{}"
-    data = json.loads(text or "{}")   # a file that cannot be read is never replaced by this one choice
-    if not isinstance(data, dict):
-        raise ValueError(f"{path} does not hold settings")
-    data[SECTION] = {"on": settings.on, "periods": [list(item) for item in settings.periods],
-                     "old_chats": settings.old_chats, "keep_days": settings.keep_days,
-                     "max_megabytes": settings.max_megabytes}
-    write_text_atomic(path, json.dumps(data, indent=2) + "\n")
+    with changing(path):
+        try:
+            text = read_text(path)
+        except FileNotFoundError:
+            text = "{}"
+        data = json.loads(text or "{}")   # a file that cannot be read is never replaced by this one choice
+        if not isinstance(data, dict):
+            raise ValueError(f"{path} does not hold settings")
+        data[SECTION] = {"on": settings.on, "periods": [list(item) for item in settings.periods],
+                         "old_chats": settings.old_chats, "keep_days": settings.keep_days,
+                         "max_megabytes": settings.max_megabytes}
+        write_text_atomic(path, json.dumps(data, indent=2) + "\n")
 
 
 def active() -> bool:

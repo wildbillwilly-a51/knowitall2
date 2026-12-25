@@ -177,7 +177,7 @@ const OUTCOME_WORDS = {
   saved: 'saved', updated: 'updated', 'already known': 'already known', 'saved with a question': 'saved, with a question',
   rejected: 'turned down', retired: 'forgotten', restored: 'brought back', confirmed: 'confirmed', asked: 'asked',
   ok: 'done', 'nothing new': 'nothing new', stopped: 'stopped', 'partly failed': 'partly failed',
-  'waiting for budget': 'waiting for its daily limit', 'merged duplicate': 'merged a duplicate',
+  'waiting for budget': 'waiting for its daily limit', 'waiting for agent': 'waiting for its agent', 'merged duplicate': 'merged a duplicate',
   'replaced outdated': 'replaced an outdated one', 'retired snapshot': 'removed a temporary note', combined: 'combined notes',
   'learning on': 'learning turned on', 'learning off': 'learning turned off', limits: 'limits changed',
   check: 'asked to check', 'find out': 'asked to find out', 'catch up': 'catching up', shortcut: 'shortcut',
@@ -196,7 +196,7 @@ const TONES = {
   accent: ['saved with a question', 'asked', 'merged duplicate', 'replaced outdated', 'retired snapshot', 'combined', 'check',
     'find out', 'catch up'],
   bad: ['rejected', 'stopped', 'failed', 'partly failed'],
-  warn: ['retired', 'learning off', 'waiting for budget', 'forget'],
+  warn: ['retired', 'learning off', 'waiting for budget', 'waiting for agent', 'forget'],
 };
 const STATUS_TONES = { ready: 'ok', partial: 'warn', mentioned: '', project: 'teal', practice: 'teal', other: '' };
 
@@ -575,6 +575,10 @@ function learningSentence(event) {
   const down = Object.entries(outcomes).filter(([name]) => name.startsWith('rejected')).reduce((sum, [, count]) => sum + count, 0);
   const chats = (d.sessions || []).length;
   if (event.outcome === 'stopped') return 'A learning run stopped before it finished.';
+  if (event.outcome === 'waiting for agent') {
+    const count = Object.values(d.waiting || {}).reduce((sum, chats) => sum + chats, 0);
+    return `${plural(count, 'chat')} ${count === 1 ? 'waits' : 'wait'} until the agent that did the work is back.`;
+  }
   if (event.outcome === 'waiting for budget' || (!d.calls && d.deferred)) {
     return `Learning held ${chats ? plural(chats, 'chat') : 'its work'} for later (a daily limit, a retry, or the engine not being available).`;
   }
@@ -840,7 +844,7 @@ function learningState(learning, waiting) {
   const last = learning.last_run;
   if (last && last.outcome === 'stopped') return html`<span class="chip bad">Last run stopped</span>`;
   const waits = waiting && !waiting.error && waiting.ready ? html`<span class="muted">about ${plural(waiting.ready, 'chat')} waiting</span>` : '';
-  if (last && last.outcome === 'waiting for budget') return html`<span class="chip warn">Waiting to continue</span>${waits}`;
+  if (last && (last.outcome || '').startsWith('waiting for ')) return html`<span class="chip warn">Waiting to continue</span>${waits}`;
   return html`<span class="chip">Idle</span>${waits}`;
 }
 
@@ -2303,7 +2307,7 @@ VIEWS.learning = async (args, params, token) => {
   let last = '';
   const render = async () => {
     const data = await load(token, '/api/learning');
-    const signature = JSON.stringify([data.runs, data.running, data.waiting, data.calls_today, data.week, data.now, data.news, data.maintenance]);
+    const signature = JSON.stringify([data.runs, data.running, data.waiting, data.calls_today, data.week, data.now, data.news, data.maintenance, data.routing]);
     if (signature === last) { refreshTimes(); return; }
     const first = !last;
     last = signature;
@@ -2335,7 +2339,7 @@ const OWN_CHATS = { 'claude-cli': 'Claude Code chats', 'codex-cli': 'Codex chats
 
 function engineRole(engine) {
   const parts = [engine.learns === 'own' ? `learns your ${OWN_CHATS[engine.key] || 'chats'}`
-    : engine.learns === 'all' ? 'learns every chat' : 'learns chats when the main engine cannot'];
+    : engine.learns === 'all' ? 'learns every chat' : 'learns no chats now'];
   if (engine.primary) parts.push('does the daily tidy-up');
   return parts.join(', and ');
 }
@@ -2378,7 +2382,22 @@ function learningEngines(data) {
         <td>${engineCount(engine.week, engine)}</td>
         <td>${engineChip(engine)}</td></tr>`)}</tbody>
     </table></div>
-    <p class="faint small mt-6">When one engine is paused (a usage limit, say) or missing, the other one takes its chats, so nothing waits. The main engine is the one chosen in the settings below.</p>`;
+    ${routing.map((engine) => waitingChats(engine, routing))}
+    <p class="faint small mt-6">When one engine is paused (a usage limit, say), its chats wait until it is back and nothing is lost. The other engine learns them only if you say so. The main engine is the one chosen in the settings below.</p>`;
+}
+
+// A paused engine's chats wait for it. Only the user lets the other engine learn them, and only until it is back.
+function waitingChats(engine, routing) {
+  const other = routing.find((item) => item.key !== engine.key);
+  if (!engine.paused_until || !other || !other.found || other.paused_until || !(engine.waiting || engine.covered)) return '';
+  const company = other.key === 'codex-cli' ? 'OpenAI' : 'Anthropic';
+  if (engine.covered) {
+    return html`<p class="notice info mt-12">${other.name} learns ${engine.name}’s waiting chats until ${engine.name} is back, as you chose.
+      ${COMPUTER ? '' : html`<button class="btn small" type="button" data-waiting="${engine.key}" data-answer="wait">Let them wait instead</button>`}</p>`;
+  }
+  return html`<p class="notice info mt-12">${plural(engine.waiting, 'chat')} ${engine.waiting === 1 ? 'waits' : 'wait'} until ${engine.name} is back.
+    ${other.name} can learn ${engine.waiting === 1 ? 'it' : 'them'} meanwhile: that uses your ${other.name} allowance and sends the text to ${company}.
+    ${COMPUTER ? '' : html`<button class="btn small" type="button" data-waiting="${engine.key}" data-answer="catch_up">Catch up with ${other.name}</button>`}</p>`;
 }
 
 function learningPage(data) {
@@ -2559,7 +2578,7 @@ function learningNow(data) {
   else if (!engine.found) chip = html`<span class="chip bad">${engine.name} not found on this computer</span>`;
   else if (now || data.running) chip = html`<span class="chip learns">Learning now</span>`;
   else if (lastRun && lastRun.outcome === 'stopped') chip = html`<span class="chip bad">Last run stopped</span>`;
-  else if (lastRun && lastRun.outcome === 'waiting for budget') chip = html`<span class="chip warn">Waiting to continue</span>`;
+  else if (lastRun && (lastRun.outcome || '').startsWith('waiting for ')) chip = html`<span class="chip warn">Waiting to continue</span>`;
   return html`
     <div class="card-head"><h2>Right now</h2>${chip}</div>
     ${now ? html`<p>${now.doing}${now.folder ? ` in ${now.folder}` : ''}${now.why ? ` (${now.why})` : ''}. <span class="faint small">Started ${timeTag(now.since)}.</span></p>`
@@ -2625,7 +2644,7 @@ function tidyUpNotice(upkeep) {
   return html`<p class="notice info mt-12">Tidy-up is falling behind. ${cause} This is about the daily allowance, not a failure: raise “Most tidy-up calls a day” under Advanced settings to let it catch up.</p>`;
 }
 
-const NEWS_OUTCOMES = { limit: 'waiting for budget', stopped: 'stopped' };
+const NEWS_OUTCOMES = { limit: 'waiting for budget', waiting: 'waiting', stopped: 'stopped' };
 
 function newsSentence(item) {
   const where = item.folders.length ? ` in ${item.folders.join(', ')}` : '';
@@ -2635,6 +2654,7 @@ function newsSentence(item) {
   if (item.status === 'limit') {
     return `Not learned yet from ${what}${because}: today’s limit${item.limit ? ` of ${number(item.limit)} calls` : ''} is used up.`;
   }
+  if (item.status === 'waiting') return `Will learn from ${what}${because} later: ${item.problem || 'its agent cannot run now'}.`;
   if (item.status === 'stopped') return `Could not learn from ${what}${because}: ${item.problem || 'the model was not available'}.`;
   const count = item.saved.length + item.updated.length;
   if (!count) return `Read ${what}${because}: nothing new to remember.`;
@@ -2725,6 +2745,22 @@ function bindLearningLive(token) {
       }
     });
   }
+  main().querySelectorAll('[data-waiting]:not([data-bound])').forEach((button) => {
+    button.dataset.bound = '1';
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      try {
+        const result = await api('/api/learning/waiting', {
+          method: 'POST', body: { engine: button.dataset.waiting, answer: button.dataset.answer },
+        });
+        toast(result.message);
+        if (state.refresh) state.refresh();
+      } catch (error) {
+        toast(error.message, true);
+        button.disabled = false;
+      }
+    });
+  });
   main().querySelectorAll('[data-anyway]:not([data-bound])').forEach((button) => {
     button.dataset.bound = '1';
     button.addEventListener('click', async () => {

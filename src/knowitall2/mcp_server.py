@@ -474,6 +474,12 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "reason": {"type": "string", "enum": ["asked", "finished"],
                            "description": "asked: the user asked; finished: a task is complete."},
+                "waiting_chats": {
+                    "type": "string", "enum": ["catch_up", "wait"],
+                    "description": "Only to pass on the user's own answer, when the other agent (Claude Code or Codex) "
+                                   "is out of usage and its chats wait to be learned. catch_up: this agent's engine "
+                                   "learns them until the other is back; wait: they wait. Never decide it yourself. "
+                                   "This session is not learned by such a call."},
             },
             "additionalProperties": False,
         },
@@ -775,8 +781,16 @@ def _settle(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
 
 
 def _learn(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
-    from .hooks import request_now
+    from .hooks import answer_waiting, request_now
 
+    said = _optional_string(arguments, "waiting_chats")
+    if said is not None:
+        from .learning import cover
+
+        engine = cover.other(cover.AGENT_ENGINES.get(memory.agent or ""))
+        if said not in cover.ANSWERS or engine is None:
+            raise MemoryInputError("'waiting_chats' must be catch_up or wait, from Claude Code or Codex.")
+        return answer_waiting(engine, said, by=memory.agent)
     reason = _optional_string(arguments, "reason") or "asked"
     if reason not in ("asked", "finished"):
         raise MemoryInputError("'reason' must be asked or finished.")

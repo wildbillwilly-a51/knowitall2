@@ -126,7 +126,7 @@ class BudgetTests(HomeCase):
         engines = mock.Mock()
         engines.all_blocked.return_value = False
         refused = ExtractionError("not counted", blocking=True, category="budget", attempted=False)
-        self.assertFalse(_engine_blocked(engines, mock.Mock(name="claude"), refused, LearnReport()))
+        self.assertFalse(_engine_blocked(engines, mock.Mock(name="claude"), refused, LearnReport(), "s1"))
         engines.block.assert_not_called()
 
     def test_the_users_calls_are_not_reserved_and_count_once(self) -> None:

@@ -30,9 +30,9 @@ from ..store import RecordRow, StoreError
 from .dossier import Dossier, build_dossiers, file_by_work, program_of
 from . import ledger
 from .extractor import ExtractionError, Extractor
-from .state import (FINAL_WAITING_SINCE, MAX_FAILURES, LearnerSettings, LearnerState, chargeable, day_ago,
-                    final_waiting_since)
-from .transcripts import is_delegated_task, line_boundary, read_session
+from .state import (ENGINE_WAIT_SEEN, ENGINE_WAIT_TOTAL, FINAL_WAITING_SINCE, MAX_FAILURES, LearnerSettings, LearnerState,
+                    chargeable, day_ago, final_waiting_since)
+from .transcripts import is_codex_log, is_delegated_task, line_boundary, read_session, session_folder
 
 MIN_TEXT_CHARACTERS = 20
 # The model is asked for under 500 characters and to split larger knowledge; a little over is still kept.
@@ -56,6 +56,9 @@ RELATED_SHARE = 0.25
 LEARNER_AGENT = "learner"
 # In a log's entry: the user asked that the chat not be recorded, or deleted it, so nothing is learned from it.
 NOT_RECORDED = "not_recorded"
+# In a log's entry: it had to wait for its own agent's engine; the log's size when it was last read meanwhile (0:
+# not read). Such a chat is never set aside for its age, and goes when a pass finishes it.
+ENGINE_WAIT = "engine_wait"
 # What some work has not done yet ("not yet deployed"): a record of the moment, not knowledge. A condition
 # that is not about the work ("until the hook is trusted", "not yet in the pending list") is kept.
 _WORK_STATE = re.compile(
@@ -296,6 +299,10 @@ class LearnReport:
     # Model calls by the engine that made them, and engines found unusable during the run (routing, plan step 2).
     engines: Counter = field(default_factory=Counter)
     engine_blocks: dict[str, str] = field(default_factory=dict)
+    # Chats that wait for their own agent's engine, by engine: the names of their logs (``cover``).
+    waiting: dict[str, set[str]] = field(default_factory=dict)
+    # Chats passed over because they are still going on, named as in ``waiting``.
+    still_active: set[str] = field(default_factory=set)
 
     def describe(self, *, dry_run: bool) -> str:
         lines = [
@@ -320,7 +327,11 @@ class LearnReport:
         if dry_run:
             lines.append("Dry run: no model calls were made and nothing was saved.")
             return "\n".join(lines)
-        lines.append(f"Model calls: {self.calls}; sessions deferred by the budget: {self.deferred}.")
+        waiting = sum(map(len, self.waiting.values()))
+        lines.append(f"Model calls: {self.calls}; sessions deferred by the budget: {max(0, self.deferred - waiting)}.")
+        if waiting:
+            lines.append("Waiting for the engine of the agent that did the work: " + ", ".join(
+                f"{name} {len(sessions)}" for name, sessions in sorted(self.waiting.items())) + ".")
         if self.outcomes:
             lines.append("Candidates: " + ", ".join(f"{name} {count}" for name, count in sorted(self.outcomes.items())))
         if self.failed:
@@ -400,7 +411,7 @@ def learn(
         if not right_away and (dry_run or remaining() > 0):
             found.sort(key=_priority(state, moment, quiet_before=settled_since.timestamp()))
         set_aside_before = moment - timedelta(days=SET_ASIDE_DAYS)
-        for log, status in found:
+        for position, (log, status) in enumerate(found):
             entry = state.entry(log)
             if entry.get("identity_conflicts"):
                 report.held.append(entry.get("session_id") or log.stem)
@@ -458,6 +469,20 @@ def learn(
                     break
             if status.st_size <= start:
                 continue
+            if not right_away and status.st_mtime > settled_since.timestamp():
+                report.still_active.add(log.stem)   # also when no call is left to look into it
+            # A log never started and too old was not waiting: it is set aside below.
+            learnable = (recovery or ENGINE_WAIT in entry or entry.get("caught_up_at") or _started(entry)
+                         or status.st_mtime >= set_aside_before.timestamp())
+            if engines is not None and not dry_run and (
+                    right_away or learnable and status.st_mtime <= settled_since.timestamp()):
+                waits_for = engines.waits_for("codex" if is_codex_log(log) else "claude-code")
+                if waits_for and (entry.get(ENGINE_WAIT) == status.st_size or remaining() <= 0):
+                    # Its own agent's engine cannot run now. Read once as it is, for the user's word not to record it,
+                    # and not again: with many waiting, every run would read them all for nothing.
+                    entry.setdefault(ENGINE_WAIT, 0)
+                    _engine_wait(report, waits_for, log)
+                    continue
             if not dry_run and remaining() <= 0:
                 # No transcript reads or cursor transitions after the budget is
                 # exhausted, including freshness checks before setting aside.
@@ -471,10 +496,13 @@ def learn(
                                                    tz=timezone.utc)
             if not recovery and not right_away and active_at > settled_since:
                 report.active += 1
+                report.still_active.add(log.stem)
                 continue
             # Set-aside is for a log never started; one learning already began resumes where it is, since setting it
             # aside would lose its place and catching up would read it again from the start (review 2026-11-13).
+            # Nor for one that had to wait for its agent's engine: "nothing is lost by waiting" (2026-12-25).
             if (not recovery and not right_away and active_at < set_aside_before and not entry.get("caught_up_at")
+                    and ENGINE_WAIT not in entry
                     and not _started(entry) and _set_aside(entry, log, moment, missed=_missed(entry, active_at))):
                 report.set_aside += 1
                 continue
@@ -568,11 +596,17 @@ def learn(
             if route is not None:
                 work_context.update(preferred_engine=route.preferred or "unresolved", route_reason=route.reason)
                 if engine is None:
-                    # Its engine cannot learn now (unusable in this run, or not installed): the chat waits with its
-                    # place kept, while chats on the other engine go on.
+                    # Its engine cannot learn now: the chat waits with its place kept, while chats on the other
+                    # engine go on.
                     with ledger.context(**work_context):
                         ledger.deferred(reason=route.reason, category="engine unavailable")
-                    report.deferred += 1
+                    waits_for = engines.waits_for(session.agent)
+                    if waits_for:
+                        entry[ENGINE_WAIT] = status.st_size
+                        report.ready.pop()
+                        _engine_wait(report, waits_for, log)
+                    else:
+                        report.deferred += 1
                     continue
             if engine is None:
                 raise ExtractionError("no extractor is configured")
@@ -611,9 +645,12 @@ def learn(
                         # The backend itself is unusable: blame no session, stop the run.
                         _pending_review(entry, phase, start, event_index, end, dossiers[-1].end_event_index,
                                         session.session_id, moment, exc)
-                        if _engine_blocked(engines, engine, exc, report):
+                        if _engine_blocked(engines, engine, exc, report, log):
                             continue
                         report.blocked = str(exc)
+                        if engines is not None and engines.all_blocked() and not right_away:
+                            _rest_waits(engines, report, state, found[position + 1:],
+                                        after=set_aside_before.timestamp(), before=settled_since.timestamp())
                         break
                     journal.problem("learning", f"a final pass failed for session {session.session_id}: {exc}")
                     # Validation may fail after settle already counted the completed request. A refusal before any
@@ -712,9 +749,12 @@ def learn(
                     # The backend itself is unusable: keep progress, blame no session, stop the run.
                     _pending_review(entry, phase, int(entry.get("offset", start)), int(entry.get("event_index", 0)),
                                     end, dossiers[-1].end_event_index, session.session_id, moment, exc)
-                    if _engine_blocked(engines, engine, exc, report):
+                    if _engine_blocked(engines, engine, exc, report, log):
                         continue
                     report.blocked = str(exc)
+                    if engines is not None and engines.all_blocked() and not right_away:
+                        _rest_waits(engines, report, state, found[position + 1:],
+                                    after=set_aside_before.timestamp(), before=settled_since.timestamp())
                     break
                 journal.problem("learning", f"a learning call failed for session {session.session_id}: {exc}")
                 if chargeable(exc):
@@ -754,7 +794,32 @@ def learn(
     return report
 
 
-def _engine_blocked(engines: Any, engine: Any, error: ExtractionError, report: LearnReport) -> bool:
+def _engine_wait(report: LearnReport, engine: str, log: Path) -> None:
+    """``log``'s chat waits for ``engine``, with its place kept."""
+
+    report.deferred += 1
+    if session_folder(log, interactive_only=True) is not None:   # not a run a program started
+        report.waiting.setdefault(engine, set()).add(log.stem)
+
+
+def _rest_waits(engines: Any, report: LearnReport, state: LearnerState, rest: list[tuple[Path, Any]], *,
+                after: float, before: float) -> None:
+    """No engine is left, so the run stops: the recent quiet chats it did not come to wait like the others, else
+    one could grow old enough to be set aside while every run stopped before it."""
+
+    for log, status in rest:
+        entry = state.entry(log)
+        if (entry.get(NOT_RECORDED) or not after <= status.st_mtime <= before
+                or status.st_size <= int(entry.get(SETTLED, entry.get("offset", 0)) or 0)):
+            continue
+        waits_for = engines.waits_for("codex" if is_codex_log(log) else "claude-code")
+        if waits_for:
+            entry.setdefault(ENGINE_WAIT, 0)
+            if session_folder(log, interactive_only=True) is not None:
+                report.waiting.setdefault(waits_for, set()).add(log.stem)
+
+
+def _engine_blocked(engines: Any, engine: Any, error: ExtractionError, report: LearnReport, log: Path) -> bool:
     """Whether the run goes on without ``engine``, now unusable: True while another engine can still learn."""
 
     if engines is None or error.category == "budget":
@@ -763,6 +828,7 @@ def _engine_blocked(engines: Any, engine: Any, error: ExtractionError, report: L
     name = getattr(engine, "name", "engine")
     engines.block(name, str(error))
     report.engine_blocks[name] = str(error)[:300]
+    report.waiting.setdefault(name, set()).add(log.stem)
     if engines.all_blocked():
         return False
     report.deferred += 1   # this chat waits for its engine, with its place kept
@@ -1848,7 +1914,8 @@ def _finish(entry: dict[str, Any], session_id: str, end: int, moment: datetime, 
     if settled:
         entry[SETTLED], entry[SETTLED_EVENT_INDEX] = end, event_index
         if complete:
-            entry.pop(FINAL_WAITING_SINCE, None)
+            for name in (FINAL_WAITING_SINCE, ENGINE_WAIT_SEEN, ENGINE_WAIT_TOTAL):
+                entry.pop(name, None)
         previous = (int(entry.get("offset", 0)), int(entry.get("event_index", 0)))
         end, event_index = max((end, event_index), previous)
         entry["final_failures"] = 0
@@ -1856,6 +1923,7 @@ def _finish(entry: dict[str, Any], session_id: str, end: int, moment: datetime, 
         entry.pop("final_last_error", None)
         entry.pop("final_retry_at", None)
         entry.get("pending_reviews", {}).pop("final", None)
+    entry.pop(ENGINE_WAIT, None)
     entry.pop("quick_retry_at", None)
     entry.get("pending_reviews", {}).pop("quick", None)
     pending = list(entry.get("pending_reviews", {}).values())

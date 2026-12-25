@@ -61,6 +61,15 @@ class McpServerTests(unittest.TestCase):
         )
         self.assertTrue(next(tool for tool in tools if tool["name"] == "correct")["annotations"]["destructiveHint"])
 
+    def test_learn_passes_on_the_users_answer_about_the_other_agents_waiting_chats(self) -> None:
+        self.initialize("codex-mcp-client")
+        with mock.patch("knowitall2.hooks.answer_waiting", return_value="Kept.") as kept, \
+                mock.patch("knowitall2.hooks.request_now") as learned:
+            self.assertFalse(self.call("learn", waiting_chats="catch_up").get("isError"))
+            self.assertTrue(self.call("learn", waiting_chats="perhaps")["isError"])
+        kept.assert_called_once_with("claude-cli", "catch_up", by="codex")
+        learned.assert_not_called()
+
     def test_observed_rename_preserves_unrelated_text_scope_and_freshness(self) -> None:
         memory = Memory(self.store, clock=Clock("2026-12-01T12:00:00Z"))
         old = memory.remember(

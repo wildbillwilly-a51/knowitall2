@@ -21,7 +21,7 @@ from ..connected import is_connected, maintenance_turn, renew_maintenance_turn, 
 from ..memory import Memory
 from ..paths import database_path
 from ..store import Store, StoreError, maintenance_pressure
-from . import health, ledger, moments
+from . import cover, health, ledger, moments
 from .dossier import build_dossiers
 from .extractor import (
     ClaudeCliExtractor,
@@ -71,11 +71,17 @@ def run_learn(arguments: argparse.Namespace) -> int:
     if getattr(arguments, "recovery_plan", None) or getattr(arguments, "recover", None):
         from .recovery import run
         return run(arguments)
+    if arguments.enable or arguments.disable or any(getattr(arguments, name, None) is not None
+                                                     for name in _ROUTING_OPTIONS):
+        change = _set_learning if arguments.enable or arguments.disable else _set_routing
+        try:
+            return change(load_settings(to_change=True), arguments)
+        except OSError as exc:
+            print(f"The learning settings could not be changed: {exc}", file=sys.stderr)
+            return 1
+    if getattr(arguments, "waiting_chats", None):
+        return _answer_waiting(arguments.waiting_chats.replace("-", "_"))
     settings = load_settings()
-    if arguments.enable or arguments.disable:
-        return _set_learning(settings, arguments)
-    if any(getattr(arguments, name, None) is not None for name in _ROUTING_OPTIONS):
-        return _set_routing(settings, arguments)
     if arguments.status:
         print(_status(settings))
         return 0
@@ -195,6 +201,10 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
                 moments.set_now({"since": moments.now_iso(), "doing": "filing what it learned"})
                 run = new_run_id()
                 filer = _attached_engine(engines, requested.engines) or _upkeep_engine(engines, extractor)
+                if filer is None:
+                    # The main engine cannot run now: the filing waits for it, as the rest of upkeep does.
+                    share_quietly(store)
+                    return
                 with ledger.context(mode="work-request", trigger="filing after work"):
                     filing = run_catalog(memory=Memory(store, agent=CATALOG_AGENT), engine=filer, state=state,
                                          run=run, budget=min(2, _remaining_budget(work_limits(settings), state, used=0)),
@@ -220,6 +230,10 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
             )
         print(report.describe(dry_run=False))
         _note_learning_backlog(state, settings, blocked=bool(report.blocked or report.engine_blocks))
+        # Whole: this run looked at every chat, so the ones it did not leave waiting no longer wait.
+        for name in cover.paused_engines():
+            cover.note_waiting(name, report.waiting.get(name, ()), whole=not report.blocked,
+                               active=report.still_active)
         if report.calls or report.blocked or report.held:
             moments.add_news(news_entry(report, settings, reason="catch-up", run=run, requests=[]))
         # What the quick pass saved from a chat that will not be settled (learning was off, the log is gone).
@@ -230,7 +244,7 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
         reconcile_questions(store)
         upkeep = filing = None
         expired = credited = 0
-        # Upkeep runs on the primary engine, or on the other one when the primary cannot run now.
+        # Upkeep runs on the primary engine, and waits for it when it cannot run now.
         worker = _upkeep_engine(engines, extractor)
         upkeep_possible = not report.blocked and worker is not None
         if upkeep_possible or settings.maintenance_calls_per_day:
@@ -401,11 +415,11 @@ def _note_learning_backlog(state: LearnerState, settings: LearnerSettings, *, bl
     now = datetime.now(timezone.utc)
     try:
         backlog = state.backlog(quiet_before=(now - timedelta(minutes=settings.settle_minutes)).timestamp(),
-                                remember_waiting=True)
+                                remember_waiting=True, engine_waits=lambda agent: cover.waits_for(agent, settings))
         left = max(0, settings.max_calls_per_day - state.limited_calls_since(day_ago(now)))
         health.observe_learning(now=now, waiting=backlog["waiting"], oldest=backlog["oldest"],
                                 resumed_oldest=backlog["resumed_oldest"], budget_left=left, blocked=blocked,
-                                incomplete=bool(backlog["unreadable"]))
+                                incomplete=bool(backlog["unreadable"] or backlog["engine_wait"]))
     except Exception:
         journal.problem("learning", "Could not record the final-review backlog observation.")
 
@@ -597,7 +611,8 @@ def learn_requests(store, state: LearnerState, settings: LearnerSettings, extrac
     """Learn each requested session right away, and write news of each for the user.
 
     When the engine itself is unusable, every waiting request gets news of
-    that and is dropped; its session is learned by a later run instead.
+    that and is dropped; its session is learned by a later run instead. A
+    chat that waits for its own agent's engine is told of once a pause.
     """
 
     summary = RequestsReport()
@@ -634,8 +649,13 @@ def learn_requests(store, state: LearnerState, settings: LearnerSettings, extrac
                 extractor=extractor, dry_run=False, run=run, right_away=True, quick=quick, engines=engines,
             )
         print(report.describe(dry_run=False))
-        entry = moments.add_news(news_entry(report, settings, reason=chosen["reason"], detail=detail, run=run,
-                                            requests=group))
+        for name, sessions in report.waiting.items():
+            cover.note_waiting(name, sessions, whole=False)
+        entry = news_entry(report, settings, reason=chosen["reason"], detail=detail, run=run, requests=group)
+        if entry["status"] == "waiting" and all([cover.already_told(name) for name in report.waiting]):
+            entry["id"] = ""
+        else:
+            entry = moments.add_news(entry)
         record_learning_run(store, run, report, None, engine=extractor, seconds=time.monotonic() - started,
                             trigger={"reason": chosen["reason"], "detail": detail, "news": entry["id"]})
         moments.done_with(group)
@@ -664,7 +684,9 @@ def news_entry(report: LearnReport, settings: LearnerSettings, *, reason: str, r
             known += 1
         elif outcome.startswith("rejected"):
             turned_down.append({"text": item["text"], "reason": outcome[len("rejected ("):-1]})
-    if report.blocked or (report.engine_blocks and not report.calls):
+    if report.waiting and not report.calls and not report.blocked:
+        status = "waiting"
+    elif report.blocked or (report.engine_blocks and not report.calls):
         status = "stopped"
     elif not report.calls and report.deferred:
         status = "limit"
@@ -695,6 +717,8 @@ def news_entry(report: LearnReport, settings: LearnerSettings, *, reason: str, r
     }
     if report.blocked:
         entry["problem"] = report.blocked
+    elif report.waiting:
+        entry["problem"] = "; ".join(cover.problem(name) for name in report.waiting)
     elif report.engine_blocks:
         # One engine was unusable: its chats wait for a later run while the other engine's went on.
         entry["problem"] = "; ".join(f"{name}: {reason}" for name, reason in report.engine_blocks.items())[:300]
@@ -717,12 +741,18 @@ def record_learning_run(store, run: str, report: LearnReport, upkeep: Maintenanc
     kept = sum(count for name, count in report.outcomes.items() if name in _KEPT)
     rejected = sum(count for name, count in report.outcomes.items() if name.startswith("rejected"))
     sessions = len(report.ready)
+    waiting = sum(map(len, report.waiting.values()))
+    held_back = max(0, report.deferred - waiting)
     if report.blocked:
         outcome, summary = "stopped", f"Learning stopped: {report.blocked}"
         journal.problem("learning", f"learning stopped: {report.blocked}")
     elif not sessions and not report.deferred:
         outcome = "nothing new"
         summary = f"Nothing new to learn from ({report.logs} session logs, {report.active} still active)"
+    elif not report.calls and waiting:
+        outcome = "waiting for agent"
+        summary = "; ".join(f"{len(chats)} chat(s) wait until {cover.NAMES.get(name, name)} is back"
+                            for name, chats in sorted(report.waiting.items()))
     elif not report.calls and report.deferred:
         outcome = "waiting for budget"
         summary = f"{report.deferred} session(s) ready, waiting for the call budget to allow more calls"
@@ -731,8 +761,10 @@ def record_learning_run(store, run: str, report: LearnReport, upkeep: Maintenanc
         noun = "session" if sessions == 1 else "sessions"
         summary = (f"Learned from {sessions} {noun}: {report.calls} model calls, {kept} memories kept, "
                    f"{rejected} candidates rejected")
-        if report.deferred:
-            summary += f"; {report.deferred} waiting for the call budget"
+        if waiting:
+            summary += f"; {waiting} waiting for the agent that did the work"
+        if held_back:
+            summary += f"; {held_back} waiting for the call budget"
     if report.set_aside:
         summary += (f"; {report.set_aside} waiting over {SET_ASIDE_DAYS} days set aside "
                     "(`knowitall2 learn --catch-up` lists them)")
@@ -748,6 +780,8 @@ def record_learning_run(store, run: str, report: LearnReport, upkeep: Maintenanc
         "blocked": report.blocked, "held": report.held, "engine": engine.name, "model": getattr(engine, "model", None) or "",
         "seconds": round(seconds, 1), "usage": dict(report.usage), "set_aside": report.set_aside,
     }
+    if report.waiting:
+        details["waiting"] = {name: len(chats) for name, chats in report.waiting.items()}
     if report.engines:
         details["engines"] = dict(report.engines)   # model calls by the engine that made them (routing, step 2)
     if report.engine_blocks:
@@ -982,7 +1016,7 @@ def primary_engine(settings: LearnerSettings, model: str | None = None):
 
 
 def _upkeep_engine(engines, extractor):
-    """Upkeep's engine: the primary, or the other engine when the primary is paused or unusable now."""
+    """Upkeep's engine: the primary, or None while it is paused or unusable now (upkeep waits for it)."""
 
     if engines is None:
         return extractor
@@ -1005,7 +1039,7 @@ def adopt_current_model() -> str | None:
     A model the user chose stays (review 2026-10-24, F-33): only a default that went out of date moves.
     """
 
-    settings = load_settings()
+    settings = load_settings(to_change=True)
     if settings.model_chosen is True:
         return None
     if settings.backend == "claude-cli" and settings.model in FORMER_CLAUDE_MODELS:
@@ -1030,7 +1064,7 @@ def adopt_current_daily_limit() -> int | None:
     A limit the user set stays (``daily_limit_chosen``); only one still at an earlier default moves.
     """
 
-    settings = load_settings()
+    settings = load_settings(to_change=True)
     current = LearnerSettings().max_calls_per_day
     if settings.daily_limit_chosen or settings.max_calls_per_day not in FORMER_DAILY_LIMITS \
             or settings.max_calls_per_day == current:
@@ -1109,13 +1143,29 @@ def _set_routing(settings: LearnerSettings, arguments: argparse.Namespace) -> in
     return 0
 
 
+def _answer_waiting(said: str) -> int:
+    """The user's answer from the command line about the chats that wait for a paused engine."""
+
+    from ..hooks import answer_waiting
+
+    paused = cover.answerable()
+    if len(paused) == 2:
+        print("Claude Code and Codex are both paused, so neither can learn the other's chats. They wait.")
+        return 1
+    if not paused:
+        print("No chats are waiting for an agent: neither Claude Code nor Codex is paused.")
+        return 0
+    print(answer_waiting(paused[0], said, by="cli"))
+    return 0
+
+
 def _routing_line(settings: LearnerSettings) -> str:
     codex = f"{settings.codex_model or 'its everyday model'} at {settings.codex_effort} effort"
     if not settings.route_by_source:
-        return (f"Routing: off; every chat learns on {_engine_name(settings.backend)}, or on the other engine when "
-                f"it cannot run.")
+        return (f"Routing: off; every chat learns on {_engine_name(settings.backend)}, and waits while it cannot "
+                "run.")
     return (f"Routing: on; Claude Code chats learn on Claude ({settings.claude_model}), Codex chats on Codex "
-            f"({codex}); either engine takes over when the other is missing or paused.")
+            f"({codex}); while one cannot run its chats wait, unless you let the other one learn them.")
 
 
 def configure_learning(
@@ -1467,4 +1517,8 @@ def _status(settings) -> str:
         f"Memories awaiting source review: {source_pending}; transcript identity conflicts: "
         f"{phases['identity_conflicts']}; history repairs held: {phases['history_holds']}",
         *([f"Backend paused until {paused['retry_at']}: {paused['reason']}"] if paused else []),
+        *(f"Chats waiting for {cover.NAMES[name]}: {cover.waiting(name)}"
+          + (f"; {cover.NAMES[cover.other(name)]} learns them meanwhile, as you chose" if cover.covered(name) else
+             " (`knowitall2 learn --waiting-chats catch-up` lets the other agent's engine learn them until it is back)")
+          for name in cover.paused_engines()),
     ])
