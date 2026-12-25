@@ -144,17 +144,20 @@ def _request_update(handler: Any, store: Store, body: dict[str, Any], session: d
 
 
 def _server_update(handler: Any, store: Store, body: dict[str, Any], session: dict[str, Any]) -> dict[str, Any]:
-    """Look for a new version of this server, install the one on offer, or go back to the one before."""
+    """Look for a new version of this server, install the one on offer, go back, or choose where updates come from."""
 
     updates = handler.server.self_update
     if body == {"action": "check"}:
         if not updates.enabled:
             raise MemoryInputError("This server has no updater, so it is updated by hand.")
         updates.check()
+    elif body.get("action") == "source" and {"address"} <= set(body) - {"action"} <= {"address", "key"}:
+        updates.choose_source(body["address"], body.get("key"))
+        updates.check()
     elif set(body) == {"action", "version"} and isinstance(body["action"], str) and isinstance(body["version"], str):
         updates.request(body["action"], body["version"], by=session.get("username") or "admin")
     else:
-        raise MemoryInputError("Say what to do: check, install a version, or roll back to one.")
+        raise MemoryInputError("Say what to do: check, install a version, roll back to one, or choose a source.")
     return {"ok": True, "server_update": updates.view()}
 
 

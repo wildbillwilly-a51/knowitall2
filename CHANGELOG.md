@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.32.0 (2026-12-25)
+
+- **You choose where a server's updates come from.** On the server's
+  dashboard, **This server** now has an address: an update server, with a key
+  if it asks for one, or a public GitHub repository that offers server
+  releases. It can be changed at any time. A release is installed only when it
+  is signed with a KnowItAll2 release key, wherever it came from, and a key is
+  never sent to GitHub.
+- **One standard way to set up a server.** `deploy/install_server.py`
+  downloads the newest signed release from the address you name and starts it
+  with its updater, so a new server has **Update this server** from the start.
+  A server built with `deploy/compose.yaml` moves over with its data; building
+  it yourself still works. See `docs/server.md`.
+
 ## 0.31.0 (2026-12-25)
 
 - **A chat is learned by the agent that did the work, and no other agent

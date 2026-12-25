@@ -35,7 +35,9 @@ jobs:
         run: python -B -m unittest discover -s tests -q
       - name: Validate Compose configuration
         if: runner.os == 'Linux'
-        run: docker compose -f deploy/compose.yaml config --quiet
+        run: |
+          docker compose -f deploy/compose.yaml config --quiet
+          docker compose -f deploy/server.compose.yaml config --quiet
       - name: Build server image
         if: runner.os == 'Linux'
         run: docker build -f deploy/Dockerfile .

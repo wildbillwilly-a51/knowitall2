@@ -1,4 +1,5 @@
-# The KnowItAll2 server. From the KnowItAll2 folder, start it with:
+# The KnowItAll2 server, built from this source and without one-click updates. For a server that is updated from its
+# dashboard, use deploy/install_server.py instead (docs/server.md). From the KnowItAll2 folder, start this one with:
 #   docker compose -f deploy/compose.yaml up -d --build
 # With the default binding, open http://127.0.0.1:4191/ and create the admin account with the one-time setup code the server
 # prints in its log:

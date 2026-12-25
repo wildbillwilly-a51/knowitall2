@@ -474,6 +474,35 @@ document.addEventListener('click', async (event) => {
   }
 });
 
+// Where the server's own updates come from: an update server or a GitHub repository, and a key if it asks for one.
+document.addEventListener('submit', async (event) => {
+  const form = event.target.closest('#server-source');
+  if (!form) return;
+  event.preventDefault();
+  const token = state.gen;
+  const key = form.elements.forget?.checked ? '' : form.elements.key.value.trim() || null;
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    const answer = await askServer('/dashboard/api/server/update', { action: 'source', address: form.elements.address.value, key });
+    const update = answer.server_update;
+    toast(update.check_failed ? `Saved, but no answer that can be used: ${update.check_failed}`
+      : update.available ? `Saved. Version ${update.available.version} is available.`
+      : update.source.addresses.length ? 'Saved. Updates come from there now.' : 'Saved. No address is set.', Boolean(update.check_failed));
+    const slot = document.getElementById('server-update');
+    if (token === state.gen && slot) {
+      slot.innerHTML = part(serverUpdate(update));
+      slot.dataset.seen = JSON.stringify(update);
+      slot.tabIndex = -1;
+      slot.focus({ preventScroll: true });
+    }
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+});
+
 // "Update now", and whether new versions go in by themselves, wherever Home shows them (this computer's app only).
 document.addEventListener('click', async (event) => {
   const button = event.target.closest('[data-update-now], [data-update-auto]');
@@ -3563,19 +3592,38 @@ function serverUpdate(update) {
   else if (update.requested) words = html`<span class="chip warn">update requested</span><span class="muted small">it starts within a few seconds</span>`;
   else if (available) words = html`<span class="chip warn">version ${available.version} available</span><span class="muted small">on ${update.version}</span>`;
   else if (update.check_failed) words = html`<span class="muted small">version ${update.version} · could not check for a new version (${update.check_failed})</span>`;
+  else if (!update.source.addresses.length) words = html`<span class="chip warn">no update address</span><span class="muted small">version ${update.version}; say below where updates come from</span>`;
   else if (!update.checked_at) words = html`<span class="muted small">version ${update.version} · not checked yet</span>`;
   else words = html`<span class="chip ok">up to date</span><span class="muted small">version ${update.version}, checked ${timeTag(update.checked_at)}</span>`;
   const failed = last && (last.state === 'failed' || last.state === 'rolled_back' || last.state === 'interrupted');
   return html`<div class="card-head"><h2 id="server-update-title">This server</h2><span class="btn-row">
       ${!busy && update.updater && available ? button('install', available.version, 'Update this server') : ''}
-      ${!busy ? button('check', '', 'Check now') : ''}</span></div>
+      ${!busy && update.source.addresses.length ? button('check', '', 'Check now') : ''}</span></div>
     <p class="computer-line">${words}</p>
     ${last && !busy ? html`<p class="computer-line">${failed ? html`<span class="chip bad">the last update did not work</span>` : ''}<span class="muted small">${last.state === 'interrupted' ? 'It was cut off part-way. You can try again.'
       : last.message || (last.state === 'reverted' ? `Went back to ${last.version}.` : `Updated to ${last.version}.`)}${last.at ? html` · ${timeTag(last.at)}` : ''}</span></p>` : ''}
     ${available && available.notes && !busy ? html`<details class="disclose"><summary>What is new in ${available.version}</summary><div class="details-box server-notes">${available.notes}</div></details>` : ''}
     ${back && !busy && update.updater ? html`<p class="computer-line">${button('rollback', back.version, `Go back to ${back.version}`, back.restores_data
       ? `Go back to version ${back.version}? The shared memory also goes back to how it was just before the update. Computers send again what they still have.`
-      : `Go back to version ${back.version}? Everything saved since the update stays.`)}</p>` : ''}`;
+      : `Go back to version ${back.version}? Everything saved since the update stays.`)}</p>` : ''}
+    ${busy ? '' : serverSource(update.source)}`;
+}
+
+function serverSource(source) {
+  const shown = source.addresses.map((address) => address.replace('https://', ''));
+  return html`<details class="disclose" id="server-source-box"><summary>${shown.length ? `Updates come from ${listWords(shown)}` : 'Choose where updates come from'}</summary>
+    <form class="details-box" id="server-source">
+      <label for="source-address">Address</label>
+      <input class="input mt-6 wide" id="source-address" name="address" autocomplete="off" spellcheck="false" maxlength="2000"
+        placeholder="${source.own.length ? 'leave empty for the built-in address' : 'https://…'}" value="${source.chosen ? source.addresses.join(', ') : ''}">
+      <p class="faint small">An update server, like https://updates.example.com, or a GitHub repository, like https://github.com/owner/repository. More than one: put a comma between them; they are asked in that order.</p>
+      <div class="mt-12"><label for="source-key">Key, if the update server asks for one</label>
+      <input class="input mt-6 wide" id="source-key" name="key" type="password" autocomplete="off" maxlength="2048"
+        placeholder="${source.key ? 'a key is saved; leave empty to keep it' : 'no key'}">
+      <p class="faint small">A key stays on this server and is never sent to GitHub. Changing the address forgets the old key.</p>
+      ${source.key ? html`<label><input type="checkbox" name="forget"> Forget the saved key</label>` : ''}</div>
+      <div class="mt-12"><button type="submit" class="btn small">Save and check</button></div>
+    </form></details>`;
 }
 
 function updateAllButton(updates) {
@@ -3592,13 +3640,16 @@ function refreshUpdateControls(id, content) {
 function refreshServerUpdate(update) {
   const slot = document.getElementById('server-update');
   if (!slot || !update || slot.querySelector('button:disabled')) return;
+  // An address being typed stays, unless an update starts: the form goes away then.
+  if (slot.querySelector('#server-source-box')?.open && !update.working && !update.requested) return;
   const seen = JSON.stringify(update);
   if (slot.dataset.seen === seen) return;
   slot.dataset.seen = seen;
-  const open = slot.querySelector('details')?.open;
+  const notes = () => slot.querySelector('.server-notes')?.closest('details');
+  const open = notes()?.open;
   const focused = document.activeElement?.dataset?.serverUpdate;
   slot.innerHTML = part(serverUpdate(update));
-  if (open && slot.querySelector('details')) slot.querySelector('details').open = true;
+  if (open && notes()) notes().open = true;
   if (focused) slot.querySelector(`[data-server-update="${focused}"]`)?.focus({ preventScroll: true });
 }
 

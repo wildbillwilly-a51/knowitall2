@@ -263,6 +263,140 @@ class SelfUpdateTests(unittest.TestCase):
             self.assertIn("update-settings.json", updates.view()["check_failed"], settings)
             self.assertIsNone(updates.view()["available"])
 
+    def test_an_administrator_chooses_where_updates_come_from(self) -> None:
+        self.status()
+        other = Gateway(self)
+        other.offer("1.6.0")
+        self.gateway.offer("1.5.0")
+        updates = self.updates()
+        self.assertEqual(updates.view()["source"],
+                         {"addresses": [self.gateway.address], "chosen": False, "own": [self.gateway.address], "key": False})
+        updates.choose_source(f" {other.address}/ ", "upd1.secret\n")
+        self.assertIsNone(updates.view()["available"])
+        updates.check()
+        shown = updates.view()
+        self.assertEqual(shown["available"]["version"], "1.6.0")
+        self.assertEqual(shown["source"], {"addresses": [other.address], "chosen": True, "own": [self.gateway.address], "key": True})
+        self.assertNotIn("upd1.secret", json.dumps(shown))
+        self.assertEqual({key for _, key in other.asked}, {"Bearer upd1.secret"})
+        settings = self.home / "updates" / "update-settings.json"
+        self.assertEqual(json.loads(settings.read_text(encoding="utf-8")),
+                         {"schema": 1, "channel": "stable", "origins": [other.address]})
+        # The key stays with its address, is forgotten on request, and never goes to another address.
+        updates.choose_source(other.address)
+        self.assertTrue(updates.view()["source"]["key"])
+        updates.choose_source(other.address, "")
+        self.assertFalse(updates.view()["source"]["key"])
+        updates.choose_source(other.address, "upd1.secret")
+        updates.choose_source(self.gateway.address)
+        updates.check()
+        self.assertEqual({key for _, key in self.gateway.asked}, {None})
+        updates.choose_source("")
+        self.assertFalse(settings.exists())
+        self.assertEqual(updates.view()["source"]["addresses"], [self.gateway.address])
+        # The channel is kept.
+        settings.write_text('{"schema": 1, "channel": "beta"}', encoding="utf-8")
+        updates.choose_source("")
+        self.assertEqual(json.loads(settings.read_text(encoding="utf-8")), {"schema": 1, "channel": "beta", "origins": []})
+
+    def test_addresses_and_keys_that_cannot_be_used_change_nothing(self) -> None:
+        self.status()
+        updates = self.updates()
+        for address in ("http://updates.example.com", "updates.example.com", "https://a.example/path", "https://me@a.example",
+                        "https://a.example?x=1", "https://github.com", "https://github.com/owner", "https://github.com/owner/..",
+                        "https://github.com/owner/repo/tree/main", "http://github.com/owner/repo", "https://a.example:port", 4, None,
+                        ",".join(f"https://{number}.example" for number in range(9))):
+            with self.subTest(address=address), self.assertRaises(MemoryInputError):
+                updates.choose_source(address)
+        for address, key in (("https://a.example", "two words"), ("https://a.example", "kéy"), ("https://a.example", 5),
+                             ("https://a.example", "x" * 3000), ("https://github.com/owner/repo", "upd1.secret")):
+            with self.subTest(key=key), self.assertRaises(MemoryInputError):
+                updates.choose_source(address, key)
+        self.status(state="working")
+        with self.assertRaisesRegex(MemoryInputError, "under way"):
+            updates.choose_source("https://a.example")
+        self.assertEqual([path.name for path in (self.home / "updates").iterdir()], ["update-status.json"])
+
+    def test_a_github_repository_offers_updates_and_never_sees_the_key(self) -> None:
+        self.status()
+        site = Gateway(self)
+        site.offer("1.5.0")
+        folder = "/owner/repo.x/app-updates/updates"
+        site.answers = {f"{folder}/channels/stable.json": site.answers["/v1/channels/stable"],
+                        f"{folder}/releases/1.5.0/stable/manifest.json": site.answers["/v1/releases/1.5.0/stable/manifest.json"]}
+        updates = self.updates()
+        with mock.patch.object(self_update, "GITHUB_FILES", site.address):
+            updates.choose_source(f"{self.gateway.address}, https://GitHub.com/Owner/Repo.X.git", "upd1.secret")
+            self.gateway.answers["/v1/channels/stable"] = 503
+            updates.check()
+        shown = updates.view()
+        self.assertEqual(shown["available"]["version"], "1.5.0")
+        self.assertEqual(shown["source"]["addresses"], [self.gateway.address, "https://github.com/owner/repo.x"])
+        self.assertEqual({key for _, key in self.gateway.asked}, {"Bearer upd1.secret"})
+        self.assertEqual({key for _, key in site.asked}, {None})
+
+    def test_a_gateway_that_asks_for_a_key_is_named_as_such(self) -> None:
+        self.status()
+        self.gateway.answers["/v1/channels/stable"] = 401
+        updates = self.updates()
+        updates.check()
+        self.assertIn("it asks for a key", updates.view()["check_failed"])
+        updates.choose_source(self.gateway.address, "wrong")
+        updates.check()
+        self.assertIn("it did not accept the key", updates.view()["check_failed"])
+
+    def test_an_answer_from_the_address_before_is_not_kept(self) -> None:
+        self.status()
+        self.gateway.offer("1.5.0")
+        updates = self.updates()
+        latest = updates._latest
+        with mock.patch.object(updates, "_latest", side_effect=lambda *given: (updates.choose_source("https://a.example"), latest(*given))[1]):
+            updates.check()
+        self.assertEqual((updates.view()["available"], updates.view()["checked_at"]), (None, None))
+
+    def test_a_key_entered_during_a_check_is_not_sent_to_the_addresses_before(self) -> None:
+        second, new = Gateway(self), Gateway(self)
+        updates = SelfUpdate(self.home, self.product)
+        updates.choose_source(f"{self.gateway.address} {second.address}")
+        fetch = updates._fetch
+
+        def slow(origin: str, *given: object) -> object:
+            if origin == self.gateway.address:
+                updates.choose_source(new.address, "upd1.new")
+                raise self_update.UpdateError("it did not answer")
+            return fetch(origin, *given)
+
+        with mock.patch.object(updates, "_fetch", side_effect=slow):
+            updates.check()
+        self.assertEqual({key for _, key in second.asked}, {None})
+        updates.check()
+        self.assertEqual({key for _, key in new.asked}, {"Bearer upd1.new"})
+
+    def test_a_key_is_only_paired_with_the_address_it_was_saved_for(self) -> None:
+        updates = SelfUpdate(self.home, self.product)
+        updates.choose_source("https://a.example")
+        key, changed = updates._key, []
+
+        def between() -> str:  # the setup script, another process, changes both while they are being read
+            if not changed:
+                changed.append(updates.choose_source("https://b.example", "upd1.b"))
+            return key()
+
+        with mock.patch.object(updates, "_key", side_effect=between), mock.patch.object(updates, "_source_view", return_value={"addresses": []}):
+            self.assertEqual(updates._source_and_key(), (["https://b.example"], "stable", "upd1.b"))
+
+    def test_an_image_without_an_address_waits_for_one(self) -> None:
+        self.status()
+        self.write_product(gateways=[])
+        updates = self.updates()
+        updates.check()
+        shown = updates.view()
+        self.assertEqual((shown["source"]["addresses"], shown["checked_at"], shown["check_failed"]), ([], None, None))
+        self.gateway.offer("1.5.0")
+        updates.choose_source(self.gateway.address)
+        updates.check()
+        self.assertEqual(updates.view()["available"]["version"], "1.5.0")
+
     def test_text_that_cannot_be_sent_on_is_repaired(self) -> None:
         self.gateway.offer("1.5.0", notes="new \ud800 things", released="\udfff")
         self.status(state="failed", message="no \ud800 luck")
@@ -321,6 +455,12 @@ class SelfUpdateTests(unittest.TestCase):
         for body in ({}, {"action": "install"}, {"action": "check", "version": "99.0.0"}, {"action": ["install"], "version": "1"},
                      {"action": "install", "version": "99.0.0"}):  # nothing was checked yet
             self.assertEqual(browser.request("POST", PATH, body)[0], 400, body)
+        for body in ({"action": "source"}, {"action": "source", "address": "http://a.example"},
+                     {"action": "source", "address": "", "version": "1"}, {"action": "source", "address": "", "key": 4}):
+            self.assertEqual(browser.request("POST", PATH, body)[0], 400, body)
+        status, answer, _ = browser.request("POST", PATH, {"action": "source", "address": self.gateway.address, "key": None})
+        self.assertEqual((status, answer["server_update"]["source"]["chosen"], answer["server_update"]["available"]["version"]),
+                         (200, True, "99.0.0"))
         status, answer, _ = browser.request("POST", PATH, {"action": "check"})
         self.assertEqual((status, answer["server_update"]["available"]["version"]), (200, "99.0.0"))
         shown = browser.request("GET", "/dashboard/api/overview")[1]["server_update"]

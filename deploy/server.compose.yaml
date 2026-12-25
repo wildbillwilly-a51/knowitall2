@@ -1,0 +1,62 @@
+# The KnowItAll2 server with one-click updates. deploy/install_server.py sets it up and copies this file to the
+# server's own folder as compose.yaml; see docs/server.md.
+#
+# Your settings go in the .env file beside it, which updates leave alone. After changing one:
+#   docker compose up -d
+name: knowitall2
+
+services:
+  knowitall2:
+    # The updater moves this name to each version it installs, so "docker compose up -d" keeps the installed one.
+    image: knowitall2-server:installed
+    container_name: knowitall2-server
+    pull_policy: never
+    restart: unless-stopped
+    ports:
+      - "${KNOWITALL2_BIND_ADDRESS:-127.0.0.1}:${KNOWITALL2_PORT:-4191}:8080"
+    volumes:
+      # The memories, the admin account, and the backups live here. Deleting this volume erases them.
+      - knowitall2-data:/data
+    environment:
+      # Behind a reverse proxy: its address or network, such as 172.18.0.0/16.
+      KNOWITALL2_TRUSTED_PROXY: "${KNOWITALL2_TRUSTED_PROXY:-}"
+      # Forgot the admin password and lost the recovery code? Any new value removes the admin account, once.
+      KNOWITALL2_RESET_ADMIN: "${KNOWITALL2_RESET_ADMIN:-}"
+    read_only: true
+    tmpfs:
+      - /tmp
+    networks: [server]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  # Installs the updates asked for on the dashboard. It is the only part that can reach Docker; it has no port.
+  updater:
+    image: knowitall2-server:installed
+    container_name: knowitall2-updater
+    pull_policy: never
+    restart: unless-stopped
+    user: "0:0"
+    entrypoint: ["/usr/local/bin/app-updater"]
+    command: []
+    healthcheck:
+      disable: true
+    environment:
+      APP_UPDATER_CONTAINER: knowitall2-server
+      APP_UPDATER_DATA: /data
+      APP_UPDATER_STATE: /var/lib/app-updater
+    volumes:
+      - knowitall2-data:/data
+      - updater-state:/var/lib/app-updater
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks: [updater]
+
+networks:
+  server: {}
+  updater: {}
+
+volumes:
+  # The same volume as a server built with deploy/compose.yaml, so moving to this setup keeps its data.
+  knowitall2-data: {}
+  updater-state: {}

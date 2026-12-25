@@ -24,23 +24,43 @@ computer.
 ## 1. Start the server
 
 Copy this KnowItAll2 folder (the one holding `src/` and `deploy/`) to that
-computer, then, inside it:
+computer. Then, inside it, name the address the server comes from:
 
 ```bash
-docker compose -f deploy/compose.yaml up -d --build
+sudo python3 deploy/install_server.py --from ADDRESS
 ```
 
-This builds a small image and starts the server on loopback port 4191.
-Keep this default for first-time admin setup, then configure
-[remote access](#reaching-the-server) if needed.
+`ADDRESS` is one of these; whoever gave you KnowItAll2 tells you which:
+
+- a public GitHub repository that offers server releases, such as
+  `https://github.com/owner/repository`;
+- an update server, such as `https://updates.example.com`. If it wants a key,
+  add `--ask-key`; the key is asked for and not shown.
+
+This downloads the newest release, checks that it is signed with a KnowItAll2
+release key, and starts it on loopback port 4191 with its updater beside it.
+New versions then come from the same address, with one click on the dashboard;
+you can [change the address](#updating) there at any time. It needs Python 3.8
+or newer and changes nothing else on the computer.
+
+The server's folder is `/opt/knowitall2` (`--folder` names another). Its
+settings are in the `.env` file there. `--bind`, `--port` and
+`--trusted-proxy` set them; run the same command again with a new value to
+change one. Run again, the setup keeps the installed version, and it stops rather than
+replace another setup that has the same name. Keep the loopback default for first-time admin setup, then
+configure [remote access](#reaching-the-server) if needed.
+
+The ready-made releases are for ordinary 64-bit Intel and AMD computers. On
+another kind, or to build the server from this source yourself, see
+[Building it yourself](#building-it-yourself).
 
 ## 2. Create the admin account
 
 When it starts without an admin account, the server prints a one-time
-**setup code** in its log. Show the log with:
+**setup code** in its log. The setup shows it; to see it again:
 
 ```bash
-docker compose -f deploy/compose.yaml logs knowitall2
+sudo docker logs knowitall2-server
 ```
 
 With the default binding, open `http://127.0.0.1:4191/` on the server.
@@ -82,19 +102,17 @@ The server's page lists the connected agents and when each last checked in.
   The default listens only on loopback. For remote access, use a tunnel, a
   proxy that can reach loopback, or the custom binding below. Use HTTPS
   or an encrypted private network between computers.
-- **Custom binding.** Set `KNOWITALL2_BIND_ADDRESS` to the host interface
-  your clients or proxy can reach. For example:
+- **Custom binding.** Name the address of this computer that your clients or
+  proxy can reach, and another port if you want one:
 
   ```bash
-  KNOWITALL2_BIND_ADDRESS=192.168.1.20 docker compose -f deploy/compose.yaml up -d --build
+  sudo python3 deploy/install_server.py --bind 192.168.1.20 --port 4191
   ```
 
-  This publishes the port on the specified address alone. Set the same value
-  each time you run `docker compose up`, including updates and admin resets.
-  To change the host port, edit the published port under `ports:` in
-  `deploy/compose.yaml` and use it in your URLs, proxy, and tunnels.
+  This publishes the port on that address alone. It is kept in `.env`, so
+  updates leave it as it is.
 - **Through a reverse proxy** with HTTPS, point the proxy at port 4191 and
-  set `KNOWITALL2_TRUSTED_PROXY` in `deploy/compose.yaml` to the proxy's
+  give the setup `--trusted-proxy` with the proxy's
   address or network (for example `172.18.0.0/16` for a proxy in another
   container); name it as narrowly as you can, since the server believes the
   caller's address that address reports. The server then sees each
@@ -156,34 +174,44 @@ can limit recovery. Keep regular backups even when clients share the store.
 
 ## Updating
 
-Replace the KnowItAll2 source with the new version. Reapply your local
-`deploy/compose.yaml` settings, such as a custom port or trusted proxy, to
-the new file. Keep the same Compose project name and existing Docker data
-volume. Supply the same custom bind address if you used one. Run
-`docker compose -f deploy/compose.yaml config` to check the resolved
-configuration, then rebuild:
+On the dashboard, **This server** shows its version. It looks for a new one
+every few hours, or at once with **Check now**. Nothing is installed until you
+choose **Update this server**. The updater then checks the release's
+signature, backs up the data and starts the new version; the server is away
+for about half a minute, and the old version is put back when the new one does
+not start. **Go back** returns to the version before. It keeps everything
+saved since, unless the newer version changed how the data is stored; then the
+dashboard says that the data goes back too.
 
-```bash
-docker compose -f deploy/compose.yaml up -d --build
-```
+**Updates come from ...** on the same card opens where they come from:
 
-Computers with an older or newer KnowItAll2 keep working with it; each one
-uses what both understand.
+- **Address:** an update server, or a public GitHub repository that offers
+  server releases. With more than one, separated by commas, the next is asked
+  when one does not answer.
+- **Key:** only for an update server that asks for one. It stays on this
+  server, is never shown again and is never sent to GitHub. Changing the
+  address forgets it.
 
-This updates the server only.
+The address decides only where a release is fetched. A release is installed
+only when it is signed with a KnowItAll2 release key, wherever it came from.
 
-A server can also be updated from its own dashboard, when its image comes
-with an updater beside it (the App Updates framework: a product file at
-`/etc/app-updates/product.json` in the image, whose `data_layout_file` is
-`data-layout.json`, and an updater container that shares the data volume). The dashboard then shows **This server** with its
-version, **Check now**, **Update this server** when a newer version is out,
- and **Go back** to the version before. The server itself has no access to
-Docker: it only writes the request into the `updates` folder of its data. The
-updater checks the release's signature, backs up the data, starts the new
-version, and puts the old one back when the new one does not start. Going back
-keeps everything saved since, unless the newer version changed how the data is
-stored; then the dashboard says that the data goes back too. The setup in
-`deploy/` has no updater, so its dashboard does not show this.
+The server itself has no access to Docker: it writes the request into the
+`updates` folder of its data, and the updater, a container without a port,
+does the rest.
+
+This updates the server only. Computers with an older or newer KnowItAll2 keep
+working with it; each one uses what both understand.
+
+### Moving a server built with `deploy/compose.yaml`
+
+A server started with `docker compose -f deploy/compose.yaml up -d --build`
+has no updater, so its dashboard does not show **This server**. Run the setup
+from [Start the server](#1-start-the-server) once on that computer. Add
+`--bind`, `--port` and `--trusted-proxy` if you had changed those. It takes
+over the same data volume: the memories, the admin account and the connected
+computers stay.
+
+### Updating the computers
 
 **Update all computers** on the dashboard (or
 **Update this computer** on one computer's page) asks connected computers to
@@ -194,18 +222,20 @@ computer whose version does not have this yet is updated by hand once.
 
 ## Forgot the password and lost the recovery code
 
-In `deploy/compose.yaml`, set `KNOWITALL2_RESET_ADMIN` to any new value, such
-as today's date, and restart with the command above. Only the admin account
-is removed: memories and connected agents are kept. The server prints a new
-setup code in its log (`docker compose -f deploy/compose.yaml logs
-knowitall2`); open the page and create the admin again with it, then empty
-that line. Each value works once, so a value left in place does not reset
-the admin again on the next restart.
+In the `.env` file of the server's folder (`/opt/knowitall2`), add a line
+`KNOWITALL2_RESET_ADMIN=` with any new value, such as today's date, and run
+`sudo docker compose up -d` in that folder. Only the admin account is removed:
+memories and connected agents are kept. The server prints a new setup code in
+its log (`sudo docker logs knowitall2-server`); open the page and create the
+admin again with it. Each value works once, so a value left in place does not
+reset the admin again on the next restart.
 
 ## Stopping or removing the server
 
+In the server's folder:
+
 ```bash
-docker compose -f deploy/compose.yaml down
+sudo docker compose down
 ```
 
 stops it and keeps its data. Adding `--volumes` also deletes the data. Each
@@ -217,3 +247,21 @@ Set up the admin with the setup code from its log, make a join code for each
 agent, and run `knowitall2 server connect` on each computer as its sync
 message says. Each computer then sends all of its memories to the new
 server at its next sync.
+
+## Building it yourself
+
+`deploy/compose.yaml` builds the server from this source and runs it without
+an updater, on any computer Docker supports:
+
+```bash
+docker compose -f deploy/compose.yaml up -d --build
+```
+
+Its settings are in that file: `KNOWITALL2_TRUSTED_PROXY`,
+`KNOWITALL2_RESET_ADMIN` and the port. `KNOWITALL2_BIND_ADDRESS` in front of
+the command sets the address to listen on; give the same value every time. Its
+log is `docker compose -f deploy/compose.yaml logs knowitall2`.
+
+To update it, replace the KnowItAll2 source with the new version, put your
+settings back into the new `deploy/compose.yaml`, keep the project name and
+the data volume, and run the same command again.
