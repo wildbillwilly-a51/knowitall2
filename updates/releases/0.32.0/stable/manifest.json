@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "product": "knowitall2",
+  "channel": "stable",
+  "version": "0.32.0",
+  "sequence": 4,
+  "commit": "91d8f294c01b8d8e101a731749910b7f5a28c808",
+  "released": "2026-12-25T23:54:54Z",
+  "state_layout": 5,
+  "notes": "- You choose where a server's updates come from. On the server's dashboard, This server now has an address: an update server, with a key if it asks for one, or a public GitHub repository that offers server releases. It can be changed at any time. A release is installed only when it is signed with a KnowItAll2 release key, wherever it came from, and a key is never sent to GitHub.\n- One standard way to set up a server. deploy/install_server.py downloads the newest signed release from the address you name and starts it with its updater, so a new server has Update this server from the start. A server built with deploy/compose.yaml moves over with its data; building it yourself still works. See docs/server.md.",
+  "images": {
+    "amd64": {
+      "file": "knowitall2-0.32.0-amd64.tar.gz",
+      "sha256": "386f5e1b174ad12b902ba7b8e8b598732f895961d79d8c9d6174c1e3272c7739",
+      "size": 49919956,
+      "reference": "knowitall2-server:0.32.0"
+    }
+  }
+}

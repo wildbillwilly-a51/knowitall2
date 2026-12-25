@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "channel": "stable",
+  "version": "0.32.0",
+  "sequence": 4,
+  "manifest": "updates/releases/0.32.0/stable/manifest.json",
+  "signature": "updates/releases/0.32.0/stable/manifest.json.sig"
+}
