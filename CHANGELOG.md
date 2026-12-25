@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.30.1 (2026-12-25)
+
+Only the server changes; computers work as before.
+
+- **Update the server from its own dashboard.** On a server that has an
+  updater beside it, the dashboard's home page shows "This server": its
+  version, whether a newer one is out and what is new in it, "Update this
+  server", and "Go back" to the version before. The updater checks the
+  release's signature and backs up the data first, and puts the old version
+  back when the new one does not start. The server itself still has no access
+  to Docker. A server without an updater shows nothing new and is updated by
+  hand as before (see `docs/server.md`).
+- **The server's data says which layout it is in** (`data-layout.json`), so
+  that going back to an earlier version only brings back earlier data when it
+  has to.
+
 ## 0.30.0 (2026-12-25)
 
 - **An agent can take over what another chat left unfinished.** Say "pick up

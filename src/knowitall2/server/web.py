@@ -52,7 +52,7 @@ from ..paths import DATABASE_NAME, data_home
 from ..store import Store, StoreError
 from ..sync import SyncError, changes_since, history_matches
 from ..sync import history_witness as sync_history_witness
-from . import API_VERSION, accounts, admin, backups, dashboard, devices, exchange, open_store, relay
+from . import API_VERSION, accounts, admin, backups, dashboard, devices, exchange, open_store, relay, self_update
 
 DEFAULT_PORT = 4191
 MAX_BODY_BYTES = 8 * 1024 * 1024
@@ -195,6 +195,8 @@ class KnowItAll2Server(ThreadingHTTPServer):
     ) -> None:
         self.home = home
         self.database = home / DATABASE_NAME
+        self.self_update = self_update.SelfUpdate(home, clock=clock)
+        self.self_update.mark_layout(opened=False)  # before the upgrade it describes
         store = open_store(self.database)  # create or upgrade before the first request
         try:
             self.admin_was_reset = admin.reset_from_setting(store, reset_value, now=clock())
@@ -203,6 +205,7 @@ class KnowItAll2Server(ThreadingHTTPServer):
             self.epoch = exchange.begin_run(store, home)
         finally:
             store.close()
+        self.self_update.mark_layout(opened=True)
         # While the reset setting is present, the page reminds the user to delete it.
         self.reset_reminder = bool(reset_value and reset_value.strip())
         super().__init__((host, port), ServerHandler)
@@ -313,6 +316,9 @@ class KnowItAll2Server(ThreadingHTTPServer):
         threading.Thread(target=self._housekeeping_loop, daemon=True, name="knowitall2-housekeeping").start()
         if poll_sources:
             threading.Thread(target=self._sources_loop, daemon=True, name="knowitall2-sources").start()
+        if self.self_update.enabled:
+            threading.Thread(target=self.self_update.watch, args=(self._stopping,), daemon=True,
+                             name="knowitall2-self-update").start()
         try:
             self.serve_forever(poll_interval=0.5)
         finally:

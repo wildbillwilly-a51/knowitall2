@@ -170,7 +170,22 @@ docker compose -f deploy/compose.yaml up -d --build
 Computers with an older or newer KnowItAll2 keep working with it; each one
 uses what both understand.
 
-This updates the server only. **Update all computers** on the dashboard (or
+This updates the server only.
+
+A server can also be updated from its own dashboard, when its image comes
+with an updater beside it (the App Updates framework: a product file at
+`/etc/app-updates/product.json` in the image, whose `data_layout_file` is
+`data-layout.json`, and an updater container that shares the data volume). The dashboard then shows **This server** with its
+version, **Check now**, **Update this server** when a newer version is out,
+ and **Go back** to the version before. The server itself has no access to
+Docker: it only writes the request into the `updates` folder of its data. The
+updater checks the release's signature, backs up the data, starts the new
+version, and puts the old one back when the new one does not start. Going back
+keeps everything saved since, unless the newer version changed how the data is
+stored; then the dashboard says that the data goes back too. The setup in
+`deploy/` has no updater, so its dashboard does not show this.
+
+**Update all computers** on the dashboard (or
 **Update this computer** on one computer's page) asks connected computers to
 look for a new version at their next report. Each takes it from the release
 repository it was installed from, never from the server, and one set to

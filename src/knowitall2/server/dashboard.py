@@ -14,7 +14,9 @@ Follow one memory built here from the shared memory: what it learned, and the
 lookups any computer later made that returned it (``_computer_trace``).
 
 The update route asks computers to check for a new version at their next
-report. It uses the signed-in admin session and form token.
+report. The server's own update route (``self_update``) looks for a new version of
+the server, and asks its updater to install it or to go back. Both use the
+signed-in admin session and form token.
 """
 
 from __future__ import annotations
@@ -115,6 +117,7 @@ def _overview(handler: Any, store: Store, query: dict[str, list[str]], match: re
                      "projects": stats["projects"], "systems": systems},
         "computers": found,
         "updates": devices.updates(found),
+        "server_update": handler.server.self_update.view(),
     }
 
 
@@ -138,6 +141,21 @@ def _request_update(handler: Any, store: Store, body: dict[str, Any], session: d
     except devices.ReportError as exc:
         raise api.NotFound(str(exc)) from None
     return {"ok": True, "request": request}
+
+
+def _server_update(handler: Any, store: Store, body: dict[str, Any], session: dict[str, Any]) -> dict[str, Any]:
+    """Look for a new version of this server, install the one on offer, or go back to the one before."""
+
+    updates = handler.server.self_update
+    if body == {"action": "check"}:
+        if not updates.enabled:
+            raise MemoryInputError("This server has no updater, so it is updated by hand.")
+        updates.check()
+    elif set(body) == {"action", "version"} and isinstance(body["action"], str) and isinstance(body["version"], str):
+        updates.request(body["action"], body["version"], by=session.get("username") or "admin")
+    else:
+        raise MemoryInputError("Say what to do: check, install a version, or roll back to one.")
+    return {"ok": True, "server_update": updates.view()}
 
 
 def _computer(handler: Any, store: Store, query: dict[str, list[str]], match: re.Match) -> dict[str, Any]:
@@ -226,11 +244,12 @@ ROUTES: list[tuple[str, Callable[..., Any]]] = [
 
 CHANGES: dict[str, Callable[..., Any]] = {
     "/dashboard/api/computers/update": _request_update,
+    "/dashboard/api/server/update": _server_update,
 }
 
 
 def answer(handler: Any, method: str, path: str, query: dict[str, list[str]]) -> None:
-    """Answer one ``/dashboard/api/`` request (``web.ServerHandler``): signed in; one route changes something."""
+    """Answer one ``/dashboard/api/`` request (``web.ServerHandler``): signed in; the ``CHANGES`` routes change something."""
 
     from .admin_routes import _signed_in
     from .web import RequestError

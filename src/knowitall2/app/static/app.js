@@ -146,6 +146,9 @@ function heartbeat() {
   api('/api/ping').then((data) => {
     document.getElementById('version').textContent = (SERVER ? 'Server version ' : 'Version ') + data.version;
     if (COMPUTER) setOnline(true);
+    // The server was updated under this page: load the new version's page.
+    if (SERVER && state.version && state.version !== data.version) location.reload();
+    state.version = data.version;
   }).catch(() => {});
 }
 
@@ -399,6 +402,19 @@ async function route({ scroll = true, quiet = false } = {}) {
 
 window.addEventListener('hashchange', () => route());
 
+// One of the dashboard's own requests, carrying the signed-in session's form token.
+async function askServer(path, body) {
+  const session = await fetch('/admin/api/state', { cache: 'no-store' }).then((response) => response.json());
+  if (!session.form) throw new AppError('Sign in on the server page first.');
+  const response = await fetch(path, {
+    method: 'POST', cache: 'no-store', body: JSON.stringify(body),
+    headers: { 'Content-Type': 'application/json', 'X-KnowItAll2-Form': session.form },
+  });
+  const answer = await response.json().catch(() => ({}));
+  if (!response.ok) throw new AppError(answer.error || `The server answered ${response.status}.`);
+  return answer;
+}
+
 // The dashboard's "Update all computers" and "Update this computer": a request each computer acts on at its next
 // report. Like the server page's own changes, it carries the signed-in session's form token.
 document.addEventListener('click', async (event) => {
@@ -410,14 +426,7 @@ document.addEventListener('click', async (event) => {
   let queued = false;
   button.disabled = true;
   try {
-    const session = await fetch('/admin/api/state', { cache: 'no-store' }).then((response) => response.json());
-    if (!session.form) throw new AppError('Sign in on the server page first.');
-    const response = await fetch('/dashboard/api/computers/update', {
-      method: 'POST', cache: 'no-store', body: JSON.stringify(target === 'all' ? { all: true } : { computer: target }),
-      headers: { 'Content-Type': 'application/json', 'X-KnowItAll2-Form': session.form },
-    });
-    const answer = await response.json().catch(() => ({}));
-    if (!response.ok) throw new AppError(answer.error || `The server answered ${response.status}.`);
+    await askServer('/dashboard/api/computers/update', target === 'all' ? { all: true } : { computer: target });
     queued = true;
     toast(target === 'all' ? 'Update requested. Computers check when they next report.'
       : 'Update requested. This computer checks when it next reports.');
@@ -433,6 +442,35 @@ document.addEventListener('click', async (event) => {
         (slot.textContent.trim() ? slot : main()).focus({ preventScroll: true });
       }
     }
+  }
+});
+
+// The server's own update, on the dashboard: look for a version, install it, or go back to the one before.
+document.addEventListener('click', async (event) => {
+  const button = event.target.closest('[data-server-update]');
+  if (!button || !SERVER) return;
+  const { serverUpdate: action, version } = button.dataset;
+  if (action === 'rollback' && !window.confirm(button.dataset.confirm)) return;
+  const token = state.gen;
+  button.disabled = true;
+  try {
+    const answer = await askServer('/dashboard/api/server/update', action === 'check' ? { action } : { action, version });
+    const update = answer.server_update;
+    toast(action === 'install' ? `Updating this server to ${version}. It restarts by itself; computers reconnect on their own.`
+      : action === 'rollback' ? `Going back to ${version}. The server restarts by itself.`
+      : update.available ? `Version ${update.available.version} is available.`
+      : update.check_failed ? 'Could not check for a new version.' : 'This server is up to date.');
+    const slot = document.getElementById('server-update');
+    if (token === state.gen && slot) {
+      const hadFocus = slot.contains(document.activeElement) || document.activeElement === document.body;
+      slot.innerHTML = part(serverUpdate(update));
+      slot.dataset.seen = JSON.stringify(update);
+      if (hadFocus) { slot.tabIndex = -1; slot.focus({ preventScroll: true }); }
+    }
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    button.disabled = false;
   }
 });
 
@@ -3477,6 +3515,33 @@ function computerUpdate(item) {
   </p>`;
 }
 
+// The server itself, on the dashboard: only a server that has its updater beside it says anything here.
+function serverUpdate(update) {
+  if (!update) return '';
+  const { available, back, last } = update;
+  const busy = update.working || update.requested;
+  const button = (action, version, label, confirm) => html`<button type="button" class="btn small" data-server-update="${action}" data-version="${version}" data-confirm="${confirm}">${label}</button>`;
+  let words;
+  if (update.working) words = html`<span class="chip learns">updating now</span><span class="muted small">${update.working.message}</span>`;
+  else if (!update.updater) words = html`<span class="chip bad">updater not running</span><span class="muted small">version ${update.version}; it cannot be updated from here until its updater runs again</span>`;
+  else if (update.requested) words = html`<span class="chip warn">update requested</span><span class="muted small">it starts within a few seconds</span>`;
+  else if (available) words = html`<span class="chip warn">version ${available.version} available</span><span class="muted small">on ${update.version}</span>`;
+  else if (update.check_failed) words = html`<span class="muted small">version ${update.version} · could not check for a new version (${update.check_failed})</span>`;
+  else if (!update.checked_at) words = html`<span class="muted small">version ${update.version} · not checked yet</span>`;
+  else words = html`<span class="chip ok">up to date</span><span class="muted small">version ${update.version}, checked ${timeTag(update.checked_at)}</span>`;
+  const failed = last && (last.state === 'failed' || last.state === 'rolled_back' || last.state === 'interrupted');
+  return html`<div class="card-head"><h2 id="server-update-title">This server</h2><span class="btn-row">
+      ${!busy && update.updater && available ? button('install', available.version, 'Update this server') : ''}
+      ${!busy ? button('check', '', 'Check now') : ''}</span></div>
+    <p class="computer-line">${words}</p>
+    ${last && !busy ? html`<p class="computer-line">${failed ? html`<span class="chip bad">the last update did not work</span>` : ''}<span class="muted small">${last.state === 'interrupted' ? 'It was cut off part-way. You can try again.'
+      : last.message || (last.state === 'reverted' ? `Went back to ${last.version}.` : `Updated to ${last.version}.`)}${last.at ? html` · ${timeTag(last.at)}` : ''}</span></p>` : ''}
+    ${available && available.notes && !busy ? html`<details class="disclose"><summary>What is new in ${available.version}</summary><div class="details-box server-notes">${available.notes}</div></details>` : ''}
+    ${back && !busy && update.updater ? html`<p class="computer-line">${button('rollback', back.version, `Go back to ${back.version}`, back.restores_data
+      ? `Go back to version ${back.version}? The shared memory also goes back to how it was just before the update. Computers send again what they still have.`
+      : `Go back to version ${back.version}? Everything saved since the update stays.`)}</p>` : ''}`;
+}
+
 function updateAllButton(updates) {
   return updates?.requestable ? html`<button type="button" class="btn small" data-request-update="all">Update all computers</button>` : '';
 }
@@ -3485,6 +3550,20 @@ function refreshUpdateControls(id, content) {
   const slot = document.getElementById(id);
   const markup = part(content);
   if (slot && !slot.querySelector('button:disabled') && slot.innerHTML !== markup) slot.innerHTML = markup;
+}
+
+// The card keeps its open "What is new" and a focused button while nothing about the update changed.
+function refreshServerUpdate(update) {
+  const slot = document.getElementById('server-update');
+  if (!slot || !update || slot.querySelector('button:disabled')) return;
+  const seen = JSON.stringify(update);
+  if (slot.dataset.seen === seen) return;
+  slot.dataset.seen = seen;
+  const open = slot.querySelector('details')?.open;
+  const focused = document.activeElement?.dataset?.serverUpdate;
+  slot.innerHTML = part(serverUpdate(update));
+  if (open && slot.querySelector('details')) slot.querySelector('details').open = true;
+  if (focused) slot.querySelector(`[data-server-update="${focused}"]`)?.focus({ preventScroll: true });
 }
 
 function computerCard(item) {
@@ -3521,6 +3600,7 @@ VIEWS.home = ((localHome) => async (args, params, token) => {
       <div class="tile"><div class="big">${number(m.active)}</div><div class="what">things known, in ${plural(m.projects, 'project')} and ${plural(m.systems, 'system')}</div></div>
       <div class="tile"><div class="big">${data.server.last_backup ? timeTag(data.server.last_backup) : 'none yet'}</div><div class="what">last backup of the shared memory</div></div>
     </div>
+    ${data.server_update ? html`<section class="card" aria-labelledby="server-update-title" id="server-update">${serverUpdate(data.server_update)}</section>` : ''}
     <section class="card" aria-labelledby="computers-title">
       <div class="card-head"><h2 id="computers-title">Computers</h2><span class="btn-row"><span id="update-all">${updateAllButton(data.updates)}</span><a href="#/computers">All computers</a></span></div>
       <div id="computers">${computersList(data.computers)}</div>
@@ -3530,6 +3610,7 @@ VIEWS.home = ((localHome) => async (args, params, token) => {
     const fresh = await load(token, '/api/overview');
     document.getElementById('computers').innerHTML = part(computersList(fresh.computers));
     refreshUpdateControls('update-all', updateAllButton(fresh.updates));
+    refreshServerUpdate(fresh.server_update);
   };
 })(VIEWS.home);
 
