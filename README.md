@@ -5,7 +5,7 @@ learn about your projects, systems, and preferences, learns more as you work,
 and gives Codex, Claude Code, and other MCP-capable agents the right context
 when they need it, without you having to manage it.
 
-> **Status:** pre-release, version 0.29.0. Source-available: free to install
+> **Status:** pre-release, version 0.30.0. Source-available: free to install
 > and use on your own computers; see [`NOTICE`](NOTICE). Testers: start with [`docs/testing.md`](docs/testing.md).
 
 ## Installing
@@ -49,7 +49,11 @@ KnowItAll2 keeps working when the server is down.
   - `learn`: ask KnowItAll2 to learn from the current session now, such as
     when a task is finished;
   - `sources`: link an outside system so KnowItAll2 polls it (see Linked
-    sources below).
+    sources below);
+  - `pickup`: when you ask an agent to go on with what another chat left
+    unfinished, it finds that chat, in Claude Code or Codex, and says where
+    its log is and how to read it. What the agent reads there goes to that
+    agent's provider, as it was said.
 - A `knowitall2` command with the same operations, plus `stats`, which reports
   memory activity and retrieval counts, and `move`, which files memories
   under the project they are about.

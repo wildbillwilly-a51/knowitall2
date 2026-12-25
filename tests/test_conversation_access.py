@@ -225,6 +225,24 @@ class NotLearnedAgainTests(AccessCase):
         self.assertFalse(transcripts.past_conversations("knowitall2 recall 'conversations search design'"))
         self.assertFalse(transcripts.past_conversations("pytest tests/test_conversations.py", "ok"))
         self.assertTrue(transcripts.past_conversations(r'& "C:\\x\\knowitall2.exe" conversations list'))
+        self.assertFalse(transcripts.past_conversations("cat export/items.jsonl"))
+
+    def test_what_another_chats_log_said_is_not_learned_as_new(self) -> None:
+        name = "7c1d9e20-4b5a-4f6e-9a3b-2d8f0c6e1a55.jsonl"
+        for make in (ClaudeChat, CodexChat):
+            chat = make(self.root, cwd=str(self.here))
+            chat.user("go on with what the other chat did")
+            for command in (f'python read.py "C:\\Users\\x\\.claude\\projects\\p\\{name}"', f"tail -5 ~/.claude/projects/p/{name}",
+                            f"cd ~/.claude/projects/p\ntail -5 \\\n{name}",
+                            f"tail /tmp/knowitall2-pickup/rollout-2026-11-18T08-32-20-{name}", "knowitall2 pickup heron"):
+                chat.runs(command, "The heron pump runs at 40 percent")
+            session, _ = transcripts.read_session(chat.path)
+            self.assertIn("go on with", str(session.events))
+            self.assertNotIn("heron", str(session.events))
+        for tool, given in (("Agent", {"description": "Check it", "prompt": f"See {name}"}),
+                            ("Edit", {"file_path": r"C:\x\src\knowitall2\pickup.py", "new_string": name})):
+            self.assertIsNotNone(transcripts._tool_event(tool, given, "done"), tool)
+        self.assertIsNotNone(transcripts._tool_event("Bash", {"command": r"type src\knowitall2\pickup.py"}, "code"))
 
 
 class CommandLineTests(AccessCase):

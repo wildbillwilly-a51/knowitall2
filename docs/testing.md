@@ -61,6 +61,10 @@ agents you choose. Afterwards:
 - **Conversation history is off until you turn it on.** It stays on this
   computer, in `.knowitall2/history`. What an agent looks up in it becomes
   part of that agent's chat, and so reaches its provider.
+- **When you ask an agent to pick up another chat's work,** it reads that
+  chat's own log, and nothing is redacted first. What it reads reaches its
+  provider: a Claude Code chat picked up in Codex goes to OpenAI, and the
+  other way round to Anthropic. It only happens when you ask.
 - **Searchable copies of memories** are created inside eligible Git projects
   by default. See [project knowledge files](#project-knowledge-files) for
   what those files contain and how to disable them.

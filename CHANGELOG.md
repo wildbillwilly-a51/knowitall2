@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.30.0 (2026-12-25)
+
+- **An agent can take over what another chat left unfinished.** Say "pick up
+  what Codex was doing on the export", or "my last chat ran out of usage, go
+  on with it". The agent finds that chat among the project's Claude Code and
+  Codex chats on this computer, reads what was said and done there, and says
+  in a few lines what it understood, so you need not explain it again.
+  Nothing is saved ahead of time and ordinary chats do not change. What a
+  command shows from that chat's log is not learned a second time.
+  The log is read as it is, so a Claude Code chat picked up in Codex is sent
+  to OpenAI, and the other way round to Anthropic.
+  `knowitall2 pickup` does the same on the command line.
+
 ## 0.29.0 (2026-12-24)
 
 The computers and the server both change. Computers update themselves from

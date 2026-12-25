@@ -95,6 +95,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_conversations(commands)
 
+    pickup = commands.add_parser("pickup", help="find another chat's unfinished work and its log")
+    pickup.add_argument("words", nargs="*", help="what the work was about; without, the newest chats first")
+    pickup.add_argument("--chat", default="", help="the id of the chat to open, from the list")
+    pickup.add_argument("--agent", choices=("claude-code", "codex"), default="")
+    pickup.add_argument("--days", type=int, default=14)
+    pickup.add_argument("--project-path", type=Path, default=None)
+
     importing = commands.add_parser("import", help="import memories from a JSON Lines file (docs/import-format.md)")
     importing.add_argument("file", type=Path)
     importing.add_argument("--dry-run", action="store_true", help="report what would happen; save nothing")
@@ -353,6 +360,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .conversation_command import run as run_conversations
 
         return run_conversations(arguments)
+    if arguments.command == "pickup":
+        from .pickup import run as run_pickup
+
+        return run_pickup(arguments)
     if arguments.command == "source":
         from .sources.command import run as run_source
 

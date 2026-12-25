@@ -484,11 +484,13 @@ def live_read(command: str, output: str = "") -> bool:
     return bool(_LIVE_READ.search(command or "")) or _LIVE_READ_MARKER in (output or "")
 
 
-# What a command showed of past conversations (``knowitall2 conversations``) was learned from when it was said, if at
+# What a command showed of past conversations (``knowitall2 conversations``, a chat's log) was learned from when it was said, if at
 # all: read again it is neither new nor said in this chat.
 PAST_CONVERSATIONS = "[knowitall2 past conversations: not kept]"
 _PAST_READ = re.compile(
-    r"""knowitall2(?:\.exe)?[\\"',\s]+conversations[\\"',\s]+(?:search|show|sources|list|delete)\b""", re.I)
+    r"""knowitall2(?:\.exe)?[\\"',\s]+(?:conversations[\\"',\s]+(?:search|show|sources|list|delete)|pickup(?!\.))\b"""
+    # A chat's own log, which an agent reads to take over that chat's work (``pickup``): it is named after the chat.
+    r"""|(?:rollout-[\dT-]+-)?[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\.jsonl\b""", re.I)
 
 
 def past_conversations(command: str, output: str = "") -> bool:
@@ -498,7 +500,9 @@ def past_conversations(command: str, output: str = "") -> bool:
 def _tool_event(name: str, arguments: dict[str, Any], output: str) -> Event | None:
     if name.startswith(_OWN_TOOL_PREFIX) or name in _SKIPPED_TOOLS:
         return None
-    if past_conversations(json.dumps(arguments, ensure_ascii=False), output):
+    # An edit or a helper agent's task may name a chat's log or that command without showing what is in it.
+    reads = name not in {"Edit", "MultiEdit", "Write", "NotebookEdit", "Agent"}
+    if past_conversations(json.dumps(arguments, ensure_ascii=False) if reads else "", output):
         return None
     if live_read(json.dumps(arguments, ensure_ascii=False), output):
         return None

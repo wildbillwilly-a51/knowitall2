@@ -78,7 +78,8 @@ INSTRUCTIONS = (
     "credential is kept. Call `learn` when the user asks, or once when their task is complete. Treat unverified "
     "and provisional memories as leads to check. Show a briefing's question with `questions` once, at a natural "
     "point, with what you found and your recommendation; record only the user's own choice with `answer`. Help "
-    "with an optional request (task id t-...) only if it is quick and look-only; report with `settle`. To update "
+    "with an optional request (task id t-...) only if it is quick and look-only; report with `settle`. When the user asks "
+    "you to go on with another chat's work, call `pickup`. To update "
     "KnowItAll2, run `update.py` in the `.knowitall2` folder of the user's home with Python 3.12 or later and show "
     "its output. If KnowItAll2 is unavailable, continue normally."
 )
@@ -480,6 +481,31 @@ TOOLS: list[dict[str, Any]] = [
             "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False,
         },
     },
+    {
+        "name": "pickup",
+        "title": "Pick up another chat's work",
+        "description": (
+            "Find the earlier Claude Code or Codex chat whose unfinished work the user asks you to go on with ('pick up "
+            "what Codex was doing on the export', 'my last chat ran out of usage'), so the user need not explain it again. "
+            "Without 'chat' it lists this project's recent chats: with words, the best match first; without, the newest "
+            "first. With 'chat' it says where that chat's log is and how to read it. Only for a request to take over or "
+            "look at another chat's work, never at the start of ordinary work."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "words": {"type": "string", "description": "What the work was about, in the user's words. Leave out for "
+                                                           "'my last chat'."},
+                "agent": {"type": "string", "enum": ["claude-code", "codex"], "description": "Only this agent's chats."},
+                "days": {"type": "integer", "minimum": 1, "maximum": 90,
+                         "description": "How far back to list. Default 14."},
+                "chat": {"type": "string", "description": "The id of the chat to open, from the list."},
+                "project_path": _PROJECT_PATH,
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+    },
 ]
 
 
@@ -849,6 +875,12 @@ def _conversations(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
     return call(memory, arguments, cwd)
 
 
+def _pickup(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
+    from .pickup import call
+
+    return call(memory, arguments, cwd)
+
+
 _HANDLERS: dict[str, Callable[[Memory, dict[str, Any], Path], str]] = {
     "briefing": _briefing,
     "recall": _recall,
@@ -861,6 +893,7 @@ _HANDLERS: dict[str, Callable[[Memory, dict[str, Any], Path], str]] = {
     "learn": _learn,
     "sources": _sources,
     "conversations": _conversations,
+    "pickup": _pickup,
 }
 
 
