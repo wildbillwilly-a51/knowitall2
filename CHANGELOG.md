@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.30.2 (2026-12-25)
+
+- **Passwords are recognized in two more forms.** KnowItAll2 never saves a
+  password, and now also hides one that is piped into a command which reads
+  it from its input (`echo ... | docker login --password-stdin`, `sudo -S`,
+  `passwd` and others), and one kept in a variable whose name does not say so
+  (`$p='...'`), when the same text uses the variable as a password or the
+  value is clearly password-shaped. Ordinary commands, variables and
+  placeholders stay readable. Not recognized: a value that looks like a
+  plain name in a variable that nothing nearby uses as a password.
+
 ## 0.30.1 (2026-12-25)
 
 Only the server changes; computers work as before.

@@ -513,6 +513,136 @@ REFERENCES = [
     "the token is valid for 1 hour",
 ]
 
+# Passwords given through a command's input, or by a variable whose name does not say password (2026-12-24).
+# NAMELIKE could be a host's name, so only its use gives it away; CLEAR is password-shaped on its own.
+NAMELIKE = "Win" + "ter-Sun" + fake(4, string.digits) + "x"
+CLEAR = NAMELIKE + "!"
+WORD = "sword" + "fish"
+
+PIPED_SECRETS = [
+    f"echo {NAMELIKE} | docker login -u bob --password-stdin",
+    f"echo -n '{NAMELIKE}' | docker login -u bob --password-stdin",
+    f'echo "{NAMELIKE}"|podman login --password-stdin',
+    f"echo {WORD} | docker login --password-stdin",
+    f"printf '%s\\n' {NAMELIKE} | docker login --password-stdin",
+    f"printf '{NAMELIKE}\\n' | docker login --password-stdin",
+    f"echo {NAMELIKE} \\\n  | docker login \\\n  --password-stdin",
+    f"echo {NAMELIKE} | tr -d '\\n' | docker login --password-stdin",
+    f"echo {NAMELIKE} | sudo -S systemctl restart nginx",
+    f"echo {NAMELIKE} | sudo -kS -p '' whoami",
+    f"echo {NAMELIKE} | sudo -u root --stdin whoami",
+    f"ssh nas01 \"echo '{NAMELIKE}' | sudo -S reboot\"",
+    f'echo {NAMELIKE} | ssh nas01 "cd /srv && sudo -S docker ps"',
+    f"{{ echo {NAMELIKE}; cat hosts; }} | sudo -S tee /etc/hosts",
+    f"echo {NAMELIKE} | passwd --stdin bob",
+    f'echo -e "{NAMELIKE}\\n{NAMELIKE}" | sudo passwd bob',
+    f"(echo {NAMELIKE}; echo {NAMELIKE}) | smbpasswd -s -a bob",
+    f"echo {NAMELIKE} | cryptsetup open /dev/sdb1 data --key-file=-",
+    f"echo {NAMELIKE} | gpg --batch --passphrase-fd 0 -d a.gpg",
+    f"echo {NAMELIKE} | openssl enc -aes-256-cbc -pass stdin -in a",
+    f"echo {NAMELIKE} | gh auth login --with-token",
+    f"echo {NAMELIKE} | docker secret create db -",
+    f"echo {NAMELIKE} | ConvertTo-SecureString -AsPlainText -Force",
+    f"Write-Output '{NAMELIKE}' | docker login --password-stdin",
+    f"'{NAMELIKE}' | docker login -u bob --password-stdin",
+    f"$out = '{NAMELIKE}' | docker login -u bob --password-stdin",
+    f"sudo -S whoami <<< '{NAMELIKE}'",
+    f"docker login --password-stdin <<EOF\n{NAMELIKE}\nEOF",
+    f"Run `echo hi` first, then `echo {NAMELIKE} | sudo -S reboot`.",
+    f"The echo of it was: echo {NAMELIKE} | sudo -S reboot",
+]
+VARIABLE_SECRETS = [
+    # Clearly password-shaped, with nothing else to say so.
+    f"$p='{CLEAR}'",
+    f'$p = "{CLEAR}"',
+    f"[string]$x = '{CLEAR}'; docker ps",
+    f"p='{CLEAR}'",
+    "$x='P@ss" + "w0rD'",
+    "$x='Summer" + "@2024'",
+    # Used as a password, wherever one is taken; the value may then be any word.
+    f"$pw = '{WORD}'",
+    f"$p='{WORD}'; docker login -u bob -p $p",
+    f"$p='{WORD}'; $s = ConvertTo-SecureString $p -AsPlainText -Force",
+    f"$p='{WORD}'; $s = $p | ConvertTo-SecureString -AsPlainText -Force",
+    f"$p='{WORD}'; $c = New-Object System.Net.NetworkCredential('bob', $p)",
+    f"$p='{WORD}'; $password = $p",
+    f"$env:P='{WORD}'; mysql -u root -p$env:P app",
+    f'p={WORD}; sshpass -p "$p" ssh root@nas01',
+    f"p='{WORD}' && echo \"$p\" | sudo -S reboot",
+    f"p='{WORD}'; docker login --password-stdin <<< \"$p\"",
+    f"export X={WORD}; curl -u bob:$X https://nas01",
+    f"u={WORD}; psql postgres://bob:$u@db/app",
+    f"set P={WORD}\nnet use z: \\\\nas01\\share /user:bob %P%",
+    f"f() {{ mysql -p$q; }}; q={WORD}; f",
+    f'p = "{WORD}"\nclient.connect(host, username="bob", password=p)',
+    f'p = "{WORD}"\nrun(f"sshpass -p {{p}} ssh nas01")',
+    f"$t='{NAMELIKE}'; curl -H \"Authorization: Bearer $t\" https://nas01",
+]
+ORDINARY_COMMANDS = [
+    # Values that are not password-shaped, in variables never used as a password.
+    f"$name='{NAMELIKE}'",
+    f"$p='{WORD}'",
+    "$file='Report-2026-Final.xlsx'",
+    "$update='KB5031234-x64.msu'",
+    "$format='yyyy-MM-ddTHH:mm:ss'",
+    "$user='Bob1@Contoso.com'",
+    "$target='Admin@Nas01'",
+    "$module='Az.Accounts@2.1'",
+    "$image='Postgres@16'",
+    "$color='#FFaa00Bb'",
+    "$account='SRV-File01$'",
+    "$pattern='^Server01Ab$'",
+    '$label="Backup$Date1Ab"',
+    "$cell='Sheet1!A10'",
+    "$page='https://Nas01/x#Part1'",
+    "$message='Build 3 done!'",
+    "if ($a -eq 'Foo1Bar!') { exit }",
+    "p=2222; ssh -p $p nas01",
+    "p='srv/data'; mkdir -p $p",
+    # Variables used as a password, but filled from somewhere else.
+    "$p = Read-Host; docker login -p $p",
+    "$p = Get-Content pw.txt; $s = ConvertTo-SecureString $p -AsPlainText -Force",
+    'p="$(cat pw.txt)"; sshpass -p "$p" ssh nas01',
+    'p=$1; sshpass -p "$p" ssh nas01',
+    "p = sys.argv[1]; connect(password=p)",
+    "p='<your password>'; sshpass -p $p ssh nas01",
+    # Input that is a variable, a command's output, or a placeholder.
+    'echo "$PW" | docker login --password-stdin',
+    'echo "$env:PW" | docker login --password-stdin',
+    "echo %PW% | docker login --password-stdin",
+    'echo "$1" | sudo -S reboot',
+    'echo -e "$PW\\n$PW" | passwd bob',
+    "printf '%s\\n%s\\n' \"$PW\" \"$PW\" | smbpasswd -s bob",
+    'echo "${{ secrets.REGISTRY }}" | docker login --password-stdin',
+    "echo $(cat ~/.docker/pw) | docker login --password-stdin",
+    'echo "$(cat "$file")" | docker login --password-stdin',
+    "echo `cat pw.txt` | docker login --password-stdin",
+    "echo (Get-Content pw.txt) | docker login --password-stdin",
+    "echo $config.registry.pw | docker login --password-stdin",
+    "echo <your password> | sudo -S reboot",
+    'echo "your_password" | docker login --password-stdin',
+    '"echo \'" + pw + "\' | sudo -S reboot"',
+    "f\"echo '{pw}' | sudo -S reboot\"",
+    'docker login --password-stdin <<< "$PW"',
+    "sudo -S reboot <<EOF\n$PW\nEOF",
+    # Ordinary pipes, and other commands' output.
+    "cat pw.txt | docker login --password-stdin",
+    "$p | docker login --password-stdin",
+    "aws ecr get-login-password | docker login -u AWS --password-stdin 123.dkr.ecr.us-east-1.amazonaws.com",
+    "jq -r '.token' auth.json | docker login --password-stdin",
+    "awk -F= 'NR==1' .env | docker login --password-stdin",
+    "awk '{print $2}' | docker login --password-stdin",
+    "echo '{\"a\":1}' | curl -d @- https://nas01/login | jq -r .token | docker login --password-stdin",
+    "echo 'deb http://mirror stable main' | sudo tee /etc/apt/sources.list",
+    "echo hosts | sudo curl -fsSL -d @- https://nas01",
+    "echo hosts | sudo curl -S -d @- https://nas01",
+    "echo bobby | grep -f - /etc/passwd",
+    "echo hello | tee log.txt; sudo -S reboot",
+    'echo "Starting" && docker login --password-stdin < pw.txt',
+    'echo "use --password-stdin instead of -p"',
+    "echo YES | cryptsetup luksFormat /dev/sdb1",
+]
+
 
 class SecretDetectionTests(unittest.TestCase):
     def test_detects_common_secret_shapes(self) -> None:
@@ -636,6 +766,49 @@ class SecretDetectionTests(unittest.TestCase):
             with self.subTest(sample=sample):
                 self.assertTrue(contains_secret(sample))
                 self.assertNotIn(secret, redact(sample))
+
+    def test_passwords_given_through_input_or_a_variable_are_secrets(self) -> None:
+        for sample in PIPED_SECRETS + VARIABLE_SECRETS:
+            with self.subTest(sample):
+                once = redact(sample)
+                self.assertTrue(contains_secret(sample), sample)
+                for value in (NAMELIKE, WORD, "w0rD", "@2024"):
+                    self.assertNotIn(value, once)
+                self.assertEqual([], find_secrets(once), once)
+
+    def test_ordinary_pipes_and_variables_are_not_secrets(self) -> None:
+        for sample in ORDINARY_COMMANDS:
+            with self.subTest(sample):
+                self.assertEqual(sample, redact(sample))
+
+    def test_only_the_password_is_hidden_in_a_pipe_or_a_variable(self) -> None:
+        for sample, expected in {
+            f"echo {NAMELIKE} | docker login -u bob --password-stdin":
+                "echo [REDACTED password] | docker login -u bob --password-stdin",
+            f"echo {NAMELIKE} | gh auth login --with-token": "echo [REDACTED token] | gh auth login --with-token",
+            f"$n='web01'; $p='{WORD}'; docker login -u $n -p $p":
+                "$n='web01'; $p=[REDACTED password]; docker login -u $n -p $p",
+            f"$p='{CLEAR}'; docker ps": "$p=[REDACTED password]; docker ps",
+        }.items():
+            with self.subTest(sample):
+                self.assertEqual(expected, redact(sample))
+
+    def test_pipes_and_variables_are_checked_in_linear_time(self) -> None:
+        # Shapes that would be read again from every start: unclosed quotes and brackets, long pipelines, and
+        # here-documents without a line of their own. Processor time, so that a busy computer fails nothing.
+        size = 50_000
+        for unit in ("echo a|", "echo ", "echo a | sudo -S x;", "echo 'a|", 'echo a|"', "echo $(", "echo $((a)",
+                     "echo `", "(echo a;", "echo a | cat |", 'echo a | cat "', "echo a | sudo -a ", "echo a | sudo -u ",
+                     'echo a | cat "passwd sudo -a --a-file --a-stdin vault login secret', "sudo -S <<< a ",
+                     "sudo -S <<a passwd vault login ", "$a | ", "'a' |", "$a='x';", "a='Aa1!xxxx';",
+                     "$p='x';password=$p;", "PSCredential ,"):
+            for shape, text in {"repeated": ("stdin " + unit * size)[:size],
+                                "spaces": f"stdin {unit}" + " " * size + "1",
+                                "word characters": f"stdin {unit}" + "a" * size}.items():
+                with self.subTest(f"{unit}: {shape}"):
+                    started = time.thread_time()
+                    redact(text)
+                    self.assertLess(time.thread_time() - started, 1.0)
 
     def test_long_texts_are_checked_quickly(self) -> None:
         # A key-name pattern that backtracks takes seconds on 10,000 characters of these.

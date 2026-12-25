@@ -450,24 +450,125 @@ _QUOTES = "\"'`"
 _TRAILING = ".,:;!?)]}" + _QUOTES
 
 
+# A password given to a command through its input: "echo VALUE | docker login --password-stdin". What reads it is
+# decided first: one of these in the stage after the pipe, or before a here-string or here-document.
+_COMMAND_START = (r"^\s*(?:(?:sudo|doas|ssh|plink|docker|podman|kubectl|wsl|pct|lxc|env|su|bash|sh|pwsh|powershell)\b"
+                  r"[^\n]{0,%d}?\s)?[\"'\\]{0,3}(?:/[\w/]{0,64}bin/)?" % _REACH)
+_STDIN_READERS: tuple[tuple[str, tuple[str, ...], re.Pattern[str]], ...] = (
+    ("password", ("stdin",), re.compile(r"(?<![\w-])--(?:[a-z]+-){0,3}pass(?:word|wd|phrase)?-(?:from-)?stdin\b",
+                                        re.IGNORECASE)),
+    ("token", ("with-token", "stdin"), re.compile(
+        r"(?<![\w-])--(?:with-token\b|(?:[a-z]+-){0,3}token-(?:from-)?stdin\b)", re.IGNORECASE)),
+    ("secret", ("stdin",), re.compile(r"(?<![\w-])--(?:[a-z]+-){0,3}(?:secret|key)-(?:from-)?stdin\b", re.IGNORECASE)),
+    # "-" or /dev/stdin given as the password's file, gpg's descriptor 0, and openssl's word for its input
+    ("password", ("-file",), re.compile(
+        r"(?<![\w-])--(?:[a-z]+-){0,3}(?:pass(?:word|wd|phrase)?|token|secret|key)-file(?:=|\s+)"
+        r"(?:-|/dev/stdin)(?![\w\-./])", re.IGNORECASE)),
+    ("password", ("passphrase-fd", "stdin"), re.compile(
+        r"(?<![\w-])(?:--passphrase-fd(?:=|\s+)0\b|-pass(?:in|out)?\s+stdin\b)")),
+    # sudo's own options, before the command it runs: "sudo curl -S" is curl's -S.
+    ("password", ("sudo",), re.compile(
+        r"\bsudo(?:\s+(?:-[A-Za-z]*[ugpChrtTUDR]\s+(?:\\?\"[^\"\n]*\"|'[^'\n]*'|[^\s\-]\S*)"
+        r"|-[A-Za-z]+|--(?!stdin)[a-z][\w\-]*(?:=\S*)?|[A-Za-z_]\w*=\S*)){0,8}?"
+        r"\s+(?:-[A-Za-z]*S[A-Za-z]*|--stdin)(?![\w\-])")),
+    # Programs that read a password whenever their input is not a terminal, as the command and not as an argument
+    # ("grep bob /etc/passwd"), and htpasswd -i.
+    ("password", ("passwd", "cryptsetup", "kinit"), re.compile(
+        _COMMAND_START + r"(?:passwd|smbpasswd|kpasswd|vncpasswd|cryptsetup|kinit"
+        r"|htpasswd\s+(?:-\S+\s+){0,4}?-[A-Za-z]*i[A-Za-z]*)(?![\w.\-/])")),
+    ("password", ("convertto-securestring",), re.compile(r"\bConvertTo-SecureString\b", re.IGNORECASE)),
+    ("secret", ("secret",), re.compile(
+        r"\b(?:docker|podman)\s+secret\s+create\b[^\n]*\s-(?![\w\-])|\bgh\s+secret\s+set\b"
+        r"|\bwrangler\s+secret\s+put\b|\bgcloud\s+secrets\b[^\n]*--data-file(?:=|\s+)-(?![\w\-])")),
+    ("token", ("vault", "glab"), re.compile(
+        r"\bvault\s+login\b[^\n]*\s-(?![\w\-])|\bglab\s+auth\s+login\b[^\n]*--stdin\b")),
+)
+_STDIN_WORDS = frozenset(word for _, words, _ in _STDIN_READERS for word in words)
+# Commands that hand on what they read: "echo VALUE | tr -d '\n' | docker login --password-stdin". Any other's
+# output is its own: in "echo '{...}' | curl -d @- URL | jq -r .token | docker login ...", nothing echoed is secret.
+_PASS_THROUGH = re.compile(r"\s*(?:tr|base64|cat|tee|sed|head|tail|cut|iconv|Out-String)\b")
+_STAGE_REACH = 2 * _REACH
+_STAGES = 5
+_LINE_CONTINUED = r"\\\r?\n|`\r?\n"
+_STAGE = re.compile(r"\s*(?:%s|\"[^\"\n]*+\"|'[^'\n]*+'|[^\n|;&])*+" % _LINE_CONTINUED)
+_PIPE = re.compile(r"(?:[ \t\r]|%s)*+\|(?!\|)" % _LINE_CONTINUED)
+# "(echo VALUE; cat file) | ...": the rest of a group before its pipe.
+_GROUP_PIPE = re.compile(r"\s*(?:;|&&)[^|]{0,%d}?[)}][ \t]*\|(?!\|)" % _REACH)
+# One argument: an earlier marker, a command's output, a template, a quoted text (also with JSON's escaped quotes),
+# or a word. A quote inside a word is part of it ("it's").
+_SHELL_WORD = (
+    r"(?:`[^`\n]*+`"
+    r"|(?:\[REDACTED [^\]\n]{1,40}\]|\$?\((?:[^()\n]|\([^()\n]*+\))*+\)|\"\$\((?:[^()\n]|\([^()\n]*+\))*+\)\""
+    r"|\$?\{\{[^{}\n]*+\}\}|<[^<>\n]{1,80}>|\\\"(?:[^\"\\\n]|\\(?!\"))*+\\\"|\"[^\"\n]*+\"|'[^'\n]*+')[^\s`|;&]*+"
+    r"|[^\s`|;&]++)")
+_WORD = re.compile(_SHELL_WORD)
+_WORD_GAP = r"(?:[ \t]|%s)++" % _LINE_CONTINUED
+_PRINT = re.compile(r"(?:(?<![\w.\-$])|(?<=\\n))(?P<command>echo|printf|Write-Output|Write-Host)"
+                    r"(?P<words>(?:%s%s)++)" % (_WORD_GAP, _SHELL_WORD), re.IGNORECASE)
+_PRINT_COMMAND = re.compile(r"\W*(?:.*\\n)?(?P<command>echo|printf|write-output|write-host)", re.IGNORECASE)
+_PRINT_OPTION = re.compile(r"-(?:[neE]{1,3}|InputObject|NoEnumerate|NoNewline|-)", re.IGNORECASE)
+# PowerShell's own way: a quoted text, or a variable, at the start of a pipeline. "awk '{print $2}' | ..." is not one.
+_PIPED_TEXT = re.compile(r"(?P<value>\\?\"[^\"\n]{0,%d}\"|'[^'\n]{0,%d}'|\$[\w:{}]{1,64})[ \t)]{0,8}\|(?!\|)"
+                         % (_REACH, _REACH))
+_PIPELINE_START = re.compile(r"(?:^|[\n;{(&>`:]|\\n|(?:^|[\s\"';])[$\w:.]{1,64}[ \t]{0,8}=)[ \t]{0,8}$|[\"'`]$")
+_HERE_TEXT = re.compile(r"<<<[ \t]*(?P<value>%s)"
+                        r"|<<-?[ \t]*[\"']?(?P<end>\w{1,64})[\"']?"
+                        r"(?:(?!\\n)[^\n]){0,%d}+(?:\n|\\n)[ \t]*(?P<line>(?:(?!\\n)[^\n])*+)" % (_SHELL_WORD, _REACH))
+_COMMAND_BREAK = re.compile(r"[|;&]|(?<![\\`])(?<![\\`]\r)\n")
+# What a shell fills in: $1, ${NAME}, $cred.Password, $(...), %NAME%, !NAME!
+_EXPANSION = re.compile(
+    r"(?:(?:\$(?:\w+:)?\w+|\$[@*#?])(?:\.[A-Za-z_]\w*(?:\(\))?|\[[^\[\]\s]*\])*|\$\{[^{}]*\}|%\w+%|!\w+!)++")
+_ESCAPES = re.compile(r"\\+[nrt0]|`[nrt0]|%[sbq]")
+_TEMPLATE = re.compile(r"\{[^{}]*\}|\+.*\+", re.DOTALL)   # an f-string's field; '...' + name + '...'
+
+# A variable whose name does not say password is one when the text uses it as one: "$p = 'VALUE'", then
+# "docker login -p $p". Every place that takes a password, and finds a variable there, names one.
+_VARIABLE = re.compile(r"\$\{?(?:(?:env|script|global|local|private|using):)?(?P<shell>[A-Za-z_]\w{0,63})\}?(?!\w)"
+                       r"|%(?P<cmd>[A-Za-z_]\w{0,63})%|\{(?P<field>[A-Za-z_]\w{0,63})\}", re.IGNORECASE)
+_VARIABLE_USES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("password", re.compile(r"\bConvertTo-SecureString\b(?:\s+-[A-Za-z]+(?::\$\w+)?){0,4}\s+"
+                            r"(?P<value>\"?\$[\w:{}]{1,80})", re.IGNORECASE)),
+    ("password", re.compile(r"\b(?:PSCredential|NetworkCredential)\b[^\n;|]{0,%d}?,\s*(?P<value>\"?\$[\w:{}]{1,80})"
+                            % _REACH, re.IGNORECASE)),
+    ("token", re.compile(r"\bbearer\s+(?P<value>[$%{][\w:{}%]{1,80})", re.IGNORECASE)),
+)
+# What stands before a shell's NAME=VALUE; "$" is PowerShell's, and "(" or "," a call's, whose values are quoted.
+_BEFORE_SHELL_NAME = ("", " ", "\t", "\n", ";", "&", "|", "\"", "'", "`")
+_QUOTED_START = re.compile(r"\\?[\"']")
+# "$pw" says password as "$pwd" does, but only for a quoted value: "pw=100" is a pulse's width.
+_PW_NAME = re.compile(r"(?:^|_)pw$", re.IGNORECASE)
+_QUOTED_WORD = re.compile(r"\\?(?P<quote>[\"'])(?P<body>[^\s\"'\\]{8,64})\\?(?P=quote)")
+
+
 def find_secrets(text: str) -> list[SecretFinding]:
     findings = [
         SecretFinding(kind, match.start(), match.end())
         for kind, pattern in _TOKEN_PATTERNS
         for match in pattern.finditer(text)
     ]
+    uses: dict[str, str] = {}   # variables standing where a password goes, and what kind of secret goes there
+    given: list[tuple[str, int, bool]] = []   # variables given a value: the name, where the value starts, and "bare"
     for match in _URL_CREDENTIALS.finditer(text):
+        _note_variable(match.group("value"), "password", uses)
         if not _is_reference(match.group("value"), strict=True) and not _example(match):
             findings.append(SecretFinding("credentials in a URL", match.start(), match.end()))
     ends = _ValueEnds(text)
     for match in _ASSIGNMENT.finditer(text):
         key = match.group("key")
         if not _secret_key(key):
+            if match.group("separator") in ("=", ":="):
+                given.append((key, match.end(), match.end() == match.end("key") + 1
+                              and text[max(0, match.start() - 1):match.start()] in _BEFORE_SHELL_NAME))
             continue
         if match.group("prose") and not _PROSE_KEY.search(key):
             continue
         value = _VALUE.match(text, match.end())
         kind = _kind(key)
+        if value is not None:
+            _note_variable(value.group(), kind, uses)
+            name = value.group().rstrip(_TRAILING + "\\")
+            if match.group("separator") and kind == "password" and len(name) < 65 and _IDENTIFIER.match(name):
+                uses.setdefault(name.lower(), kind)   # code passes a variable by its name: password=p
         if value is None or _is_reference(value.group(), loose=kind != "password", code=not match.group("prose")):
             continue
         if not _fits_key(key, value.group()):
@@ -490,6 +591,7 @@ def find_secrets(text: str) -> list[SecretFinding]:
     for match in _CLI_FLAG.finditer(text):
         kind = _kind(match.group("key"))
         value = match.group("value")
+        _note_variable(value, kind, uses)
         if value.startswith("-") or _is_reference(value, loose=kind != "password"):
             continue
         findings.append(SecretFinding(kind, match.start("value"), ends.end(*match.span("value"))))
@@ -513,6 +615,7 @@ def find_secrets(text: str) -> list[SecretFinding]:
             if not any(word in lowered for word in triggers):
                 continue
             for match in pattern.finditer(text):
+                _note_variable(match.group("value"), "password", uses)
                 if check(match.group("value")) and not _example(match):
                     findings.append(SecretFinding("password", match.start("value"), ends.end(*match.span("value"))))
     for match in _UCI_OPTION.finditer(text) if "option" in lowered else ():
@@ -544,6 +647,15 @@ def find_secrets(text: str) -> list[SecretFinding]:
                                                                                            loose=True):
                     start = match.start(group) + cookie.start("value")
                     findings.append(SecretFinding("session cookie", start, start + len(cookie.group("value"))))
+    if any(word in lowered for word in _STDIN_WORDS):
+        findings.extend(_printed_passwords(text, uses))
+    for kind, pattern in _VARIABLE_USES if given else ():
+        for match in pattern.finditer(text):
+            _note_variable(match.group("value"), kind, uses)
+    for name, start, bare in given:   # after every use is known: a function may use a variable set below it
+        finding = _variable_password(text, name, start, bare, uses)
+        if finding is not None:
+            findings.append(SecretFinding(finding.kind, finding.start, ends.end(finding.start, finding.end)))
     # Two forms may find the same value, as "option key" on a config line of its own.
     return sorted(dict.fromkeys(findings), key=lambda item: (item.start, -item.end))
 
@@ -650,6 +762,170 @@ def _given_shaped(value: str) -> bool:
 
 def _given_passphrase(value: str) -> bool:
     return not _is_reference(value) and (_prose_password(value) or len(value.strip(_QUOTES)) >= 8)
+
+
+def _printed_passwords(text: str, uses: dict[str, str]) -> list[SecretFinding]:
+    """Passwords given to a command through its input; variables given so are added to ``uses``."""
+
+    findings = []
+
+    def judge(kind: str, start: int, end: int) -> None:
+        words = list(_WORD.finditer(text, start, end))
+        for word in words:
+            _note_variables(word.group(), kind, uses)
+        if any(_printed_literal(word.group()) for word in words):
+            findings.append(SecretFinding(kind, start, end))
+
+    for match in _PRINT.finditer(text):
+        pipe = _PIPE.match(text, match.end()) or _GROUP_PIPE.match(text, match.end())
+        kind = _stdin_reader(text, pipe.end()) if pipe else None
+        if kind is None:
+            continue
+        words = list(_WORD.finditer(text, match.start("words"), match.end("words")))
+        command = match.group("command")
+        # "The echo of it is: echo VALUE | ...": the last such command is the one before the pipe.
+        for index in range(len(words) - 2, -1, -1):
+            inner = _PRINT_COMMAND.fullmatch(words[index].group())
+            if inner:
+                command, words = inner.group("command"), words[index + 1:]
+                break
+        while words and _PRINT_OPTION.fullmatch(words[0].group()):
+            words.pop(0)
+        if command.lower() == "printf" and len(words) > 1 and "%" in words[0].group():
+            words.pop(0)
+        if words:
+            judge(kind, words[0].start(), words[-1].end())
+    for match in _PIPED_TEXT.finditer(text):
+        if not _PIPELINE_START.search(text[max(0, match.start() - 80):match.start()]):
+            continue
+        kind = _stdin_reader(text, match.end())
+        if kind is not None:
+            judge(kind, *match.span("value"))
+    position = 0
+    for match in _HERE_TEXT.finditer(text):
+        begin = max(position, match.start() - _STAGE_REACH)
+        for mark in _COMMAND_BREAK.finditer(text, begin, match.start()):
+            begin = mark.end()
+        position = match.end()
+        kind = _reads_password(text[begin:match.start()])
+        group = "line" if match.group("value") is None else "value"
+        if kind is not None and match.group(group).strip() not in ("", match.group("end")):
+            judge(kind, *match.span(group))
+    return findings
+
+
+def _reads_password(command: str) -> str | None:
+    """What a command reads from its input, when that is a password or another secret."""
+
+    lowered = command.lower()
+    return next((kind for kind, words, pattern in _STDIN_READERS
+                 if any(word in lowered for word in words) and pattern.search(command)), None)
+
+
+def _stdin_reader(text: str, start: int) -> str | None:
+    """What the pipeline going on at ``start`` reads from its input, past commands that only hand it on."""
+
+    window = text[start:start + _STAGE_REACH]
+    lowered = window.lower()
+    if not any(word in lowered for word in _STDIN_WORDS):
+        return None
+    position = 0
+    for _ in range(_STAGES):
+        stage = _STAGE.match(window, position)
+        kind = _reads_password(stage.group())
+        if kind is not None:
+            return kind
+        position = stage.end()
+        if not _PASS_THROUGH.match(stage.group()) or not window.startswith("|", position):
+            break
+        position += 1
+    return None
+
+
+def _printed_literal(word: str) -> bool:
+    """Whether a printed word is a password itself: not a variable, a placeholder, or a command's output."""
+
+    if word.startswith(("`", "(", "$(", "[REDACTED")):
+        return False
+    single = word.lstrip("\\").startswith("'")   # nothing is filled in between single quotes
+    for part in _ESCAPES.split(word.strip("\\" + _QUOTES)):
+        part = part.strip().strip(_QUOTES).strip()
+        if len(part) < 3 or part.lower() == "yes" or part.startswith("\u2026") or _TEMPLATE.fullmatch(part):
+            continue
+        # "your_password" and "registry-token" name one; "password" alone may be the password.
+        if re.fullmatch(r"[A-Za-z]+(?:[_\-][A-Za-z]+)+", part) and _SNAKE_KEY.search(part):
+            continue
+        if (single or not _EXPANSION.fullmatch(part)) and _given_strictly(part):
+            return True
+    return False
+
+
+def _note_variables(value: str, kind: str, uses: dict[str, str]) -> None:
+    """Remember the variables a printed word holds."""
+
+    for match in _VARIABLE.finditer(value[:_REACH]):
+        uses.setdefault((match.group("shell") or match.group("cmd") or match.group("field")).lower(), kind)
+
+
+def _note_variable(value: str, kind: str, uses: dict[str, str]) -> None:
+    """Remember the variable that stands where a password goes, when the value is one and nothing else."""
+
+    bare = value[:100].lstrip(_QUOTES + "\\(")
+    match = _VARIABLE.match(bare)
+    if match and not bare[match.end():].strip(_TRAILING + "\\"):
+        _note_variables(match.group(), kind, uses)
+
+
+def _variable_password(text: str, name: str, start: int, bare: bool, uses: dict[str, str]) -> SecretFinding | None:
+    """The password at ``start``, given to a variable whose name does not say so.
+
+    It is one when the text uses the variable as one, or when the quoted value is clearly password-shaped.
+    ``bare``: a shell's NAME=VALUE, which needs no quotes; in code an unquoted value is another name.
+    """
+
+    quoted = _QUOTED_START.match(text, start)
+    if not quoted and not bare:
+        return None
+    kind = uses.get(name.lower()) or ("password" if quoted and _PW_NAME.search(name) else None)
+    if kind is None:
+        clear = _QUOTED_WORD.match(text, start) if quoted else None
+        if clear is None or not _clearly_password(clear.group("body"), clear.group("quote")):
+            return None
+        return SecretFinding("password", *clear.span())
+    value = _VALUE.match(text, start)
+    if value is None or value.group().startswith("`"):
+        return None
+    if not value.group().startswith("'") and _EXPANSION.fullmatch(value.group().strip("\\" + _QUOTES)):
+        return None
+    if _is_reference(value.group(), loose=kind != "password", code=True):
+        return None
+    return SecretFinding(kind, *value.span())
+
+
+def _clearly_password(body: str, quote: str) -> bool:
+    """Whether a value is password-shaped with nothing else to say so: upper and lower case, a digit, and "!", "@",
+    "#", "$" or "^".
+
+    File names, versions, dates and addresses hold the other symbols, and paths, patterns, formats and connection
+    strings hold brackets, slashes and separators. Without one of the five, "Winter-Sun42x" is as much a host's name.
+    """
+
+    if re.search(r"[\\/{}()\[\]<>|:;,=`]", body) or not (
+            re.search(r"[a-z]", body) and re.search(r"[A-Z]", body) and re.search(r"[0-9]", body)):
+        return False
+    if quote == '"' and re.search(r"\$\w", body):   # a template: "Backup$Date"
+        return False
+    # A pattern's anchors, a computer account's last "$", a colour's or channel's first "#", a password's hash,
+    # and a spreadsheet's Sheet1!A1.
+    if re.match(r"\^|\$\w+\$", body) or re.fullmatch(r"\w+!\$?[A-Z]{1,3}\$?\d+", body):
+        return False
+    inner = body.lstrip("#").rstrip("$")
+    if re.search(r"[!#$^]", inner):
+        return True
+    left, at, right = inner.rpartition("@")
+    # user@host and package@2.1 are addresses; P@ssw0rd and Summer@2024 are not.
+    address = (len(left) > 2 and re.match(r"[A-Za-z]", right)) or re.fullmatch(r"v?\d{1,2}|v?\d+(?:\.\d+)+", right)
+    return bool(at) and not address
 
 
 def _secret_key(key: str) -> bool:
