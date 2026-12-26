@@ -463,9 +463,12 @@ class CaptureTests(HistoryCase):
         chat = ClaudeChat(self.root)
         chat.user("Build the thing", turnOrigin="host_synthetic")
         chat.user("Go on", hostSaysNotTyped=True)
+        chat.user("A program's request", turnOrigin="sdk")
+        chat.user("The app was quit, please continue", turnOrigin="auto_continuation")
         chat.user("My own words", turnOrigin="human")
         self.work()
-        self.assertEqual([NOT_TYPED + "Build the thing", NOT_TYPED + "Go on", "My own words"], self.words())
+        self.assertEqual([NOT_TYPED + "Build the thing", NOT_TYPED + "Go on", NOT_TYPED + "A program's request",
+                          "My own words"], self.words())
 
     def test_what_the_user_sends_while_the_agent_works_is_read(self) -> None:
         self.turn_on()

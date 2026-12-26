@@ -301,7 +301,7 @@ def read_new(state: dict[str, Any], transcript: str | None, *,
         inputs = [part for event in session.events if event.kind == "tool" for part in (event.text, event.cwd) if part]
         if said is not None:
             said.extend(event.text if event.kind != "tool" else event.output or "" for event in session.events
-                        if event.kind in ("assistant", "agent_report") or (event.kind == "tool" and event.tool == "Agent"))
+                        if (event.kind in ("assistant", "agent_report") and not event.handed) or (event.kind == "tool" and event.tool == "Agent"))
         if commands is not None:
             commands.extend(event.text for event in session.events if event.kind == "tool" and event.tool in SHELLS)
     except (OSError, ValueError):

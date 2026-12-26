@@ -139,10 +139,6 @@ def _blank(text: str, at: int) -> int:
 NOT_TYPED = "[sent by another agent session, not typed by the user]\n"
 
 
-def _sent_by_an_agent(record: dict[str, Any]) -> bool:
-    return record.get("hostSaysNotTyped") is True or record.get("turnOrigin") in {"host_synthetic", "peer"}
-
-
 def _excludes(arguments: object) -> bool:
     """The agent's own call that leaves this chat out: found in the chat's log, so no chat has to be guessed."""
 
@@ -331,7 +327,7 @@ class _Reader:
             self.found.last_at = at
         self.found.passages.append(Passage(Entry(point, role, text, at), native))
 
-    def _events(self, start: int, at: str | None, native: str | None, *, typed: bool = True) -> None:
+    def _events(self, start: int, at: str | None, native: str | None) -> None:
         """What the shared log reader made of the record just consumed."""
 
         events, self.session.events = self.session.events, []
@@ -342,14 +338,15 @@ class _Reader:
                 continue
             if (event.kind == "user" or transcripts.is_delegated_task(event)) and asks_not_to_record(event.text):
                 self.asked.append(at)
-            if event.kind not in {"user", "assistant"}:
+            role = "user" if event.handed else event.kind   # it stood in the user's place, and is marked below
+            if role not in {"user", "assistant"}:
                 continue
-            if event.kind == "user":
+            if role == "user":
                 self.live.turn = False
-            text = LIVE if self.live.withholds(event.kind, event.text) else event.text
-            if event.kind == "user" and not typed and text != LIVE:
+            text = LIVE if self.live.withholds(role, event.text) else event.text
+            if event.handed and text != LIVE:
                 text = NOT_TYPED + text
-            self._add(event.kind, text, f"{start}:{index}", at, f"{native}:{index}" if native else None)
+            self._add(role, text, f"{start}:{index}", at, f"{native}:{index}" if native else None)
 
     def _failure(self, command: str, output: str, start: int, index: int, at: str | None) -> None:
         if self.failures >= FAILURES_KEPT or transcripts.past_conversations(command, output) or self.live.withholds("failure", f"{command}\n{output}"):
@@ -378,7 +375,7 @@ class _Reader:
         if kind == "user":
             self._claude_results(blocks, calls, start, at)
         transcripts._consume(record, self.session, self.pending)
-        self._events(start, at, native, typed=not _sent_by_an_agent(record))
+        self._events(start, at, native)
         for _, block in blocks:
             if kind == "assistant" and block.get("type") == "tool_use" and isinstance(block.get("id"), str):
                 name = str(block.get("name") or "")

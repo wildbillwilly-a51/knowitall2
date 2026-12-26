@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.32.2 (2026-12-26)
+
+- **Learning no longer takes another chat's message for your words.** What
+  another Claude chat or a program sends stands in your place in a chat's
+  log. Learning read it as if you had typed it, so a sentence such as "from
+  now on, always ..." in it could be saved as your own rule. It is now read
+  as a request from another agent, as Codex's already was. Conversation
+  history marks a few more kinds of such messages, too.
+- **`update.py --help` describes the update instead of running it.** The
+  update script left out whatever was written after its name, so asking it for
+  help started the update. An option it does not know now stops it.
+- A sentence with two commands in it no longer looks like it holds a
+  password. With a web address piped into the first command and
+  `--password-stdin` only in the second, the address was taken for one.
+- The server no longer cuts off connections when many arrive at the same
+  moment. Only five could wait to be let in; now 128 can.
+- The public tests run in four parts on Windows and on Linux. The Windows run
+  had passed its limit of 25 minutes and was stopped before its end.
+
 ## 0.32.1 (2026-12-25)
 
 - **Learning sees more of long commands and error messages.** It used to

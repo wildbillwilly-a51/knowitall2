@@ -1,13 +1,16 @@
 """The KnowItAll2 server: change tracking, connections, the exchange, backups, and the web service."""
 
+import http.client
 import io
 import json
 import os
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1312,6 +1315,29 @@ class ThrottleTests(unittest.TestCase):
         self.assertFalse(guard.begin("2001:db8::ffff:1"))
         self.assertTrue(guard.begin("2001:db8:0:1::1"))
         self.assertTrue(guard.begin("10.0.0.1"))
+
+
+class BurstTests(TemporaryFolder):
+    def test_many_connections_at_the_same_moment_are_all_answered(self) -> None:
+        server = KnowItAll2Server(self.root / "home", port=0)
+
+        def ask(_: int) -> int:
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=30)
+            try:
+                connection.request("GET", "/api/v1/health")
+                return connection.getresponse().status
+            finally:
+                connection.close()
+
+        try:
+            with ThreadPoolExecutor(60) as pool:
+                answers = [pool.submit(ask, number) for number in range(60)]
+                time.sleep(0.3)   # all of them wait before the server accepts the first
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                self.assertEqual([200] * 60, [answer.result() for answer in answers])
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 class TrustedProxyTests(TemporaryFolder):

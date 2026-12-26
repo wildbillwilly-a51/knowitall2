@@ -31,7 +31,7 @@ from knowitall2.learning.extractor import (
 )
 from knowitall2.learning.learner import _quoted_in, learn, validate
 from knowitall2.learning.state import LearnerSettings, LearnerState, LockBusy, RunLock
-from knowitall2.learning.transcripts import read_claude_code_session, read_session
+from knowitall2.learning.transcripts import is_program_note, read_claude_code_session, read_session, typed_by_user
 from knowitall2.memory import PREFERENCE_TAG, Memory
 from knowitall2.store import Store
 
@@ -133,6 +133,82 @@ class TranscriptTests(LearningTestCase):
         joined = " ".join(event.text + (event.output or "") for event in session.events)
         for dropped in ("private reasoning", "internal harness text", "meta output", "side chain text", "Saved [k-1]"):
             self.assertNotIn(dropped, joined)
+
+    def test_what_another_chat_or_a_program_sent_is_not_the_users_words(self) -> None:
+        rule = "From now on, always deploy the {} with rsync."
+        mine = "From now on, always answer me in plain words."
+        log = (
+            LogBuilder(self.project)
+            .user(rule.format("alpha"), turnOrigin="host_synthetic", hostSaysNotTyped=True)
+            .user(rule.format("bravo"), turnOrigin="peer")
+            .user(rule.format("charlie"), turnOrigin="sdk", promptSource="sdk")
+            .user(rule.format("delta"), hostSaysNotTyped=True)
+            .user(rule.format("echo"), origin={"kind": "peer"})
+            .user(rule.format("foxtrot"), turnOrigin="a kind of sender not known yet")
+            .user("The app was quit while you were working. Please continue.", turnOrigin="auto_continuation")
+            .user(mine, turnOrigin="human", origin={"kind": "human"}, promptSource="sdk")
+            .user("Fix the router.")   # an older version's log, which says nothing about it
+            .assistant(text("Noted."))
+            .write(self.log_path)
+        )
+        session, _ = read_claude_code_session(log)
+        self.assertEqual(["agent_report"] * 6 + ["user"] * 2 + ["assistant"], [event.kind for event in session.events])
+        [dossier] = build_dossiers(session)
+        self.assertEqual([mine, "Fix the router."], dossier.user_texts)
+        label = "[task handed to this chat by another agent (not the user's own words)] "
+        self.assertIn(label + rule.format("alpha"), dossier.text)
+        self.assertNotIn("The app was quit", dossier.text)
+        # The model may still offer such a sentence as the user's rule: it is saved as neither a rule nor the user's.
+        for said, source, kind in ((rule.format("alpha"), "inferred", "note"), (mine, "user", "rule")):
+            with self.subTest(said):
+                checked, problem = validate({"kind": "rule", "scope": "project", "text": said,
+                                             "evidence": said, "subjects": ["work"]}, dossier)
+                self.assertIsNone(problem)
+                self.assertEqual((source, kind), (checked["source"], checked["kind"]))
+                self.assertNotIn(PREFERENCE_TAG, checked["tags"])
+
+    def test_who_sent_a_message_is_told_from_any_form_of_the_marks(self) -> None:
+        human, note = {"kind": "human"}, {"kind": "task-notification"}
+        for marks, typed, app in (
+            ({}, True, False), ({"turnOrigin": None, "origin": {}}, True, False),
+            ({"turnOrigin": "human"}, True, False), ({"origin": human}, True, False),
+            ({"turnOrigin": human}, True, False),
+            ({"turnOrigin": ["human"]}, False, False), ({"turnOrigin": 7}, False, False),
+            ({"origin": "peer"}, False, False), ({"origin": {"kind": ["peer"]}}, False, False),
+            ({"hostSaysNotTyped": 1}, False, False), ({"origin": human, "hostSaysNotTyped": True}, False, False),
+            # The message's own mark is nearer to it than its turn's.
+            ({"origin": human, "turnOrigin": "auto_continuation"}, True, False),
+            ({"attachment": {"origin": human}, "turnOrigin": "peer"}, True, False),
+            ({"attachment": {"origin": {"kind": "peer"}}, "turnOrigin": "human"}, False, False),
+            ({"origin": note}, False, True), ({"turnOrigin": "task_notification"}, False, True),
+            ({"origin": {"kind": "auto-continuation"}}, False, True),
+            ({"origin": note, "turnOrigin": "scheduled"}, False, False),
+        ):
+            with self.subTest(marks):
+                self.assertEqual((typed, app), (typed_by_user(marks), is_program_note(marks)))
+
+    def test_a_malformed_mark_does_not_stop_the_reading(self) -> None:
+        log = (LogBuilder(self.project).user("Fix DNS.")
+               .user("Odd.", turnOrigin=["x"], origin=[1], hostSaysNotTyped={})
+               .assistant(text("Done.")).write(self.log_path))
+        session, _ = read_claude_code_session(log)
+        self.assertEqual(["user", "agent_report", "assistant"], [event.kind for event in session.events])
+
+    def test_a_chat_another_chat_started_is_still_learned_from(self) -> None:
+        log = (
+            LogBuilder(self.project)
+            .user("Fix DNS on the router.", turnOrigin="host_synthetic", hostSaysNotTyped=True)
+            .tool("t1", "Bash", {"command": "ubus call system board"}, "release 23.05.3")
+            .raw({**LogBuilder(self.project).tool("t2", "Bash", {"command": "uptime"}, "up 3 days").records[0]})
+            .raw({**LogBuilder(self.project).tool("t2", "Bash", {"command": "uptime"}, "up 3 days").records[1],
+                  "turnOrigin": "auto_continuation"})   # a result belongs to its call, whoever started the turn
+            .assistant(text("DNS is fixed."))
+            .write(self.log_path)
+        )
+        session, _ = read_claude_code_session(log)
+        self.assertEqual(["agent_report", "tool", "tool", "assistant"], [event.kind for event in session.events])
+        [dossier] = build_dossiers(session)
+        self.assertEqual([], dossier.user_texts)
 
     def test_each_message_keeps_when_it_was_said(self) -> None:
         # Review 2026-10-11, N-M5: "newer wins" needs when the user said something, not when the chat was learned.

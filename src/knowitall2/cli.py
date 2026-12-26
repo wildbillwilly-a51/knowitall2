@@ -273,7 +273,11 @@ def build_parser() -> argparse.ArgumentParser:
     shortcut.add_argument("--remove-shortcut", action="store_true", help="remove the shortcut again")
     app.add_argument("--desktop", action="store_true", help="with --shortcut on Windows: also put one on the desktop")
 
-    update = commands.add_parser("update", help="download the latest KnowItAll2 and refresh every agent's setup")
+    update = commands.add_parser(
+        "update", help="download the latest KnowItAll2 and refresh every agent's setup",
+        description="Download the latest KnowItAll2, refresh every agent's setup, and check that it works. "
+                    "It starts at once, without asking.",
+    )
     update.add_argument("--finish", action="store_true", help=argparse.SUPPRESS)
     update.add_argument("--previous", default=__version__, help=argparse.SUPPRESS)
     update.add_argument("--unchanged", action="store_true", help=argparse.SUPPRESS)

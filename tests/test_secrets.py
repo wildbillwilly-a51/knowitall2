@@ -550,6 +550,10 @@ PIPED_SECRETS = [
     f"docker login --password-stdin <<EOF\n{NAMELIKE}\nEOF",
     f"Run `echo hi` first, then `echo {NAMELIKE} | sudo -S reboot`.",
     f"The echo of it was: echo {NAMELIKE} | sudo -S reboot",
+    f"Sign in with `echo {NAMELIKE} | docker login --password-stdin`, then run `docker pull app`.",
+    f"Sign in with `'{NAMELIKE}' | docker login --password-stdin`, then run `docker pull app`.",
+    f"echo {NAMELIKE} | docker login -u `whoami` --password-stdin",
+    f"echo {NAMELIKE} | docker login `\n  --password-stdin",
 ]
 VARIABLE_SECRETS = [
     # Clearly password-shaped, with nothing else to say so.
@@ -641,6 +645,9 @@ ORDINARY_COMMANDS = [
     'echo "Starting" && docker login --password-stdin < pw.txt',
     'echo "use --password-stdin instead of -p"',
     "echo YES | cryptsetup luksFormat /dev/sdb1",
+    # A sentence that goes on to another command after the one in `code`.
+    "Get it with `'registry.nas01.example' | glab auth docker-helper get`, and pipe it to `docker login --password-stdin`.",
+    "Get it with `echo registry.nas01.example | glab auth docker-helper get`, then `docker login --password-stdin`.",
 ]
 
 

@@ -251,6 +251,7 @@ python3 ~/.knowitall2/update.py
 On Windows (PowerShell): `python "$env:USERPROFILE\.knowitall2\update.py"`.
 Whichever `python` starts it, the script runs the update with the Python
 KnowItAll2 was set up with (and says so), so the agents keep using that one.
+The update starts at once; `--help` only describes it.
 
 It downloads the new version, lists installed agents awaiting setup, and
 refreshes the settings that are out of date for agents already set up. It

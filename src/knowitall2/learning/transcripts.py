@@ -5,7 +5,8 @@ with their results are kept. Thinking, harness attachments and meta records,
 system reminders, task notifications, compaction summaries, side-chain
 (helper agent) records, and KnowItAll2's own tool calls are dropped. Reports
 that helper agents deliver through the user channel are labeled as agent
-reports, never as user words.
+reports, never as user words, and so is what another chat or program sent in
+the user's place (``typed_by_user``).
 Codex helper-agent and non-interactive sessions, and headless Claude Code runs
 (``claude -p`` and the Agent SDK, which other tools start), are not learned
 from: like Codex ``exec`` runs, they hold an agent's brief, not the user's chat,
@@ -57,6 +58,43 @@ _OWN_TOOL_PREFIX = "mcp__knowitall2__"
 _HEADLESS_ENTRYPOINT_PREFIX = "sdk-"
 
 
+# The app's own notes in the user's place: a finished background task, "the app was quit, please continue".
+_PROGRAM_NOTES = frozenset({"task_notification", "auto_continuation"})
+
+
+def _mark(value: object) -> str | None:
+    """A sender as Claude Code writes it, alone or as ``{"kind": ...}``; one of no known form is still a sender."""
+
+    value = value.get("kind") if isinstance(value, dict) else value
+    return value.replace("-", "_") if isinstance(value, str) else None if value is None else "unknown"
+
+
+def _sender(record: dict[str, Any]) -> str | None:
+    """Who sent the message: its own mark (``origin``) before its turn's (``turnOrigin``)."""
+
+    given = record.get("attachment")
+    marks = (given.get("origin") if isinstance(given, dict) else None, record.get("origin"), record.get("turnOrigin"))
+    return next((mark for mark in map(_mark, marks) if mark is not None), None)
+
+
+def typed_by_user(record: dict[str, Any]) -> bool:
+    """Whether the user wrote what a Claude Code record holds in the user's place.
+
+    Another chat's message or opening brief, a side chat's report, and what a program sent are logged there too, and
+    Claude Code marks them (seen: ``host_synthetic``, ``peer``, ``sdk``, ``scheduled``). Everything that decides whose
+    words these are asks here: learning, conversation history and pickup. What an older version left unmarked cannot
+    be told apart and counts as the user's.
+    """
+
+    return not record.get("hostSaysNotTyped") and _sender(record) in (None, "human")
+
+
+def is_program_note(record: dict[str, Any]) -> bool:
+    """Whether the app itself wrote it. A scheduled task is marked as a notification too, but its turn says better."""
+
+    return _sender(record) != "human" and (_mark(record.get("turnOrigin")) or _sender(record)) in _PROGRAM_NOTES
+
+
 def _headless_claude(record: dict[str, Any]) -> bool:
     entrypoint = record.get("entrypoint")
     return isinstance(entrypoint, str) and entrypoint.startswith(_HEADLESS_ENTRYPOINT_PREFIX)
@@ -73,6 +111,7 @@ class Event:
     at: str | None = None  # when the log recorded it
     start: int = 0
     index: int = 0
+    handed: bool = False  # an "agent_report" that stood in the user's place: another chat or program asked for this
 
 
 @dataclass
@@ -426,14 +465,17 @@ def _consume(record: dict[str, Any], session: Session, pending: dict[str, tuple[
                     session.left_out.append(timestamp)
                 pending[block["id"]] = (name, arguments)
         return
+    typed, note = typed_by_user(record), is_program_note(record)   # of the text; a tool's result stands either way
     if isinstance(content, str):
-        _add_user_text(session, content)
+        if not note:
+            _add_user_text(session, content, typed=typed)
         return
     for block in content if isinstance(content, list) else []:
         if not isinstance(block, dict):
             continue
         if block.get("type") == "text":
-            _add_user_text(session, block.get("text"))
+            if not note:
+                _add_user_text(session, block.get("text"), typed=typed)
         elif block.get("type") == "tool_result":
             call = pending.pop(str(block.get("tool_use_id")), None)
             if call is not None:
@@ -449,8 +491,7 @@ def queued_words(record: dict[str, Any]) -> list[str]:
     given = record.get("attachment")
     if not isinstance(given, dict) or given.get("type") != "queued_command" or given.get("commandMode") != "prompt":
         return []
-    origin = given.get("origin") if isinstance(given.get("origin"), dict) else {}
-    if given.get("isMeta") or origin.get("kind") not in (None, "human"):
+    if given.get("isMeta") or not typed_by_user(record):
         return []
     prompt = given.get("prompt")
     texts = [prompt] if isinstance(prompt, str) else [
@@ -459,7 +500,7 @@ def queued_words(record: dict[str, Any]) -> list[str]:
     return [text for text in texts if isinstance(text, str) and text.strip()]
 
 
-def _add_user_text(session: Session, value: object) -> None:
+def _add_user_text(session: Session, value: object, *, typed: bool = True) -> None:
     text = _clean(value)
     if not text or any(marker in text for marker in _HARNESS_MARKERS) or text.startswith(_COMPACTION_SUMMARY):
         return
@@ -471,7 +512,7 @@ def _add_user_text(session: Session, value: object) -> None:
     # user typed around them is.
     text = _INTERRUPTED.sub("", _TAGGED.sub("", text)).strip()
     if text:
-        session.events.append(Event("user", text))
+        session.events.append(Event("user", text) if typed else Event("agent_report", text, handed=True))
 
 
 # A live read of a linked system (``knowitall2 source read``, in any wrapper) is never learned from: what it
@@ -721,7 +762,7 @@ def _codex_event(item: dict[str, Any]) -> Event | None:
 def is_delegated_task(event: Event) -> bool:
     """Whether ``event`` is the task another agent handed this chat: work asked for, though not in the user's words."""
 
-    return event.kind == "agent_report" and event.text.startswith(_CODEX_DELEGATION)
+    return event.kind == "agent_report" and (event.handed or event.text.startswith(_CODEX_DELEGATION))
 
 
 def _codex_text(content: object) -> str:

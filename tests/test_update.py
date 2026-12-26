@@ -14,7 +14,7 @@ from unittest import mock
 
 import _support  # noqa: F401
 
-from knowitall2 import __version__, update
+from knowitall2 import __version__, cli, update
 from knowitall2.agents import adapter_for, instructions, server_launch
 
 
@@ -590,10 +590,10 @@ class FinishTests(unittest.TestCase):
 
     def test_the_update_script_runs_this_installation(self) -> None:
         text = update.render_launcher()
-        self.assertIn('main(["update"])', text)
+        self.assertIn('main(["update", *sys.argv[1:]])', text)
         compile(text, "update.py", "exec")
 
-    def run_script(self, *, setup_python: Path, running: str) -> tuple[mock.Mock, mock.Mock, str]:
+    def run_script(self, *given: str, setup_python: Path, running: str) -> tuple[mock.Mock, mock.Mock, str]:
         """Run the generated update script in this process, as if started by ``running``."""
 
         with mock.patch("knowitall2.agents.base.console_python", return_value=str(setup_python)):
@@ -602,6 +602,7 @@ class FinishTests(unittest.TestCase):
         output = io.StringIO()
         path = list(sys.path)
         with redirect_stdout(output), mock.patch.object(sys, "executable", running), \
+                mock.patch.object(sys, "argv", [str(script), *given]), \
                 mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 3)) as relaunch, \
                 mock.patch("knowitall2.cli.main", return_value=0) as main, \
                 self.assertRaises(SystemExit) as exited:
@@ -624,6 +625,22 @@ class FinishTests(unittest.TestCase):
         relaunch.assert_not_called()
         main.assert_called_once_with(["update"])
         self.assertEqual("", output)
+
+    def test_asking_the_update_script_for_help_updates_nothing(self) -> None:
+        setup_python = self.root / "Python 312" / "python.exe"
+        setup_python.parent.mkdir()
+        setup_python.write_text("", encoding="utf-8")
+        relaunch, main, output = self.run_script("--help", setup_python=setup_python, running=str(self.root / "conda.exe"))
+        self.assertEqual("--help", relaunch.call_args.args[0][-1])
+        self.assertEqual("", output)   # it does not say that an update runs
+        _, main, _ = self.run_script("--help", setup_python=setup_python, running=str(setup_python))
+        main.assert_called_once_with(["update", "--help"])
+        for given, code in (("--help", 0), ("-h", 0), ("--dry-run", 2)):
+            with self.subTest(given), mock.patch("knowitall2.update.run") as run, redirect_stdout(io.StringIO()), \
+                    mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as exited:
+                cli.main(["update", given])
+            self.assertEqual(code, exited.exception.code)
+            run.assert_not_called()
 
     def test_the_update_script_carries_on_when_that_python_is_gone(self) -> None:
         gone = self.root / "gone" / "python.exe"

@@ -53,6 +53,8 @@ def stored(engine: str = CLAUDE) -> dict:
 
 class HomeTestCase(unittest.TestCase):
     def setUp(self) -> None:
+        global NOW
+        NOW = datetime.now(timezone.utc)   # the whole suite can take longer than these tests' times allow for
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         environment = mock.patch.dict(os.environ, {"KNOWITALL2_HOME": temporary.name})

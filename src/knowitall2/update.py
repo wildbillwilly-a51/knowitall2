@@ -153,7 +153,8 @@ def render_launcher() -> str:
              "RUNNING = os.path.normcase(os.path.abspath(sys.executable))",
              "if not RELAUNCHED and RUNNING != os.path.normcase(SETUP_PYTHON):",
              "    if os.path.isfile(SETUP_PYTHON):",
-             "        print('Running the update with ' + SETUP_PYTHON + ', the Python KnowItAll2 was set up with.', "
+             "        if not sys.argv[1:]:",
+             "            print('Running the update with ' + SETUP_PYTHON + ', the Python KnowItAll2 was set up with.', "
              "flush=True)",
              f"        environment = dict(os.environ, {_RELAUNCHED}='1')",
              "        raise SystemExit(subprocess.run([SETUP_PYTHON, os.path.abspath(__file__), *sys.argv[1:]], "
@@ -165,7 +166,7 @@ def render_launcher() -> str:
         lines.append(f"sys.path.insert(0, {launch.env['PYTHONPATH']!r})")
     if HOME_ENVIRONMENT_VARIABLE in launch.env:
         lines.append(f"os.environ.setdefault({HOME_ENVIRONMENT_VARIABLE!r}, {launch.env[HOME_ENVIRONMENT_VARIABLE]!r})")
-    lines += ["from knowitall2.cli import main", "", 'raise SystemExit(main(["update"]))', ""]
+    lines += ["from knowitall2.cli import main", "", 'raise SystemExit(main(["update", *sys.argv[1:]]))', ""]
     return "\n".join(lines)
 
 

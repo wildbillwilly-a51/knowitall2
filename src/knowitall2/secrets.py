@@ -488,6 +488,9 @@ _STDIN_WORDS = frozenset(word for _, words, _ in _STDIN_READERS for word in word
 # output is its own: in "echo '{...}' | curl -d @- URL | jq -r .token | docker login ...", nothing echoed is secret.
 _PASS_THROUGH = re.compile(r"\s*(?:tr|base64|cat|tee|sed|head|tail|cut|iconv|Out-String)\b")
 _STAGE_REACH = 2 * _REACH
+# A command written as code in a sentence, "`echo VALUE | command` and then ...": where the code opens and closes.
+_CODE_OPEN = re.compile(r"(?:^|(?<=[\s(\[*_\"',;:]))`(?!`)")
+_CODE_CLOSE = re.compile(r"`(?![\w`\r\n])")
 _STAGES = 5
 _LINE_CONTINUED = r"\\\r?\n|`\r?\n"
 _STAGE = re.compile(r"\s*(?:%s|\"[^\"\n]*+\"|'[^'\n]*+'|[^\n|;&])*+" % _LINE_CONTINUED)
@@ -778,7 +781,7 @@ def _printed_passwords(text: str, uses: dict[str, str]) -> list[SecretFinding]:
 
     for match in _PRINT.finditer(text):
         pipe = _PIPE.match(text, match.end()) or _GROUP_PIPE.match(text, match.end())
-        kind = _stdin_reader(text, pipe.end()) if pipe else None
+        kind = _stdin_reader(text, match.start(), pipe.end()) if pipe else None
         if kind is None:
             continue
         words = list(_WORD.finditer(text, match.start("words"), match.end("words")))
@@ -798,7 +801,7 @@ def _printed_passwords(text: str, uses: dict[str, str]) -> list[SecretFinding]:
     for match in _PIPED_TEXT.finditer(text):
         if not _PIPELINE_START.search(text[max(0, match.start() - 80):match.start()]):
             continue
-        kind = _stdin_reader(text, match.end())
+        kind = _stdin_reader(text, match.start(), match.end())
         if kind is not None:
             judge(kind, *match.span("value"))
     position = 0
@@ -822,10 +825,12 @@ def _reads_password(command: str) -> str | None:
                  if any(word in lowered for word in words) and pattern.search(command)), None)
 
 
-def _stdin_reader(text: str, start: int) -> str | None:
-    """What the pipeline going on at ``start`` reads from its input, past commands that only hand it on."""
+def _stdin_reader(text: str, begin: int, start: int) -> str | None:
+    """What the pipeline from ``begin``, going on at ``start``, reads from its input, past what only hands it on."""
 
     window = text[start:start + _STAGE_REACH]
+    if _in_code(text, begin) and (close := _CODE_CLOSE.search(window)):
+        window = window[:close.start()]   # what the sentence goes on to say is another command
     lowered = window.lower()
     if not any(word in lowered for word in _STDIN_WORDS):
         return None
@@ -840,6 +845,16 @@ def _stdin_reader(text: str, start: int) -> str | None:
             break
         position += 1
     return None
+
+
+def _in_code(text: str, position: int) -> bool:
+    """Whether a position is inside a `code` span that opened on its line."""
+
+    line = text[max(text.rfind("\n", 0, position) + 1, position - _STAGE_REACH):position]
+    opened = None
+    for opened in _CODE_OPEN.finditer(line):
+        pass
+    return opened is not None and "`" not in line[opened.end():] and line.count("`") % 2 == 1
 
 
 def _printed_literal(word: str) -> bool:

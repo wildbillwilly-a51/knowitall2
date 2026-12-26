@@ -52,8 +52,6 @@ _LEFT_OUT = re.compile(r"\[[a-z][a-z0-9_-]* added by the app, left out\]")
 _CODEX_ANSWERS = re.compile(r"\A\s*<send_user_message_question_reply>(.*?)</send_user_message_question_reply>",
                             re.DOTALL)
 _CHAT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{1,12}){0,4}")
-# Messages the app itself puts in a chat: neither the user nor another agent asked anything.
-_PROGRAM_NOTES = frozenset({"task_notification", "task-notification", "auto_continuation"})
 
 
 USER, AGENT, SCHEDULE = "The user", "Another agent", "A schedule"
@@ -133,7 +131,7 @@ def _read_claude(path: Path) -> Chat:
             if isinstance(record.get("gitBranch"), str):
                 chat.branch = record["gitBranch"] or chat.branch
             if kind == "attachment":
-                _add_queued(chat, record.get("attachment"), at)
+                _add_queued(chat, record, at)
                 continue
             if record.get("isMeta") or record.get("isCompactSummary") or record.get("isVisibleInTranscriptOnly"):
                 continue
@@ -149,14 +147,16 @@ def _read_claude(path: Path) -> Chat:
     return chat
 
 
-def _add_queued(chat: Chat, given: object, at: datetime | None) -> None:
+def _add_queued(chat: Chat, record: dict[str, Any], at: datetime | None) -> None:
     """What was sent while the agent was working, which Claude Code logs apart from other messages."""
 
+    given = record.get("attachment")
     if not isinstance(given, dict) or given.get("type") != "queued_command" or given.get("commandMode") != "prompt":
         return
-    origin = given.get("origin") if isinstance(given.get("origin"), dict) else {}
+    if transcripts.is_program_note(record):
+        return
     chat.ended = at or chat.ended
-    chat.add_words(_typed(given.get("prompt")), USER if origin.get("kind") in (None, "human") else AGENT)
+    chat.add_words(_typed(given.get("prompt")), USER if transcripts.typed_by_user(record) else AGENT)
 
 
 def _chosen(raw: bytes) -> str:
@@ -193,14 +193,13 @@ def _add_claude_block(chat: Chat, record: dict[str, Any], block: dict[str, Any])
     elif "[Request interrupted by user" in text:
         chat.stopped = "because the user interrupted it"
     else:
-        origin = record.get("turnOrigin")
-        if origin in _PROGRAM_NOTES or text.startswith(transcripts._COMPACTION_SUMMARY):
+        if transcripts.is_program_note(record) or text.startswith(transcripts._COMPACTION_SUMMARY):
             return
         if scheduled := _SCHEDULED.search(text):
             chat.add_words(scheduled.group(1).strip(), SCHEDULE)
             return
         report = any(mark in text for mark in transcripts._AGENT_REPORT_MARKERS)
-        by_agent = report or bool(record.get("hostSaysNotTyped")) or origin not in (None, "human")
+        by_agent = report or not transcripts.typed_by_user(record)
         if not (report and chat.words):   # else a helper reporting back, not a request
             chat.add_words(_typed(text), AGENT if by_agent else USER)
 

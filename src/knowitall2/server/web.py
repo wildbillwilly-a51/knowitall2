@@ -187,6 +187,8 @@ class Throttle:
 
 class KnowItAll2Server(ThreadingHTTPServer):
     daemon_threads = True
+    # Connections that may wait to be accepted. Python's default of 5 cuts some off when many arrive at once.
+    request_queue_size = 128
 
     def __init__(
         self, home: Path, *, host: str = "127.0.0.1", port: int = DEFAULT_PORT, clock: Callable[[], str] = utc_now,
