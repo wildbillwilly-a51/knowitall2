@@ -721,6 +721,7 @@ def learn(
                                       origin=origin, attempt=attempt)
                     published: Counter = Counter()
                     _still_learned(session, log)
+                    _record_known_shown(memory, dossier, run=run)
                     for candidate in candidates:
                         outcome, record_ids = publish_with_ids(memory, candidate, dossier, run=run, provisional=True)
                         report.outcomes[outcome] += 1
@@ -887,6 +888,30 @@ def known_context(memory: Memory, dossier: Dossier, *, exclude: set[str] | froze
             seen.add(row.id)
             preferences += 1
     return known
+
+
+def _record_known_shown(memory: Memory, dossier: Dossier, *, run: str | None) -> None:
+    """Journal which known memories, in which version, a quick-pass call was shown: ids only, never text.
+
+    Measured because most refused repeats repeat a memory another chat taught (2026-12-26), and nothing said whether
+    the quick pass had been shown it (and saved its extra detail on purpose), had been shown it cut short, or had
+    never seen it. A candidate of the call carries the same run, session and source range. No decision uses this."""
+
+    try:
+        from . import provenance
+        from .extractor import KNOWN_ITEM_CHARACTERS
+        from .maintenance import member_key
+
+        source = provenance.descriptor(dossier)
+        details = {"pass": "quick", "shown": [member_key(record) for record in dossier.known],
+                   "cut": [record.id for record in dossier.known
+                           if len(" ".join(record.text.split())) > KNOWN_ITEM_CHARACTERS],
+                   "source": {"start": source["start"], "end": source["end"]} if source else None}
+    except Exception as exc:   # diagnostics only
+        details = {"pass": "quick", "failed": type(exc).__name__}
+    journal.record(memory.store, "known_shown", "Noted the known memories learning was shown", agent=dossier.agent,
+                   project_id=dossier.project.id if dossier.project else None, session=dossier.session_id, run=run,
+                   details=details, at=memory.now())
 
 
 def publish(memory: Memory, candidate: dict[str, Any], dossier: Dossier, *, run: str | None = None) -> str:

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.33.0 (2026-12-26)
+
+- **A full search answer covers more of what was asked.** A search that names
+  several things could be filled with notes about just one of them. When all
+  its places are taken, an answer now adds up to two more notes for the words
+  the others hardly cover. The notes shown before stay, in the same order. In
+  a blind test on 200 real searches the answer was better for 24, worse for
+  none and unchanged in value for the rest, and 9% longer on average.
+- KnowItAll2 now records, by id only, which known notes learning was shown and
+  which corrections it refused. This shows where repeated notes come from. It
+  is kept on your computer and changes nothing that is learned or shown.
+
 ## 0.32.2 (2026-12-26)
 
 - **Learning no longer takes another chat's message for your words.** What

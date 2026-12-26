@@ -1945,10 +1945,11 @@ class TwoPassTests(LearningTestCase):
         self.store.close()
         super().tearDown()
 
-    def learn(self, engine, *, quick: bool = False, right_away: bool | None = None, logs=None):
+    def learn(self, engine, *, quick: bool = False, right_away: bool | None = None, logs=None,
+              run: str | None = None):
         return learn(logs=logs or [self.log_path], state=self.state, settings=self.settings,
                      memory_factory=lambda: self.memory, extractor=engine, dry_run=False, quick=quick,
-                     right_away=quick if right_away is None else right_away)
+                     right_away=quick if right_away is None else right_away, run=run)
 
     def provisional(self) -> list:
         return self.store.tagged_active("provisional")
@@ -2656,6 +2657,36 @@ class TwoPassTests(LearningTestCase):
         self.assertIn(self.DNSMASQ["text"], texts)
         self.assertIn(reworded, texts)
         self.assertEqual([], self.store.open_questions(limit=5))
+        # The journal links the two sides, by id and version only.
+        [beside] = [row for row in self.store.list_active(project_id=None, scope="global", limit=10)
+                    if row.text == reworded]
+        [check] = self.store.events(kinds=["correction_check"])
+        self.assertEqual(([lesson.id, beside.id], "kept (correction would lose details)"),
+                         (check["record_ids"], check["outcome"]))
+        self.assertEqual({"saved": True, "original": {"version": member_key(original), "status": "active"},
+                          "correction": {"version": member_key(beside), "status": "active"}}, check["details"])
+        self.assertNotIn("dnsmasq", json.dumps(check))
+
+    def test_the_quick_pass_journals_which_known_memories_it_was_shown_without_their_text(self) -> None:
+        from knowitall2.learning.maintenance import member_key
+
+        self.sample_log().write(self.log_path, idle=False)
+        short = self.memory.remember("On the homelab router, dnsmasq needs a restart.",
+                                     subjects=["router", "dnsmasq"]).record
+        long = self.memory.remember("The router dnsmasq configuration has a long history. " + "word " * 80,
+                                    subjects=["router", "dnsmasq"]).record
+        self.learn(FakeEngine([[self.DNSMASQ]]), quick=True, run="r-1")
+        [shown] = self.store.events(kinds=["known_shown"])
+        self.assertEqual({member_key(self.store.get(short.id)), member_key(self.store.get(long.id))},
+                         set(shown["details"]["shown"]))
+        self.assertEqual([long.id], shown["details"]["cut"])
+        self.assertEqual([], shown["record_ids"])
+        self.assertNotIn("dnsmasq", json.dumps(shown))
+        # The same run and source range as the candidates of the call.
+        [candidate] = self.store.events(kinds=["candidate"])
+        self.assertEqual(("r-1", "r-1"), (candidate["run_id"], shown["run_id"]))
+        self.assertEqual({key: candidate["details"]["source"][key] for key in ("start", "end")},
+                         shown["details"]["source"])
 
     def test_a_near_repeat_kept_beside_the_memory_it_was_compared_with_needs_no_second_review(self) -> None:
         # 2026-12-06 backlog review: about 150 near-repeats a day were kept without a receipt, and maintenance's

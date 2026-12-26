@@ -721,6 +721,9 @@ class Memory:
         also = self._sharing_some_keywords(
             candidates, list(weights), shown={row.id for row in [*records, *partial, *(row for _, _, row in ways)]},
             room=count - len(records) - len(partial), project_id=project_id, now=now) if records or partial else []
+        if len(records) + len(partial) + len(also) >= count:
+            also += self._filling_out(candidates, weights, shown=[*records, *partial, *(row for _, _, row in ways), *also],
+                                      project_id=project_id, now=now)
         found = [row.id for row in [*records, *partial, *(row for _, _, row in ways), *also]]
         text = _format_recall(cleaned, records, project, partial=partial, unknown=unknown, ways=ways, also=also)
         text += self._observed(cleaned)
@@ -763,6 +766,52 @@ class Memory:
                           and sum(_covers(_row_tokens(row), term) for term in terms) >= 2),
                          key=lambda item: _score(item[0], item[1], project_id, now), reverse=True)
         return [row for row, _ in ordered[:room]]
+
+    # How many more notes a full answer may get for keywords few of its notes hold; 0 turns it off.
+    filling_out = 2
+    # A keyword this many shown notes hold is answered well enough.
+    WELL_COVERED = 3
+    # The share of the search's weight that the thinly covered keywords of a further note must hold.
+    FILLING_OUT_SHARE = 0.08
+
+    def _filling_out(self, candidates: list[tuple[RecordRow, float]], weights: dict[_Term, float], *,
+                     shown: list[RecordRow], project_id: str | None, now: datetime) -> list[RecordRow]:
+        """Up to ``filling_out`` more of the search's own candidates for an answer whose places are all taken.
+
+        A search that names several things can be filled by notes about one of them. Each note added holds
+        keywords that fewer than ``WELL_COVERED`` of the notes shown hold, the weightiest first, and at least two
+        keywords in all. What was shown before stays, in its place (docs/research/2026-12-26-fuller-answers)."""
+
+        if not self.filling_out or not weights:
+            return []
+        least = self.FILLING_OUT_SHARE * sum(weights.values())
+        times = dict.fromkeys(weights, 0)
+        for row in shown:
+            tokens = _row_tokens(row)
+            for term in weights:
+                times[term] += _covers(tokens, term)
+        have, waiting = {row.id for row in shown}, []
+        for row, rank in candidates:
+            if row.id in have:
+                continue
+            tokens = _row_tokens(row)
+            held = [term for term in weights if _covers(tokens, term)]
+            if len(held) >= 2:
+                waiting.append((held, _score(row, rank, project_id, now), row))
+
+        def adds(held: list[_Term]) -> float:
+            return round(sum(weights[term] for term in held if times[term] < self.WELL_COVERED), 6)
+
+        picked: list[RecordRow] = []
+        while waiting and len(picked) < self.filling_out:
+            best = max(waiting, key=lambda item: (adds(item[0]), item[1]))
+            if not adds(best[0]) or adds(best[0]) < least:
+                break
+            picked.append(best[2])
+            waiting.remove(best)
+            for term in best[0]:
+                times[term] += 1
+        return picked
 
     def _observed(self, query: str) -> str:
         """What linked sources (LibreNMS) report now about the devices a search names, polled without a model."""

@@ -638,6 +638,7 @@ def _apply_all(memory: Memory, items: list[_Item], kept: list[_Item], decisions:
 
         mark_reviewed(memory, [record for record in map(memory.store.get, compared) if record])
     _record_repeat_checks(memory, items, run=run, session=parts[0].session_id if parts else None)
+    _record_correction_checks(memory, items, run=run, session=parts[0].session_id if parts else None)
     from .maintenance import record_review_dispositions
 
     records = [(record, outcome) for record_id, outcome in dispositions.items()
@@ -822,6 +823,30 @@ def _record_repeat_checks(memory: Memory, items: list[_Item], *, run: str | None
             journal.record(memory.store, "repeat_check", "Checked a repeat", outcome=item.outcome or item.status,
                            agent=memory.agent, project_id=item.record.project_id if item.record else None,
                            session=session, run=run, record_ids=ids, details=entry, at=memory.now())
+
+
+def _record_correction_checks(memory: Memory, items: list[_Item], *, run: str | None, session: str | None) -> None:
+    """Journal both sides of each refused correction, the original first, by id and version and without any text.
+
+    The review disposition names the original only, so the pair could not be followed: maintenance met the two again
+    as strangers (2026-12-26). The other side is the memory the correction was saved as, or the known memory that
+    holds it. Nothing is decided here, and a measurement never stops the pass."""
+
+    from .maintenance import member_key
+
+    for item in items:
+        if item.record is None or not item.corrected or not item.outcome.startswith("kept ("):
+            continue
+        beside = item.outcome_ids[1:2] or [entry["target"] for entry in item.repeat_checks[-1:] if entry.get("target")]
+        details: dict[str, Any] = {"saved": len(item.outcome_ids) > 1}
+        for side, record_id in (("original", item.record.id), ("correction", beside[0] if beside else "")):
+            row, failed = _looked_up(memory, record_id) if record_id else (None, None)
+            details[side] = {"version": member_key(row), "status": row.status} if row is not None else None
+            if failed:
+                details["failed"] = failed
+        journal.record(memory.store, "correction_check", "Checked a correction", outcome=item.outcome,
+                       agent=memory.agent, project_id=item.record.project_id, session=session, run=run,
+                       record_ids=[item.record.id, *beside], details=details, at=memory.now())
 
 
 def _correction_loses(item: _Item, target: RecordRow | None) -> bool:

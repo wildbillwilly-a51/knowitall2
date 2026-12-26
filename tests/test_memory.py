@@ -862,7 +862,8 @@ class MemoryTests(unittest.TestCase):
 
     def test_leads_take_only_places_the_answer_leaves_empty(self) -> None:
         _, specific, _ = self.several_needs_store()
-        self.assertNotIn(specific.record.id, self.recall(self.SEVERAL_NEEDS, limit=4))
+        with mock.patch.object(Memory, "filling_out", 0):   # what a full answer adds has its own test
+            self.assertNotIn(specific.record.id, self.recall(self.SEVERAL_NEEDS, limit=4))
         self.assertIn(specific.record.id, self.recall(self.SEVERAL_NEEDS, limit=5))
         Memory.sharing_some_keywords = False
         try:
@@ -873,6 +874,22 @@ class MemoryTests(unittest.TestCase):
         # They are only added below: the answer above them is the same as before.
         after = self.recall(self.SEVERAL_NEEDS)
         self.assertEqual(after.partition("\nOther memories that share")[0], before.partition("\nNo memory mentions")[0])
+
+    def test_a_full_answer_gets_a_little_more_for_keywords_few_of_its_notes_hold(self) -> None:
+        # 2026-12-26: eight notes about one of the things a search names left the others out.
+        broad, specific, unrelated = self.several_needs_store()
+        with mock.patch.object(Memory, "filling_out", 0):
+            before = self.recall(self.SEVERAL_NEEDS, limit=4)
+        text = self.recall(self.SEVERAL_NEEDS, limit=4)
+        numbered = re.findall(r"(?m)^\d+\. \[(k-[0-9a-f]{10})\]", text)
+        self.assertEqual(numbered[4:], [specific.record.id])   # below the answer, which is as it was
+        self.assertTrue(text.startswith(before.partition("\nNo memory mentions")[0]))
+        self.assertNotIn(unrelated.record.id, text)   # one shared word is still no lead
+        # At most two, and none for a keyword three of the notes shown already hold.
+        for n in range(4):
+            self.remember(f"Check the deploy lock {n} before a release on the host.", scope="project")
+        self.assertEqual(6, len(re.findall(r"(?m)^\d+\. \[k-", self.recall(self.SEVERAL_NEEDS, limit=4))))
+        self.assertEqual(4, len(re.findall(r"(?m)^\d+\. \[k-", self.recall("deploy lock release", limit=4))))
 
     def test_every_empty_place_is_filled_and_none_below_an_empty_answer(self) -> None:
         # Three one-line leads left places empty in the answers to long searches (2026-12-24).
