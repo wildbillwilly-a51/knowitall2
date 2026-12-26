@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.32.1 (2026-12-25)
+
+- **Learning sees more of long commands and error messages.** It used to
+  read only the first 800 characters of a command, and could miss an error in
+  the middle of a long output. It now reads up to 3,000 characters of a
+  command, its start and end when it is longer, and the first error message
+  in what is left out. More of what worked is remembered. Learning from chats
+  with long commands uses more tokens for it, about 15 to 30% in our tests.
 
 ## 0.32.0 (2026-12-25)
 

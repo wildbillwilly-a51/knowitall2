@@ -329,8 +329,9 @@ class AnotherProgramsFileTests(FilesTestCase):
                 self.assertIn(instructions.BEGIN, saved)
 
     def test_a_file_that_comes_back_in_time_is_never_touched(self) -> None:
-        path = self.root / "settings.json"
-        coming = threading.Timer(0.2, path.write_text, args=("theirs",))
+        path, theirs = self.root / "settings.json", self.root / "theirs.tmp"
+        theirs.write_text("theirs", encoding="utf-8")   # they put a whole file in place; written here it is empty first
+        coming = threading.Timer(0.2, os.replace, args=(theirs, path))
         coming.start()
         with mock.patch.object(files, "NEW_FILE_SECONDS", 5.0), mock.patch.object(files, "_put") as put:
             self.assertFalse(write_text_over(path, "", "ours"))

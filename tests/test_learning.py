@@ -256,6 +256,25 @@ class DossierTests(LearningTestCase):
         self.assertIn("line 60 of the state document", dossier.text)  # well past the usual 1,500 characters
         self.assertGreater(sum(len(output) for output in dossier.tool_outputs), 10_000)
 
+    def test_what_mattered_in_a_long_step_reaches_the_model(self) -> None:
+        def shown(command: str, output: str) -> str:
+            log = LogBuilder(self.project).user("restart it").tool("t1", "Bash", {"command": command}, output)
+            [dossier] = build_dossiers(read_claude_code_session(log.write(self.log_path))[0])
+            return dossier.text
+
+        notes = "note 'one more line of the script'\n"
+        self.assertIn("ssh -4 web02 restart", shown(notes * 40 + "ssh -4 web02 restart\n" + notes * 30, "done"))
+        script = shown(notes * 300 + "ssh -4 web02 restart", "done")   # too long to be shown whole: its end is, too
+        self.assertIn("ssh -4 web02 restart", script)
+        self.assertLess(len(script), 3_600)
+        lines = "09:14  42 entries read\n"
+        printed = shown("bin/restart", lines * 200 + "ssh: connect to web02: Connection refused\nport 22\n" + lines * 300)
+        self.assertIn("ssh: connect to web02: Connection refused\nport 22", printed)
+        self.assertLess(len(printed), 2_400)
+        one_line = shown("bin/restart", "x " * 5_000 + "web02: Permission denied (publickey) " + "y " * 5_000)
+        self.assertIn("web02: Permission denied (publickey)", one_line)
+        self.assertLess(len(one_line), 2_400)
+
     def test_long_sessions_split_into_bounded_chunks(self) -> None:
         builder = LogBuilder(self.project).user("start")
         for number in range(40):

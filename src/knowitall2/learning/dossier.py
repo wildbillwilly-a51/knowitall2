@@ -16,10 +16,23 @@ MAX_DOSSIER_CHARACTERS = 48_000
 USER_CHARACTERS = 2_000
 ASSISTANT_CHARACTERS = 1_500
 AGENT_REPORT_CHARACTERS = 3_000
-COMMAND_CHARACTERS = 800
+# Agents wrap what they do in long scripts. Cut after 800 characters, learning missed one in five better ways of working in
+# crowded made-up chats, and more of what it saved was wrong, for want of the part that mattered
+# (docs/research/2026-12-25-learning-better-ways).
+COMMAND_CHARACTERS = 3_000
 OUTPUT_CHARACTERS = 1_500
+FAILURE_CHARACTERS = 300
 # A document the agent read keeps more: host lists and procedures sit in the middle of state files.
 DOCUMENT_CHARACTERS = 6_000
+# What a failed job prints even when the command around it reports success (a pipe into ``tail``, a wrapper).
+# Only wording that a successful run does not print: "0 errors" and "error handling" are not failures.
+FAILURE = re.compile(
+    r"^[ \t]*(?:FAILED\b|FAIL:|Traceback \(most recent call last\)|fatal: |npm ERR!|(?:error|Error|ERROR)(?:\[\w+\])?: |"
+    r"BUILD FAILED\b|Unhandled exception\b|panic: )"
+    r"|\b(?:Connection (?:refused|reset|closed)|No route to host|Failed to connect|Could not resolve|Host unreachable)\b"
+    r"|\bcommand not found\b|\bis not recognized as (?:an internal|the name of|a name of)\b|\bPermission denied\b"
+    r"|\bParserError\b|\bexit(?:ed with)?(?: code|=)\s*[1-9]\d*\b|\b[1-9]\d* (?:tests? )?failed\b|\btimed out\b",
+    re.MULTILINE)
 _DOCUMENT_COMMAND = re.compile(
     r"(?:\bGet-Content\b|\bcat\b|\btype\b|\bhead\b|\btail\b|\bsed\s+-n\b|\bless\b|\bmore\b)[^|;&\n]{0,200}?"
     r"\.(?:md|markdown|txt|rst|adoc)\b", re.IGNORECASE)
@@ -204,12 +217,12 @@ def _render(event: Event) -> tuple[str, str | None, str | None]:
         label = ("task handed to this chat by another agent (not the user's own words)" if is_delegated_task(event)
                  else "helper agent report")
         return f"[{label}] {_excerpt(redact(event.text), AGENT_REPORT_CHARACTERS)}\n\n", None, None
-    detail = _excerpt(redact(event.text), COMMAND_CHARACTERS)
+    detail = start_and_end(redact(event.text), COMMAND_CHARACTERS)
     entry = f"[tool {event.tool}] {detail}\n"
     output = None
     if event.output:
         limit = DOCUMENT_CHARACTERS if _reads_document(event) else OUTPUT_CHARACTERS
-        output = _head_and_tail(redact(event.output), limit)
+        output = start_and_end(redact(event.output), limit)
         entry += f"  output: {output}\n"
     return entry + "\n", None, output
 
@@ -332,9 +345,16 @@ def _excerpt(text: str, limit: int) -> str:
     return compact if len(compact) <= limit else compact[: limit - 3].rstrip() + "..."
 
 
-def _head_and_tail(text: str, limit: int) -> str:
+def start_and_end(text: str, limit: int) -> str:
+    """The start and end of a long command or output, with the first message in between that tells of a failure: it
+    is what the work turned on."""
+
     compact = text.strip()
     if len(compact) <= limit:
         return compact
     half = (limit - 20) // 2
-    return compact[:half].rstrip() + "\n  [...]\n  " + compact[-half:].lstrip()
+    kept = ""
+    if found := FAILURE.search(compact, half, len(compact) - half):
+        line = max(half, compact.rfind("\n", 0, found.start()) + 1, found.start() - FAILURE_CHARACTERS // 2)
+        kept = compact[line:min(line + FAILURE_CHARACTERS, len(compact) - half)].strip() + "\n  [...]\n  "
+    return compact[:half].rstrip() + "\n  [...]\n  " + kept + compact[-half:].lstrip()
