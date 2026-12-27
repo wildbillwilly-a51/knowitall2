@@ -332,6 +332,74 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual((True, ""), self.memory.may_supersede_checked(older, part, actor="user", operation="settle"))
         self.assertEqual((True, ""), self.memory.may_supersede_checked(older, part, actor="learner", operation="rule"))
 
+    def test_an_added_not_counts_only_where_it_can_turn_kept_words_around(self) -> None:
+        # 21 of 45 quoted corrections were refused for a "not" in a sentence they only added (2026-12-26).
+        from knowitall2.learning.maintenance import correction_drops
+
+        before = "The export runs on nas01 nightly. It was built in May; it is not released."
+        quote = "it is not released"
+        for new in ("it is live since June, and a phone was not tried", "it is live (the old copy was never removed)",
+                    "it is live. Without the VPN the page does not load"):
+            with self.subTest(new):
+                self.assertEqual([], correction_drops(before, before.replace(quote, new), disputed=quote))
+        # In the same statement as a word that stays, and in one that only speaks of another, it still counts.
+        for after, word in (
+                ("The export runs on nas02 not nightly.", "not"), ("The export never runs on nas02 nightly.", "never"),
+                ("The export does not, since the move, run on nas02 nightly.", "not"),
+                ("The export runs on nas02 (not on nas01) nightly.", "not"),
+                ("The export runs on nas02 nightly. It does not.", "not"),
+                ("The export runs on nas02 nightly, but not on Sundays.", "not"),
+                ("The export runs on nas02 nightly; no longer.", "no")):
+            with self.subTest(after):
+                self.assertIn(word, correction_drops("The export runs on nas01 nightly.", after, disputed="nas01"))
+        # Where the quote names every word, nothing is left to turn around.
+        self.assertEqual([], correction_drops("The export is live.", "The export is not live.",
+                                              disputed="The export is live."))
+
+    def test_an_added_not_counts_in_a_heading_and_where_it_denies_a_kept_statement(self) -> None:
+        from knowitall2.learning.maintenance import correction_drops
+
+        note = "Ask before deleting /srv/export. The log is on nas01."
+        for before, after, quote in (
+            ("Safe to run on nas01:\n- `rm -rf /srv/tmp`\n- `reboot`",
+             "Not safe to run on nas01:\n- `rm -rf /srv/tmp`\n- `reboot`", "Safe to run on nas01"),
+            ("Allowed during backups:\nDelete /srv/tmp.", "Not allowed during backups:\nDelete /srv/tmp.",
+             "Allowed during backups"),
+            ("Safe to run on nas01\n- `rm -rf /srv/tmp`\n- `reboot`",
+             "Not safe to run on nas01\n- `rm -rf /srv/tmp`\n- `reboot`", "Safe to run on nas01"),
+            (note, "Ask before deleting /srv/export. The log is on nas02. You do not need to ask before deleting "
+                   "/srv/export.", "nas01"),
+            (note, "Ask before deleting /srv/export. The log is on nas02. This is no longer true.", "nas01"),
+        ):
+            with self.subTest(after=after):
+                self.assertTrue(correction_drops(before, after, disputed=quote))
+        self.assertEqual(correction_drops(
+            note, "Ask before deleting /srv/export. The log is on nas02. It never needed a restart.",
+            disputed="nas01"), [])
+        self.assertEqual(correction_drops(   # an item's own "not" leaves the heading and the other items as they are
+            "Checks of the export on nas01:\n- Phone page works.\n- Backup is nightly.",
+            "Checks of the export on nas01:\n- The phone view does not load.\n- Backup is nightly.",
+            disputed="Phone page works."), [])
+
+    def test_a_quote_of_several_wrong_passages(self) -> None:
+        from knowitall2.learning.maintenance import correction_drops
+
+        before = "The export is built. It keeps 30 days of files on nas01. It was not tried on a phone. Ask before release."
+        after = "The export is live. It keeps 30 days of files on nas01. It works on a phone."
+        for quote in ("The export is built. It was not tried on a phone. Ask before release.",
+                      "is built ... It was not tried on a phone. Ask before release."):
+            with self.subTest(quote):
+                old = self.remember(before, source="observed").record
+                saved = self.remember(after, source="observed", replaces=old.id, wrong=quote)
+                self.assertEqual(old.id, saved.replaced.id)
+                self.memory.forget(saved.record.id)
+        # What stands between the passages is not quoted, and a passage that is not in the memory quotes nothing.
+        self.assertEqual(["30", "days", "7", "days"][:1], correction_drops(
+            before, after.replace("30 days", "7 days"), disputed="is built ... It was not tried on a phone. Ask before release.")[:1])
+        old = self.remember(before, source="observed").record
+        with self.assertRaisesRegex(MemoryInputError, "must quote words"):
+            self.remember(after, source="observed", replaces=old.id, wrong="is built ... It was never tried.")
+
     def test_a_correction_of_one_detail_does_not_turn_another_around(self) -> None:
         # The words free to change
         # beside a correction were the search's stopwords, so "and" to "or", "from" to "to" and "if" to "unless"
@@ -672,7 +740,7 @@ class MemoryTests(unittest.TestCase):
         with self.assertRaises(CorrectionDropsDetails) as refused:
             self.remember(corrected, source="observed", replaces=old.id)
         message = str(refused.exception)
-        self.assertIn("wrong set to the exact words", message)
+        self.assertIn("wrong set to all the exact words", message)
         self.assertIn("Do not save the correction beside it with distinct=true", message)
         wrong = "must not be enabled in the separate worker accounts that write chapters"
         fixed = self.remember(corrected, source="observed", replaces=old.id, wrong=wrong)

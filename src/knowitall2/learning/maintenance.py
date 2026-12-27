@@ -1696,7 +1696,11 @@ def correction_drops(before: str, after: str, *, disputed: str | None = None) ->
 
     With ``disputed``, the review's quote of what is wrong (the final pass), the quote must be found in
     ``before``: inside it anything may change, and outside it every word stays but the small ones, with
-    additions allowed.
+    additions allowed. An added "not" is one too when its statement holds nothing the quote left out
+    (``_turns_around``): 21 of 45 corrections agents quoted and were refused only added a sentence with a "not"
+    of its own ("...; not tested on a phone"), and some then wrote around the word (2026-12-26).
+    A quote may be several passages of it, one after the other, when each stands there word for word
+    (``_quoted_places``): what is wrong is often in more than one place.
     A quote not found there (or empty) does not show which part is wrong: the rule without one applies, and
     every hard detail (``lost_details``) the quote's words do not name stays too, since the final pass's
     corrections mostly reworded and lost them (review 2026-10-24, F-07b). Returns the words dropped or changed
@@ -1723,16 +1727,22 @@ def _correction_drops(before: str, after: str, disputed: str | None, *, as_writt
     (old, old_keys), (new, new_keys) = _compared(before), _compared(after)
     if not as_written:
         old_keys, new_keys = old, new
-    quoted = None
-    if disputed is not None:
-        quoted = _quoted_place(old, old_keys, disputed) if as_written else _quoted_span(old, _compared(disputed)[0])
+    quoted = _quoted_places(old, old_keys, disputed, as_written=as_written) if disputed is not None else None
+
+    def named(index: int) -> bool:
+        return quoted is not None and any(first <= index < last for first, last in quoted)
+
     opcodes = SequenceMatcher(a=old_keys, b=new_keys, autojunk=False).get_opcodes()
     companions = _negation_companions(
         before, {index for tag, start, end, _, _ in opcodes if tag != "equal" for index in range(start, end)})
     if quoted is not None:
-        companions = {index: negator for index, negator in companions.items() if quoted[0] <= negator < quoted[1]}
+        companions = {index: negator for index, negator in companions.items() if named(negator)}
     dropped: list[str] = []
     changes: list[str] = []
+    # The words of the correction that the quote did not name: an added "not" must leave them as they were.
+    kept = {added_start + index - start for tag, start, end, added_start, _ in opcodes if tag == "equal"
+            for index in range(start, end) if not named(index)}
+    wrong = {_stem(word) for index, word in enumerate(old) if named(index)}
     for tag, start, end, added_start, added_end in opcodes:
         if tag == "equal":
             continue
@@ -1740,14 +1750,15 @@ def _correction_drops(before: str, after: str, disputed: str | None, *, as_writt
         if quoted is not None:
             # Outside the quote every word stays; a "not" added away from it is a change the quote did not name.
             outside = [old[index] for index in range(start, end)
-                       if not quoted[0] <= index < quoted[1] and index not in companions]
+                       if not named(index) and index not in companions]
             dropped += [word for word in outside if word not in _SMALL_WORDS or _POLARITY.fullmatch(word)]
             # Only a change made between quoted words may turn something around: at either edge of the quote, a
             # "not" may belong to the words beside it ("nas01 nightly" to "nas02 not nightly", nas01 quoted), so
-            # it counts as a change the quote did not name.
-            inside = quoted[0] < start and (start < quoted[1] if start == end else end < quoted[1])
+            # it counts as a change the quote did not name, unless its statement holds none of them.
+            inside = any(first < start and (start < last if start == end else end < last) for first, last in quoted)
             if not inside:
-                dropped += [word for word in added if _POLARITY.fullmatch(word)]
+                dropped += [new[index] for index in range(added_start, added_end)
+                            if _POLARITY.fullmatch(new[index]) and _turns_around(after, new, index, kept, wrong)]
             continue
         flips = ([word for word in removed if _POLARITY.fullmatch(word)]
                  + [word for word in added if _POLARITY.fullmatch(word)])
@@ -1788,11 +1799,175 @@ def _correction_drops(before: str, after: str, disputed: str | None, *, as_writt
         else:
             changes += claims + flips
     if disputed is not None and quoted is None:
-        named = " ".join(disputed.casefold().split())
-        dropped += sorted(detail for detail in lost_details(before, after) if detail not in named)
+        said = " ".join(disputed.casefold().split())
+        dropped += sorted(detail for detail in lost_details(before, after) if detail not in said)
     if dropped or len(changes) > 1:
         return list(dict.fromkeys(dropped + changes))
     return []
+
+
+def turns_around(before: str, after: str) -> bool:
+    """Whether ``after``, which is ``before`` with words added, says "not" of what it had: "Run it" to "Never run it"."""
+
+    old, new = _compared_words(before), _compared_words(after)
+    kept = {block.b + offset for block in SequenceMatcher(a=old, b=new, autojunk=False).get_matching_blocks()
+            for offset in range(block.size)}
+    return any(_POLARITY.fullmatch(word) and index not in kept and _turns_around(after, new, index, kept)
+               for index, word in enumerate(new))
+
+
+def added_not_reaches(parts: list[tuple[str, str | None]]) -> bool:
+    """Whether a "not" that comes in with a corrected passage may turn around the words around it (``_turns_around``).
+
+    ``parts`` are the pieces of the corrected text in order, each with the words it replaces, or None where the text
+    stays as it was. A "not" between words of a passage that stay there belongs to them."""
+
+    after = "".join(text for text, _ in parts)
+    words, kept, added = _compared_words(after), set(), []
+    wrong = {_stem(word) for _, before in parts if before is not None for word in _compared_words(before)}
+    at = 0
+    for text, before in parts:
+        own = _compared_words(text)
+        if before is None:
+            kept |= {at + index for index in range(len(own)) if words[at + index:at + index + 1] == [own[index]]}
+        else:
+            old = _compared_words(before)
+            for tag, start, end, new_start, new_end in SequenceMatcher(a=old, b=own, autojunk=False).get_opcodes():
+                if tag != "equal" and not 0 < start <= end < len(old):
+                    added += [at + index for index in range(new_start, new_end) if _POLARITY.fullmatch(own[index])]
+        at += len(own)
+    if at != len(words):   # a passage that is part of a word: its places are not the text's
+        return bool(added)
+    return any(_turns_around(after, words, index, kept, wrong) for index in added)
+
+
+def lost_words(source: str, kept: str) -> tuple[set[str], set[str]]:
+    """The significant words of ``source``, and those of them ``kept`` does not have, endings aside."""
+
+    there = {_stem(word) for word in significant_words(kept)}
+    own = significant_words(source)
+    return own, {word for word in own if not _share_kept(word, there)}
+
+
+def _turns_around(after: str, words: list[str], index: int, kept: set[int], wrong: set[str] = frozenset()) -> bool:
+    """Whether the added "not" at ``index`` of ``after`` (``words``: its compared words) may turn around a word the
+    correction keeps (``kept``: their positions; ``wrong``: the words it names as wrong, ``_stem``).
+
+    It may when its own statement (``_statements``) holds such a word, on either side of it; the small words
+    (``_SMALL_WORDS``) say nothing by themselves, so "It does restart nas01" with "restart nas01" quoted may become
+    "It doesn't restart nas01". A statement that says
+    next to nothing by itself ("It does not.", "This is no longer true.") speaks of another one, and one that mostly
+    says the words of a kept one again ("You do not need to ask before deleting it") denies it, unless it corrects
+    one named as wrong that says them too. A "not" in a heading reaches what stands under it, not the other way.
+    There it counts as well, unless the quote named every word there was."""
+
+    if not kept:
+        return False
+    statements, headings = _statements(after)
+    if len(statements) != len(words):   # positions must be the comparison's; never seen, but then every "not" counts
+        return True
+    here = statements[index]
+    telling = [other for other, word in enumerate(words)   # not the dash of a list either
+               if word not in _SMALL_WORDS and any(mark.isalnum() for mark in word)]
+    own = [other for other in telling if statements[other] == here]
+    under = [other for other in telling if headings.get(statements[other]) == here]
+    if any(other in kept for other in own + under):   # a "not" that stays too: a second one beside it undoes it
+        return True
+    says = [_stem(words[other]) for other in own
+            if not _POLARITY.fullmatch(words[other]) and words[other] not in _VERDICT_WORDS | _CLAUSE_WORDS]
+    if len(says) < 2:
+        return True
+    held: dict[int, set[str]] = {}
+    for other in kept:
+        if words[other] not in _SMALL_WORDS | _CLAUSE_WORDS:
+            held.setdefault(statements[other], set()).add(_stem(words[other]))
+    named = sum(word in wrong for word in says)
+    return any(2 * again >= len(says) and again > named
+               for again in (sum(word in statement for word in says) for statement in held.values()))
+
+
+def _statements(text: str) -> tuple[list[int], dict[int, int]]:
+    """Which statement each compared word of ``text`` (``_compared``) stands in, and the heading of those under one.
+
+    A statement ends at a semicolon, and at a full stop, question or exclamation mark or line break unless the next
+    word goes on in small letters ("e.g. nas01", a wrapped line). What stands in brackets is a statement of its own,
+    and the one around it goes on behind them. A comma, a colon, a dash or an "and" ends nothing: "does not, since the
+    move, run". A heading is a line that ends in a colon, for the line below it, or one with a list below it, for each
+    item of the list."""
+
+    tokens = [(token, number) for number, line in enumerate(text.splitlines()) for token in line.split()]
+    found: list[int] = []
+    open_ones, last = [0], 0
+    headings: dict[int, int] = {}
+    heading = None   # the statement of the heading whose list this is
+    in_item = bool(tokens) and _LIST_MARK.match(tokens[0][0]) is not None
+    for place, (token, line) in enumerate(tokens):
+        ends = max((spot for spot, mark in enumerate(token) if mark.isalnum()), default=-1)
+        following = tokens[place + 1] if place + 1 < len(tokens) else None
+        goes_on = following is not None and next((mark for mark in following[0] if mark.isalnum()), "").islower()
+        own: int | None = None
+        for spot, mark in enumerate(token):
+            if mark.isalnum() and own is None:
+                own = open_ones[-1]
+            if mark in "([{":
+                last += 1
+                open_ones.append(last)
+            elif mark in ")]}" and len(open_ones) > 1:
+                open_ones.pop()
+            elif spot > ends and (mark == ";" or mark in ".!?" and not goes_on):
+                last += 1
+                open_ones[-1] = last
+        if token.strip(".,;:!?()[]{}\"'"):
+            found.append(open_ones[-1] if own is None else own)
+        if following is not None and following[1] != line:
+            item = _LIST_MARK.match(following[0]) is not None
+            here = found[-1] if found else open_ones[-1]
+            if token.endswith(":") or item and not in_item:
+                heading = here
+            elif not item:
+                heading = None
+            if item or token.endswith(":") or not goes_on:
+                last += 1
+                open_ones[-1] = last
+                if heading is not None:
+                    headings[last] = heading
+            in_item = item
+    return found, headings
+
+
+_LIST_MARK = re.compile(r"(?:[-*+\u2022]|\d+[.)])(?!\w)")
+
+
+def quoted_passages(before: str, disputed: str) -> list[str]:
+    """The passages of ``before`` that ``disputed`` quotes, in any case: itself when it stands there as one, else its
+    sentences or the parts between "..." when every one of them does; none when it is not a quote of ``before``."""
+
+    there = " ".join(before.casefold().split())
+    parts = [" ".join(part.split()) for part in _PASSAGE_BREAK.split(disputed.strip())]
+    parts = [part for part in parts if any(mark.isalnum() for mark in part)]
+    for passages in ([" ".join(disputed.split())], parts):
+        if passages and all(passage and passage.casefold() in there for passage in passages):
+            return passages
+    return []
+
+
+_PASSAGE_BREAK = re.compile(r"\s*(?:\.\.\.|\u2026)\s*|(?<=[.!?;])\s+|\n+")
+
+
+def _quoted_places(words: list[str], keys: list[str], disputed: str, *, as_written: bool) -> list[tuple[int, int]] | None:
+    """Where what is quoted as wrong stands in the memory: one place, or one for each passage when the quote is made
+    of several (``quoted_passages``); None when any of it is not there."""
+
+    def place(quote: str) -> tuple[int, int] | None:
+        return _quoted_place(words, keys, quote) if as_written else _quoted_span(words, _compared(quote)[0])
+
+    whole = place(disputed)
+    if whole is not None:
+        return [whole]
+    parts = [part for part in _PASSAGE_BREAK.split(disputed.strip()) if any(mark.isalnum() for mark in part)]
+    places = [place(part) for part in parts]
+    found = [spot for spot in places if spot is not None]
+    return found if len(parts) > 1 and len(found) == len(parts) else None
 
 
 def _quoted_place(words: list[str], keys: list[str], disputed: str) -> tuple[int, int] | None:
@@ -1833,6 +2008,10 @@ def _quoted_span(words: list[str], quote: list[str]) -> tuple[int, int] | None:
 _SMALL_WORDS = frozenset(
     "a about an are as at be been by did do does for had has have how i in is it its me my of on our so that the "
     "their them there these this those us was we were what where which who why with you your".split()
+)
+# Words that only judge another statement: "This is no longer true", "not needed anymore".
+_VERDICT_WORDS = frozenset(
+    "accurate anymore applies apply case correct current holds longer right still true valid yet".split()
 )
 # The words that say how surely, which were small words before and count now (``_SMALL_WORDS``): replaced by
 # its own "not" form, such a word was never a change of its own, and still is not.

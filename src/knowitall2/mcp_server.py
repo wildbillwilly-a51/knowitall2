@@ -39,25 +39,28 @@ NEWS_TOOLS = ("recall", "remember")
 _CORRECTION = {
     "type": "object",
     "properties": {
-        "version": {"type": "string", "description": "The original memory's correction version from recall by ID."},
+        "version": {"type": "string", "description": "Optional: the memory's correction version from recall by ID, to "
+                                                      "be sure it is still the one you read. Needed with conflict."},
         "edits": {
             "type": "array", "minItems": 1, "maxItems": MAX_EDITS,
             "items": {
                 "type": "object",
                 "properties": {
                     "old": {"type": "string", "maxLength": MAX_PHRASE,
-                            "description": "Exact phrase in the old memory. It must occur once."},
+                            "description": "The exact wrong passage of the old memory: a few words, a sentence, or "
+                                           "more. It must occur once."},
                     "new": {"type": "string", "maxLength": MAX_PHRASE,
-                            "description": "Exact replacement phrase, covering only the detail you checked."},
+                            "description": "What takes its place, covering only what you checked."},
                     "evidence": {"type": "string", "maxLength": MAX_EVIDENCE,
-                                 "description": "Where and what you directly saw. Include the exact new phrase."},
+                                 "description": "Where you looked and what you directly saw, with every new name and "
+                                                "number."},
                 },
                 "required": ["old", "new", "evidence"],
                 "additionalProperties": False,
             },
         },
     },
-    "required": ["version", "edits"],
+    "required": ["edits"],
     "additionalProperties": False,
 }
 
@@ -152,9 +155,9 @@ TOOLS: list[dict[str, Any]] = [
             "user made. Keep it to one self-contained statement. Never include secrets; record where a credential "
             "is kept instead. Set source to 'user' only for the user's own words, 'observed' for something "
             "confirmed by tool output in this session, and otherwise 'inferred'. When it is close to a memory "
-            "already known, the reply names that memory. To correct a memory, use replaces with the whole "
-            "corrected text, and wrong with its exact words that are wrong; use correct for a short verified "
-            "phrase change and distinct=true only for a separate fact."
+            "already known, the reply names that memory. To change what is wrong or outdated in a memory, use "
+            "correct with only the wrong passages; to write it anew, use replaces with the whole corrected text and "
+            "wrong with all its exact words that are wrong. Use distinct=true only for a separate fact."
         ),
         "inputSchema": {
             "type": "object",
@@ -204,8 +207,9 @@ TOOLS: list[dict[str, Any]] = [
                 "wrong": {
                     "type": "string", "maxLength": 2000,
                     "description": (
-                        "With replaces: the exact words of the replaced memory that are wrong (a phrase, a "
-                        "sentence, or all of it). Those may change; everything else in it must stay. Use it when "
+                        "With replaces: all the exact words of the replaced memory that are wrong or outdated (a "
+                        "phrase, a sentence, several passages with ... between them, or all of it). Those may "
+                        "change; everything else in it must stay. Use it when "
                         "more than one detail is wrong, instead of saving the correction beside the wrong memory."
                     ),
                 },
@@ -213,7 +217,7 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "description": "True to save it although it is close to a memory already known, when it says "
                                    "something different. Never for a correction: the wrong memory would stay "
-                                   "active; use replaces with wrong.",
+                                   "active; use correct.",
                 },
                 "project_path": _PROJECT_PATH,
             },
@@ -228,8 +232,8 @@ TOOLS: list[dict[str, Any]] = [
         "name": "correct",
         "title": "Correct verified details",
         "description": (
-            "Replace exact, non-overlapping phrases in a memory after directly checking each "
-            "change on the same system or project. Look up the memory ID with recall for its correction version. "
+            "Replace the wrong or outdated passages of a memory after directly checking each "
+            "change on the same system or project: only the passages, not the whole memory again. "
             "Every other detail is preserved. Supply conflict for a checked conflict, or use remember with "
             "distinct=true for an independent new fact. Never include secrets."
         ),
@@ -673,7 +677,8 @@ def _recall(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
 
 
 def _remember(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
-    text = _required_string(arguments, "text")
+    # An agent that has not loaded the tool's description guesses the name: 28 saves in three weeks said "content".
+    text = _required_string({"text": arguments.get("content"), **arguments}, "text")
     kind = _optional_string(arguments, "kind") or "fact"
     tags = _string_list(arguments, "tags")
     source = _optional_string(arguments, "source") or "inferred"
@@ -703,9 +708,9 @@ def _remember(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:
             known = close[0][1]
             where = f"project {known.project_name}" if known.scope == "project" and known.project_name else "global"
             return (f"Not saved: this is close to [{known.id}] ({known.kind}, {where}): \"{_short(known.text)}\" "
-                    f"If it adds context to the same fact, use remember with replaces={known.id} and the whole "
-                    "combined text. If it corrects that memory, use replaces with the whole corrected text and "
-                    "wrong set to its exact words that are wrong. For an independent fact use distinct: true.")
+                    f"If part of that memory is now wrong or outdated, use correct with id {known.id}, each such "
+                    f"passage as old and what holds now as new. If it adds to the same fact, use remember with "
+                    f"replaces={known.id} and the whole combined text. For an independent fact use distinct: true.")
     result = memory.remember(
         text, kind=kind, subjects=_string_list(arguments, "subjects"), tags=tags, scope=scope, source=source,
         replaces=replaces, wrong=_optional_string(arguments, "wrong"), project_path=project_path,
@@ -727,8 +732,8 @@ def _short(text: str, limit: int = 300) -> str:
 
 
 def _parse_correction(value: Any) -> Correction:
-    if not isinstance(value, dict) or set(value) != {"version", "edits"}:
-        raise MemoryInputError("A correction needs a version and edits.")
+    if not isinstance(value, dict) or not {"edits"} <= set(value) <= {"version", "edits"}:
+        raise MemoryInputError("A correction needs edits, and may name the memory's version.")
     edits = value["edits"]
     if not isinstance(edits, list) or not 1 <= len(edits) <= MAX_EDITS:
         raise MemoryInputError(f"Provide between 1 and {MAX_EDITS} edits.")
@@ -737,7 +742,7 @@ def _parse_correction(value: Any) -> Correction:
         if not isinstance(edit, dict) or set(edit) != {"old", "new", "evidence"}:
             raise MemoryInputError("Each edit needs an old phrase, a new phrase, and evidence.")
         changes.append(Edit(*(_required_string(edit, field) for field in ("old", "new", "evidence"))))
-    return Correction(_required_string(value, "version"), tuple(changes))
+    return Correction(_optional_string(value, "version"), tuple(changes))
 
 
 def _correct(memory: Memory, arguments: dict[str, Any], cwd: Path) -> str:

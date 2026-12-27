@@ -110,6 +110,119 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual("active", self.store.get(old).status)
         self.assertEqual(2, self.store.stats()["active"])
 
+    def test_whole_passages_are_corrected_and_the_rest_stays(self) -> None:
+        # Up to 2026-12-26 a passage had at most eight words and no full stop, and the evidence repeated it.
+        old = self.saved_id(self.call("remember", source="observed", text=(
+            "The export is on branch export-page, not merged or released yet. Tried on sample data only.\n"
+            "It keeps 30 days of files on nas01. Undo: remove the timer.")))
+        reply = self.call("correct", id=old, correction={"edits": [
+            {"old": "is on branch export-page, not merged or released yet. Tried on sample data only.",
+             "new": "is live since 2026-06-02 as release 4f2a; the phone page was not tried.",
+             "evidence": "The deploy page lists release 4f2a as live. I did not open the page on a phone."},
+            {"old": "Undo: remove the timer.", "new": "Undo: remove the timer and the folder /srv/export.",
+             "evidence": "The installer's log names the timer and the folder /srv/export."}]})
+        self.assertFalse(reply["isError"], reply)
+        self.assertEqual("The export is live since 2026-06-02 as release 4f2a; the phone page was not tried.\n"
+                         "It keeps 30 days of files on nas01. Undo: remove the timer and the folder /srv/export.",
+                         self.store.get(self.saved_id(reply)).text)
+        self.assertEqual(1, self.store.stats()["active"])
+
+    def test_a_bad_correction_is_still_refused(self) -> None:
+        text = "The export runs on nas01 at 02:00. Never delete /srv/export, the archive or the log."
+        old = self.saved_id(self.call("remember", source="observed", text=text))
+        for reason, edit in (
+                ("does not show nas03", {"old": "nas01", "new": "nas03", "evidence": "The timer's host is nas02."}),
+                ("does not show 03:30", {"old": "02:00", "new": "03:30", "evidence": "The timer fires at 03:00."}),
+                ("needs evidence", {"old": "nas01", "new": "nas02", "evidence": "nas02."}),
+                ("exactly once", {"old": "nas09", "new": "nas02", "evidence": "The timer's host is nas02."}),
+                ("exactly once", {"old": "the", "new": "a", "evidence": "The page says a."}),
+                ("or a \"not\"", {"old": "Never delete /srv/export", "new": "delete /srv/export",
+                                 "evidence": "The folder /srv/export can be deleted."}),
+                ("or a \"not\"", {"old": "runs on nas01", "new": "never runs on nas01", "evidence": "No runs on nas01."}),
+                ("secret", {"old": "at 02:00", "new": "with password=Tr0ub4dor&3xyz", "evidence":
+                            "The unit file has password=Tr0ub4dor&3xyz"})):
+            with self.subTest(edit["new"]):
+                reply = self.call("correct", id=old, correction={"edits": [edit]})
+                self.assertTrue(reply["isError"], reply)
+                self.assertIn(reason, reply["content"][0]["text"])
+        # The same through remember: what is not quoted stays, and only the user changes the user's choice.
+        for after, wrong in (("The export runs on nas02 at 02:00.", "nas01"),
+                             ("The export runs on nas02 at 02:00. Delete /srv/export, the archive or the log.", "nas01"),
+                             ("The export never runs on nas02 at 02:00. Never delete /srv/export, the archive or the log.", "nas01"),
+                             ("The export runs on nas02. Never delete /srv/export, the archive or the log.", "runs on nas01")):
+            with self.subTest(after):
+                reply = self.call("remember", source="observed", replaces=old, text=after, wrong=wrong)
+                self.assertTrue(reply["isError"], reply)
+        self.assertEqual(text, self.store.get(old).text)
+        rule = Memory(self.store, clock=Clock()).remember("Always ask before a release.", kind="rule", source="user").record
+        reply = self.call("correct", id=rule.id, correction={"edits": [
+            {"old": "ask before a release", "new": "release at once", "evidence": "The guide says release at once."}]})
+        self.assertTrue(reply["isError"], reply)
+        self.assertEqual("active", self.store.get(rule.id).status)
+
+    def test_a_correction_that_reaches_beyond_its_passage_or_its_evidence_is_refused(self) -> None:
+        cases = [   # the memory, old, new, what was seen
+            ("The router listens on port 9000.", "port 9000", "port 80", "ss shows it listens on port 8080"),
+            ("The export runs on nas05.", "nas05", "nas1", "the host is nas10"),
+            ("The primary is nas01. The replica is nas02.", "primary is nas01", "primary is nas02", "the primary is nas01"),
+            ("The page is live since 2026-05-02.", "2026-05-02", "2026-08-09", "the log says live since 2026-06-02"),
+            ("The job runs on host atlas.", "runs on host atlas", "runs on host cerberus", "it runs on host minerva"),
+            ("nas01 has two ports. It is used for the guest network.", "It is", "It is no longer being actively",
+             "nas01 is no longer being actively polled"),
+            ("Files are in /mnt/srv/data on nas01.", "/srv/data", "/srv/backup", "ls shows /srv/backup"),
+            ("It keeps 30 days.", "30 days", "14 days", "On 2026-08-14 the settings page showed 60 days"),
+        ]
+        for text, old, new, evidence in cases:
+            with self.subTest(old=old, new=new):
+                held = self.saved_id(self.call("remember", source="observed", distinct=True, text=text))
+                reply = self.call("correct", id=held, correction={"edits": [
+                    {"old": old, "new": new, "evidence": evidence}]})
+                self.assertTrue(reply["isError"], reply)
+                self.assertEqual("active", self.store.get(held).status)
+        for text, old, new, evidence in (
+            ("Files are in /srv/data, copied to /mnt/srv/data.", "/srv/data", "/srv/backup", "ls shows /srv/backup"),
+            ("Copy /srv/data to nas02:/srv/data nightly.", "/srv/data", "/srv/backup", "ls shows /srv/backup"),
+            ("Use -force on old hosts and --force on new ones.", "-force", "-f", "the help names -f"),
+            ("The app calls _load1 first.", "_load1", "_load2", "app.py defines _load2 now"),
+            ("Checks of the export on nas01:\n- Phone page works.\n- Backup is nightly.", "Phone page works.",
+             "The phone view does not load.", "the phone view stays empty, it does not load"),
+            ("The export runs on nas01. The import runs on nas01.", "The import runs on nas01.",
+             "No import runs on nas01.", "ps on nas01 shows no import"),
+        ):
+            with self.subTest(old=old, new=new):
+                held = self.saved_id(self.call("remember", source="observed", distinct=True, text=text))
+                reply = self.call("correct", id=held, correction={"edits": [
+                    {"old": old, "new": new, "evidence": evidence}]})
+                self.assertFalse(reply["isError"], reply)
+
+    def test_a_headline_that_speaks_of_the_change_is_written_anew(self) -> None:
+        for headline, stays in (("The export is not released", False), ("Where the export keeps its files", True)):
+            with self.subTest(headline):
+                memory = Memory(self.store, clock=Clock())
+                old = memory.remember("The export is built and not released. Its files are on nas01.", source="observed").record
+                self.store.set_note(old.id, headline=headline, system_id=None, facet="about", written_by="test",
+                                    now=memory.now())
+                reply = self.call("correct", id=old.id, correction={"edits": [
+                    {"old": "is built and not released", "new": "is live", "evidence": "The page shows it is live."}]})
+                new = self.saved_id(reply)
+                self.assertEqual(stays, new in self.store.notes_for([new]))
+                memory.forget(new)
+
+    def test_a_passage_over_two_lines_is_corrected_in_the_headline_too(self) -> None:
+        memory = Memory(self.store, clock=Clock())
+        old = memory.remember("The export is\nnot released yet. Its files are on nas01.", source="observed").record
+        self.store.set_note(old.id, headline="The export is not released yet", system_id=None, facet="about",
+                            written_by="test", now=memory.now())
+        new = self.saved_id(self.call("correct", id=old.id, correction={"edits": [
+            {"old": "The export is\nnot released yet", "new": "The export is live", "evidence": "The page shows it is live."}]}))
+        self.assertEqual("The export is live", self.store.notes_for([new])[new]["headline"])
+
+    def test_a_save_that_guessed_the_name_of_the_text_is_saved(self) -> None:
+        reply = self.call("remember", content="The export runs on nas01.", source="observed")
+        self.assertFalse(reply["isError"], reply)
+        self.assertEqual("The export runs on nas01.", self.store.get(self.saved_id(reply)).text)
+        self.assertTrue(self.call("remember", note="The export runs on nas01.")["isError"])
+
     def test_same_second_user_restore_invalidates_a_pending_correction(self) -> None:
         memory = Memory(self.store, clock=Clock())
         old = memory.remember("The private tab is Reports.", source="user").record
@@ -132,7 +245,7 @@ class McpServerTests(unittest.TestCase):
         for failed, reason in (
             ({"old": "red red", "new": "green", "evidence": "The marker displays green."}, "exactly once"),
             ({"old": "amber for", "new": "black on", "evidence": "The guide says black on."}, "overlap"),
-            ({"old": "red red red", "new": "green", "evidence": "The marker displays orange."}, "exact new phrase"),
+            ({"old": "red red red", "new": "green", "evidence": "The marker displays orange."}, "does not show green"),
         ):
             with self.subTest(reason=reason):
                 result = self.call("correct", id=old.id, correction={"version": self.version(old.id),

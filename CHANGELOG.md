@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.34.0 (2026-12-26)
+
+- **Agents can correct a wrong memory the first time.** `correct` changes whole
+  sentences now, not only a few words, and leaves the rest of the memory as it
+  is. A correction is no longer refused because a sentence it adds has a "not"
+  of its own, or because what is wrong stands in several places. Corrections
+  that lose or turn around something the agent did not name as wrong are
+  refused as before. On the real tries of three weeks 85 instead of 131 of 270
+  are refused, and none that would have made a memory poorer gets in.
+
 ## 0.33.0 (2026-12-26)
 
 - **A full search answer covers more of what was asked.** A search that names

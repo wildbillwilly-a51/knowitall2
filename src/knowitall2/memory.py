@@ -150,9 +150,11 @@ class CorrectionDropsDetails(MemoryInputError):
         super().__init__(
             f"Not saved: this would replace [{older.id}] but also drops or changes words of it {where} "
             f"({', '.join(dropped)}). [{older.id}] says: \"{_shorten(older.text, 300)}\" A correction keeps what "
-            f"it does not correct. To correct it, use remember with replaces={older.id}, the whole corrected "
-            f"memory as text, and wrong set to the exact words of [{older.id}] that are wrong (a phrase, a "
-            "sentence, or all of it): those may change, and everything else must stay. Do not save the correction "
+            f"it does not correct. The simplest way: use correct with id {older.id}, each wrong passage as old and what "
+            "takes its place as new; everything else then stays by itself. Or use remember again with "
+            f"replaces={older.id}, the whole corrected memory as text, and wrong set to all the exact words of "
+            f"[{older.id}] that are wrong or outdated (several passages with ... between them, or all of it): those may "
+            "change, and everything else must stay. Do not save the correction "
             "beside it with distinct=true: the wrong memory would stay active. distinct=true is only for a "
             "separate fact."
         )
@@ -582,11 +584,14 @@ class Memory:
         ``wrong``, the agent's quote of what is wrong, must be words of ``replaced``: a quote not found there
         would not say which part is wrong."""
 
+        from .learning.maintenance import quoted_passages
+
         if replaced is None:
             return
-        if wrong is not None and " ".join(wrong.casefold().split()) not in " ".join(replaced.text.casefold().split()):
+        if wrong is not None and not quoted_passages(replaced.text, wrong):
             raise MemoryInputError(
-                f"Not saved: 'wrong' must quote words of [{replaced.id}] exactly; these are not in it. "
+                f"Not saved: 'wrong' must quote words of [{replaced.id}] exactly; these are not in it. Quote several "
+                "wrong passages one after the other with ... between them. "
                 f"[{replaced.id}] says: \"{_shorten(replaced.text, 300)}\"")
         if source == "user":
             return

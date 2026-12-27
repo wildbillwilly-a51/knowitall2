@@ -1,3 +1,3 @@
 """KnowItAll2: an always-on, agent-agnostic memory for coding agents."""
 
-__version__ = "0.33.0"
+__version__ = "0.34.0"
