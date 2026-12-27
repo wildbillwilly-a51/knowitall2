@@ -35,7 +35,7 @@ from ..quotes import same_statement_text
 from ..store import BY_KEY, ERASED_REASON, SYNCED_TABLES, Store, SyncedTable
 from ..sync import (SERVER_WRITTEN_TABLES, SyncError, check_key, check_row, delete_row, parent_links, read_row, screen_row, stamp,
                     table_for, write_row, history_witness, valid_lineage)
-from . import HISTORY_TRIGGER, later
+from . import HISTORY_TRIGGER, later, programs
 
 MAX_OPERATIONS = 500
 LEASE_SECONDS = (60, 4 * 60 * 60)
@@ -48,7 +48,7 @@ RUN_KEY = "server.run"
 RUN_MARKER = "server-run"
 
 
-def begin_run(store: Store, home: Path) -> str:
+def begin_run(store: Store, home: Path, *, now: str) -> str:
     """Note this start of the server, and return its epoch: the id of this run of its memory.
 
     Computers keep the epoch, and a change tells them the server's memory
@@ -60,6 +60,9 @@ def begin_run(store: Store, home: Path) -> str:
     always begins one. A whole-volume restore can preserve both markers and
     reuse change numbers; clients detect that with their durable high-water
     history witness, not with this epoch alone.
+
+    A backup put back would also bring back what the owner has since taken from other programs, so those wait
+    until the owner has looked (``programs.pause_all``).
     """
 
     marker = home / RUN_MARKER
@@ -73,7 +76,10 @@ def begin_run(store: Store, home: Path) -> str:
         recorded = store.get_meta(RUN_KEY)
         # A database without an epoch (new, or from before epochs) begins one; a computer that never kept an
         # epoch just keeps this one, so only a computer that saw another epoch sends its memory again.
-        if epoch is None or (recorded is not None and recorded != on_disk):
+        put_back = recorded is not None and recorded != on_disk
+        if put_back:
+            programs.pause_all(store.connection, now=now)
+        if epoch is None or put_back:
             epoch = "e-" + uuid.uuid4().hex[:16]
             store.set_meta(EPOCH_KEY, epoch)
         store.set_meta(RUN_KEY, run)
@@ -903,6 +909,8 @@ def tidy(store: Store, *, now: str) -> None:
                            "(SELECT id FROM records WHERE retired_reason = ?)", (ERASED_REASON,))
         store.clear_erased()
         connection.execute("DELETE FROM server_join_codes WHERE used_at IS NULL AND expires_at < ?",
+                           (later(now, seconds=-86400),))
+        connection.execute("DELETE FROM server_program_codes WHERE used_at IS NULL AND expires_at < ?",
                            (later(now, seconds=-86400),))
         connection.execute("DELETE FROM server_leases WHERE until < ?", (now,))
         # A computer's report outlives its agent's removal by a while only.

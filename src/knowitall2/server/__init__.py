@@ -11,6 +11,8 @@ computers, which send what they learned.
 - ``exchange``: changes in and out, usage, the maintenance lease, and full
   copies for new computers.
 - ``backups``: the daily backup.
+- ``programs``: other programs' connections, each with only the rights its
+  owner chose, and the memories shared with them.
 - ``devices`` and ``dashboard``: what each computer reports about itself, and
   the dashboard page that shows them with the shared memory.
 - ``web``: the web service agents use; ``admin_routes`` and ``static/``
@@ -96,6 +98,41 @@ CREATE TABLE IF NOT EXISTS server_reports (
     connection_id TEXT PRIMARY KEY,
     at TEXT NOT NULL,
     report TEXT NOT NULL
+);
+-- Other programs (``programs``). In tables of their own, so an agent's route, also of an older server that opens
+-- this database again, never takes a program's code or key.
+CREATE TABLE IF NOT EXISTS server_programs (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    rights TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT,
+    removed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS server_program_codes (
+    id TEXT PRIMARY KEY,
+    code_hash TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    rights TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at TEXT,
+    cancelled_at TEXT,
+    program_id TEXT
+);
+-- Sharing holds for the exact words (text_hash). shared_by is a person or a program.
+CREATE TABLE IF NOT EXISTS server_shared (
+    record_id TEXT PRIMARY KEY,
+    text_hash TEXT NOT NULL,
+    shared_at TEXT NOT NULL,
+    shared_by TEXT NOT NULL
+);
+-- What each program added, for how much it may add in a day. Ending a lesson's sharing changes nothing here.
+CREATE TABLE IF NOT EXISTS server_program_lessons (
+    record_id TEXT PRIMARY KEY,
+    program_id TEXT NOT NULL,
+    added_at TEXT NOT NULL
 );
 -- "Update now" from the dashboard: computer is a computer's name, or NULL for every computer.
 CREATE TABLE IF NOT EXISTS server_update_requests (

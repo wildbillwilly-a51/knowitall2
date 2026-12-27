@@ -12,6 +12,10 @@ admin's session is never accepted on the agents' routes.
   ``sign-in``, ``sign-out``, ``recover``.
 - ``GET overview``: agents, codes waiting to be used, and the server's health.
 - ``POST agents/add``, ``agents/remove``, ``codes/cancel``.
+- ``POST programs/add``, ``programs/rights``, ``programs/remove``,
+  ``programs/cancel``: other programs and what each may do (``programs``).
+- ``POST shared/find``, ``shared/add``, ``shared/end``, ``shared/forget``:
+  the memories shared with them.
 - ``POST password``, ``recovery-code``.
 - ``GET backup``: a consistent copy of the server's database to download.
 """
@@ -29,7 +33,7 @@ from urllib.parse import urlsplit
 
 from .. import __version__
 from ..store import Store
-from . import accounts, admin, backups, exchange, parse_iso
+from . import accounts, admin, backups, exchange, parse_iso, programs
 
 COOKIE = "knowitall2_session"
 FORM_HEADER = "X-KnowItAll2-Form"
@@ -279,6 +283,9 @@ def _overview(handler: Any, query: dict[str, list[str]], body: dict[str, Any]) -
                        "backups": len(backups.backups(handler.server.home / "backups"))},
             "agents": accounts.connections(store),
             "codes": accounts.waiting_codes(store, now=handler.server.clock()),
+            "programs": programs.programs(store),
+            "program_codes": programs.waiting_codes(store, now=handler.server.clock()),
+            "shared": programs.shared(store),
             "reset_reminder": handler.server.reset_reminder,
             "sources": _linked_sources(),
         }, None
@@ -308,6 +315,19 @@ def _cancel_code(handler: Any, query: dict[str, list[str]], body: dict[str, Any]
         return {"cancelled": accounts.cancel_code(store, str(body.get("id") or ""), now=handler.server.clock())}, None
 
     _run(handler, work)
+
+
+def _change(work: Callable[[Store, dict[str, Any], str, str], Any]) -> Callable[..., None]:
+    """A route for a signed-in change: ``work`` gets the store, the request, the time and the admin's name."""
+
+    def route(handler: Any, query: dict[str, list[str]], body: dict[str, Any]) -> None:
+        def run(store: Store) -> tuple[Any, None]:
+            found = _signed_in(handler, store, change=True)
+            return work(store, body, handler.server.clock(), found["username"]), None
+
+        _run(handler, run)
+
+    return route
 
 
 def _password(handler: Any, query: dict[str, list[str]], body: dict[str, Any]) -> None:
@@ -350,6 +370,21 @@ ROUTES: dict[tuple[str, str], Callable[[Any, dict[str, list[str]], dict[str, Any
     ("POST", "/admin/api/agents/add"): _add_agent,
     ("POST", "/admin/api/agents/remove"): _remove_agent,
     ("POST", "/admin/api/codes/cancel"): _cancel_code,
+    ("POST", "/admin/api/programs/add"): _change(
+        lambda store, body, now, by: programs.new_code(store, body.get("name"), body.get("rights"), now=now)),
+    ("POST", "/admin/api/programs/rights"): _change(
+        lambda store, body, now, by: {"changed": programs.set_rights(store, str(body.get("id") or ""), body.get("rights"))}),
+    ("POST", "/admin/api/programs/remove"): _change(
+        lambda store, body, now, by: {"removed": programs.remove(store, str(body.get("id") or ""), now=now)}),
+    ("POST", "/admin/api/programs/cancel"): _change(
+        lambda store, body, now, by: {"cancelled": programs.cancel_code(store, str(body.get("id") or ""), now=now)}),
+    ("POST", "/admin/api/shared/find"): _change(
+        lambda store, body, now, by: {"found": programs.search(store, body.get("query"), everything=True, limit=8)}),
+    ("POST", "/admin/api/shared/add"): _change(
+        lambda store, body, now, by: {
+            "id": programs.share(store, str(body.get("id") or ""), text=body.get("text"), by=by, now=now).id}),
+    ("POST", "/admin/api/shared/end"): _change(
+        lambda store, body, now, by: {"ended": programs.end_sharing(store, str(body.get("id") or ""))}),
     ("POST", "/admin/api/password"): _password,
     ("POST", "/admin/api/recovery-code"): _recovery_code,
     ("GET", "/admin/api/backup"): _backup,

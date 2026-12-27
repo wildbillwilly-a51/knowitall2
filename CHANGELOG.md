@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.35.0 (2026-12-27)
+
+- **Other programs can use the memory on a server, and only as far as you
+  tick.** A program that is not a coding agent, such as a console for
+  repairing computers, gets a key of its own under **Other programs** on the
+  server's page. It can search the memories you shared, add the lessons it
+  learned, or, if you tick that too, search everything. It never gets a copy
+  of the memory and cannot change what is there. A code that works once
+  connects it, and **Remove** ends its access at once. This is for servers;
+  nothing changes on a computer without one.
+- A lesson a program marks as private is saved for your agents and not shared
+  with other programs.
+- After a backup is put back, every program is without rights until you have
+  looked at the list again.
+
 ## 0.34.0 (2026-12-26)
 
 - **Agents can correct a wrong memory the first time.** `correct` changes whole

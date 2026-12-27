@@ -13,6 +13,8 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from . import programs
+
 KEEP_DAYS = 7
 KEEP_NEWEST = 3
 EVERY = timedelta(hours=24)
@@ -23,7 +25,11 @@ COPY_RUN = "copied"
 
 
 def copy_database(database: Path, target: Path) -> None:
-    """A consistent copy of the server's database, marked as a copy (see ``exchange.begin_run``)."""
+    """A consistent copy of the server's database, marked as a copy (see ``exchange.begin_run``).
+
+    Other programs are without rights in it (``programs.pause_all``), so putting it back never revives what the
+    owner took from one since, also when an older server starts it first.
+    """
 
     origin = sqlite3.connect(str(database), timeout=5.0)
     copy = sqlite3.connect(str(target))
@@ -31,6 +37,8 @@ def copy_database(database: Path, target: Path) -> None:
         origin.backup(copy)
         copy.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
                      (_RUN_KEY, COPY_RUN))
+        if copy.execute("SELECT 1 FROM sqlite_master WHERE name = 'server_programs'").fetchone():
+            programs.pause_all(copy, now=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
         copy.commit()
     finally:
         copy.close()

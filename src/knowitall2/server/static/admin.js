@@ -264,6 +264,120 @@ function agentsCard(data) {
     form, fresh, el("div", { id: "codes" }, codes), el("div", { id: "agents" }, agents));
 }
 
+// --- Other programs ---
+
+const PROGRAM_RIGHTS = [
+  ["shared", "Search what you shared", "Only the memories in the list below."],
+  ["add", "Add lessons", "Saved as the program's own, never as your words. Shared at once, unless the program says that a lesson is private."],
+  ["everything", "Search everything", "Every memory. Choose this only for a program that keeps the answers to you."],
+];
+
+function rightsBoxes(chosen, onchange) {
+  return PROGRAM_RIGHTS.map(([right, label, hint]) => el("label", { class: "check", title: hint },
+    el("input", { type: "checkbox", name: `right-${right}`, value: right, checked: chosen.includes(right), onchange }),
+    label));
+}
+
+const ticked = (node) => [...node.querySelectorAll("input[type=checkbox]:checked")].map((box) => box.value);
+
+function programsCard(data) {
+  const box = errorBox();
+  box.id = "programs-error";
+  const fresh = el("div", { hidden: true });
+  const act = async (path, body, message) => {
+    // A refresh replaces the lists but not this form, so the box on the page is the one that is seen.
+    const seen = document.getElementById("programs-error") ?? box;
+    seen.hidden = true;
+    try { await api("POST", path, body); if (message) toast(message); } catch (error) { fail(seen, error); }
+    refresh(false);
+  };
+  const form = el("form", { onsubmit: async (event) => {
+    event.preventDefault();
+    box.hidden = true;
+    try {
+      const made = await api("POST", "programs/add", { name: form.elements.name.value, rights: ticked(form) });
+      form.reset();
+      fresh.replaceChildren(
+        el("p", {}, `Code for ${made.name}:`),
+        codeBox(made.code, true),
+        el("p", { class: "hint" }, `Enter it in the program's own settings. It works once, until ${clock(made.expires_at)} (15 minutes).`));
+      fresh.hidden = false;
+      refresh(false);
+    } catch (error) { fail(box, error); }
+  } },
+  el("div", { class: "row" },
+    field("Name", "name", "text", { placeholder: "For example: Console", maxlength: 80 }),
+    el("button", { class: "button", type: "submit" }, "Add a program")),
+  el("div", { class: "row" }, rightsBoxes(["shared", "add"])),
+  el("p", { class: "hint" }, "Search everything shows the program every memory, private ones too. Tick it only for a program "
+    + "that keeps such answers to you."),
+  box);
+
+  const codes = data.program_codes.map((code) => el("tr", {},
+    el("td", {}, code.name), el("td", {}, `Code works until ${clock(code.expires_at)}`), el("td", {}, "—"),
+    el("td", { class: "actions" }, el("button", { type: "button", class: "button danger",
+      onclick: () => act("programs/cancel", { id: code.id }, "Code cancelled.") }, "Cancel"))));
+  const rows = data.programs.map((program) => {
+    const row = el("tr", {},
+      el("td", {}, program.name),
+      el("td", {}, rightsBoxes(program.rights, () => act("programs/rights", { id: program.id, rights: ticked(row) }, "Saved.")),
+        program.rights.length ? null : el("p", { class: "hint" }, "It can do nothing until you tick something. That is also so after "
+          + "a backup was put back: look first whether both lists here are still right.")),
+      el("td", { title: program.last_seen_at || "" }, when(program.last_seen_at)),
+      el("td", { class: "actions" }, el("button", { type: "button", class: "button danger", onclick: () => {
+        if (confirm(`Remove ${program.name}? Its key stops working at once. The lessons it added stay.`)) {
+          act("programs/remove", { id: program.id }, `${program.name} was removed.`);
+        }
+      } }, "Remove")));
+    return row;
+  });
+  const programs = rows.length + codes.length ? el("div", { class: "table-wrap" }, el("table", {},
+    el("thead", {}, el("tr", {}, ["Name", "May", "Last used", ""].map((title) => el("th", {}, title)))),
+    el("tbody", {}, codes, rows))) : el("p", { class: "empty" }, "No other programs are connected.");
+
+  const share = ({ id, text }) => act("shared/add", { id, text }, "Shared.");
+  const shared = data.shared.length ? el("div", { class: "table-wrap" }, el("table", {},
+    el("thead", {}, el("tr", {}, ["Shared memory", "From", ""].map((title) => el("th", {}, title)))),
+    el("tbody", {}, data.shared.map((item) => el("tr", {},
+      el("td", {}, item.found ? item.text : el("div", {},
+        el("p", { class: "hint" }, item.now ? "Its words changed since you shared it, so programs do not find it. Now it says:"
+          : "Not in use any more, so programs do not find it."),
+        el("p", {}, item.now ? item.now.text : item.text),
+        item.now ? el("button", { type: "button", class: "button quiet", onclick: () => share(item.now) }, "Share this one") : null)),
+      el("td", {}, item.shared_by),
+      el("td", { class: "actions" },
+        el("button", { type: "button", class: "button quiet",
+          onclick: () => act("shared/end", { id: item.id }, "Programs no longer find it.") }, "Stop sharing"))))))) : el("p", { class: "empty" }, "Nothing is shared yet.");
+
+  const results = el("div", {});
+  const find = el("form", { onsubmit: async (event) => {
+    event.preventDefault();
+    box.hidden = true;
+    try {
+      const { found } = await api("POST", "shared/find", { query: find.elements.query.value });
+      results.replaceChildren(found.length ? el("div", { class: "table-wrap" }, el("table", {}, el("tbody", {}, found.map((item) => el("tr", {},
+        el("td", {}, item.text),
+        el("td", { class: "actions" }, el("button", { type: "button", class: "button quiet", onclick: (click) => {
+          click.target.disabled = true;
+          share(item);
+        } }, "Share"))))))) : el("p", { class: "empty" }, "Nothing found."));
+    } catch (error) { fail(box, error); }
+  } },
+  el("div", { class: "row" },
+    field("Find a memory to share", "query", "text", { maxlength: 400 }),
+    el("button", { class: "button quiet", type: "submit" }, "Find")));
+
+  return el("section", { class: "card" },
+    el("header", {}, el("h2", {}, "Other programs"),
+      el("p", { class: "lead" }, "A program that is not a coding agent, such as a console for computers, gets only what you "
+        + "tick here. It never gets a copy of the memory and cannot change what is in it.")),
+    form, fresh, el("div", { id: "programs" }, programs),
+    el("h3", {}, "Shared with programs"),
+    el("p", { class: "hint" }, "Everyone who uses such a program may see these. If you stop sharing one, answers it "
+      + "already gave can still be there."),
+    find, results, el("div", { id: "shared" }, shared));
+}
+
 function serverCard(data) {
   const server = data.server;
   const backup = server.last_backup ? when(server.last_backup)
@@ -493,7 +607,7 @@ function overviewView(data) {
   const notice = data.reset_reminder ? el("div", { class: "notice", role: "note" },
     "The server was started with ", el("code", {}, "KNOWITALL2_RESET_ADMIN"), " in its compose file. "
     + "Empty that setting and restart the server, so it is not left in place.") : null;
-  show(...[notice, agentsCard(data), sourcesCard(data), serverCard(data), accountCard()].filter(Boolean));
+  show(...[notice, agentsCard(data), programsCard(data), sourcesCard(data), serverCard(data), accountCard()].filter(Boolean));
   startRefresh();
 }
 
@@ -504,6 +618,9 @@ async function refresh(whole) {
     const card = agentsCard(data);
     document.getElementById("codes")?.replaceWith(card.querySelector("#codes"));
     document.getElementById("agents")?.replaceWith(card.querySelector("#agents"));
+    const others = programsCard(data);
+    document.getElementById("programs")?.replaceWith(others.querySelector("#programs"));
+    document.getElementById("shared")?.replaceWith(others.querySelector("#shared"));
     document.getElementById("sources")?.replaceWith(sourcesCard(data).querySelector("#sources"));
   } catch (error) {
     if (error.status === 401) start();

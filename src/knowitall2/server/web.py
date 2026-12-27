@@ -22,6 +22,17 @@ Routes, all JSON unless noted:
 - ``GET /api/v1/relay`` and ``POST /api/v1/relay``: a computer's open request for
   reads from its page on the dashboard, and its answers (``relay``).
 
+
+Another program, such as a console, has a key of its own that no route above
+takes (``programs``), and only these:
+
+- ``POST /api/v1/program/join``: spend a program's code; returns its key, once.
+- ``GET /api/v1/program``: the program's name and what it may do now.
+- ``POST /api/v1/program/search``: search the shared memories, or all of them.
+- ``POST /api/v1/program/lessons``: add a lesson, which is shared.
+- ``POST /api/v1/program/lessons/private``: add one that is not. It has an address of its own, so that a server
+  from before there were private ones refuses it, where it would have shared it.
+
 The admin page is ``/`` with its files from ``static/`` and its own routes
 under ``/admin/api/`` (see ``admin_routes``). The dashboard, for the signed-in
 admin, is ``/dashboard/`` (see ``dashboard``).
@@ -48,11 +59,13 @@ from urllib.parse import SplitResult, parse_qs, urlsplit
 
 from .. import __version__, journal
 from ..journal import utc_now
+from ..memory import MemoryInputError
 from ..paths import DATABASE_NAME, data_home
 from ..store import Store, StoreError
 from ..sync import SyncError, changes_since, history_matches
 from ..sync import history_witness as sync_history_witness
-from . import API_VERSION, accounts, admin, backups, dashboard, devices, exchange, open_store, relay, self_update
+from . import (API_VERSION, accounts, admin, backups, dashboard, devices, exchange, open_store, programs, relay,
+               self_update)
 
 DEFAULT_PORT = 4191
 MAX_BODY_BYTES = 8 * 1024 * 1024
@@ -61,7 +74,10 @@ SMALL_BODY_BYTES = 256 * 1024
 JOIN_BODY_BYTES = 16 * 1024
 REPORT_BODY_BYTES = devices.MAX_REPORT_BYTES + 16 * 1024
 BODY_LIMITS = {"/api/v1/push": MAX_BODY_BYTES, "/api/v1/history/push": MAX_BODY_BYTES, "/api/v1/usage": MAX_BODY_BYTES,
-               "/api/v1/join": JOIN_BODY_BYTES, "/api/v1/report": REPORT_BODY_BYTES, "/api/v1/relay": MAX_BODY_BYTES}
+               "/api/v1/join": JOIN_BODY_BYTES, "/api/v1/program/join": JOIN_BODY_BYTES,
+               "/api/v1/program/search": JOIN_BODY_BYTES, "/api/v1/program/lessons": JOIN_BODY_BYTES,
+               "/api/v1/program/lessons/private": JOIN_BODY_BYTES,
+               "/api/v1/report": REPORT_BODY_BYTES, "/api/v1/relay": MAX_BODY_BYTES}
 # Routes that need an agent's key: it is checked before the body is read.
 KEY_ROUTES = frozenset({"/api/v1/push", "/api/v1/history/push", "/api/v1/usage", "/api/v1/lease", "/api/v1/report",
                         "/api/v1/read", "/api/v1/lookups", "/api/v1/expected",
@@ -204,7 +220,7 @@ class KnowItAll2Server(ThreadingHTTPServer):
             self.admin_was_reset = admin.reset_from_setting(store, reset_value, now=clock())
             # With no admin, setting one up needs this code, which ``run`` prints to the server's log.
             self.setup_code = admin.new_setup_code() if admin.admin(store) is None else None
-            self.epoch = exchange.begin_run(store, home)
+            self.epoch = exchange.begin_run(store, home, now=clock())
         finally:
             store.close()
         self.self_update.mark_layout(opened=True)
@@ -387,7 +403,7 @@ class ServerHandler(BaseHTTPRequestHandler):
             route(self, parse_qs(parts.query), body)
         except RequestError as exc:
             self._send_json(exc.status, {"error": str(exc)})
-        except (SyncError, accounts.AccountError, admin.AdminError) as exc:
+        except (SyncError, accounts.AccountError, admin.AdminError, MemoryInputError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except admin.Busy as exc:
             self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)}, {"Retry-After": "5"})
@@ -520,6 +536,19 @@ class ServerHandler(BaseHTTPRequestHandler):
             )
         return found
 
+    def program(self, store: Store, right: str | None = None) -> dict[str, Any]:
+        """The program that calls, when it may do this now."""
+
+        scheme, _, key = (self.headers.get("Authorization") or "").partition(" ")
+        found = programs.authenticate(store, key.strip(), now=self.server.clock()) if scheme.lower() == "bearer" else None
+        if found is None:
+            raise RequestError(HTTPStatus.UNAUTHORIZED, "this program's key is not accepted: it is missing, or the "
+                                                        "program was removed on the server's page")
+        if right is not None and right not in found["rights"]:
+            raise RequestError(HTTPStatus.FORBIDDEN, "this program may not do that; the server's page, under Other "
+                                                     "programs, says what it may do")
+        return found
+
     # --- Responses ---
 
     def _send_json(self, status: HTTPStatus, payload: Any, extra: dict[str, str] | None = None) -> None:
@@ -626,6 +655,55 @@ def _join(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, A
         _with_store(handler, work)
     finally:
         guard.end(address, failed=failed)
+
+
+def _program_join(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, Any]) -> None:
+    address, guard = handler.address(), handler.server.join_guard
+    if not guard.begin(address):
+        raise RequestError(HTTPStatus.TOO_MANY_REQUESTS, "too many codes did not work; wait ten minutes and try again")
+    failed = False
+
+    def work(store: Store) -> dict[str, Any]:
+        nonlocal failed
+        try:
+            key, program = programs.redeem(store, body.get("code"), now=handler.server.clock())
+        except accounts.AccountError:
+            failed = True
+            raise
+        return {"key": key, "program": program, "version": __version__}
+
+    try:
+        _with_store(handler, work)
+    finally:
+        guard.end(address, failed=failed)
+
+
+def _program(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, Any]) -> None:
+    _with_store(handler, lambda store: {"program": handler.program(store), "version": __version__})
+
+
+def _program_search(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, Any]) -> None:
+    def work(store: Store) -> dict[str, Any]:
+        everything = body.get("everything") is True
+        handler.program(store, "everything" if everything else "shared")
+        return {"found": programs.search(store, body.get("query"), everything=everything, limit=body.get("limit"))}
+
+    _with_store(handler, work)
+
+
+def _program_lesson(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, Any], *, private: bool = False) -> None:
+    if not private and body.get("private"):
+        raise RequestError(HTTPStatus.BAD_REQUEST, "a private lesson goes to /api/v1/program/lessons/private")
+
+    def work(store: Store) -> dict[str, Any]:
+        return programs.add_lesson(store, handler.program(store, "add"), body.get("text"), private=private,
+                                   now=handler.server.clock())
+
+    _with_store(handler, work)
+
+
+def _program_private_lesson(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, Any]) -> None:
+    _program_lesson(handler, query, body, private=True)
 
 
 def _hello(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, Any]) -> None:
@@ -923,6 +1001,11 @@ ROUTES: dict[tuple[str, str], Callable[[ServerHandler, dict[str, list[str]], dic
     ("POST", "/api/v1/lookups"): _change_lookup,
     ("POST", "/api/v1/expected"): _expected,
     ("POST", "/api/v1/read"): _read,
+    ("POST", "/api/v1/program/join"): _program_join,
+    ("GET", "/api/v1/program"): _program,
+    ("POST", "/api/v1/program/search"): _program_search,
+    ("POST", "/api/v1/program/lessons"): _program_lesson,
+    ("POST", "/api/v1/program/lessons/private"): _program_private_lesson,
 }
 
 from . import admin_routes  # noqa: E402  (its routes use the handler above)

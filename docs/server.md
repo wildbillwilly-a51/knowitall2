@@ -96,6 +96,50 @@ and use the server's.
 The server's page lists the connected agents and when each last checked in.
 **Remove** stops an agent's access at once; the memories it saved stay.
 
+## Other programs
+
+An agent's key reads and changes the whole memory. A program that is not a
+coding agent, such as a console for repairing computers, gets a key that can
+do only what you tick on the server's page under **Other programs**:
+
+- **Search what you shared**: only the memories in the list on that page.
+- **Add lessons**: what the program learned, saved under its name and as
+  inferred, never as your words. Agents find it like any other memory, and it
+  is shared with programs at once, unless the program says that it is
+  private. At most 50 a day.
+- **Search everything**: every memory, private ones too. Tick it only for a
+  program that keeps such answers to you.
+
+**Add a program** shows a code that works once, for 15 minutes; enter it in
+the program's own settings. Each tick can be changed later and counts from the
+next request, and **Remove** ends the key at once. Such a key never gets a copy
+of the memory and changes nothing in it.
+
+Sharing holds for the exact words you shared. When a memory is replaced or its
+words change, programs stop finding it until you share the new one. After
+**Stop sharing**, answers a program already gave can still be there. Agents
+still find the memory; tell one of them when it is wrong.
+
+After a backup is put back, every program is without rights and every waiting
+code is cancelled, because what you removed or stopped since then is back.
+Look at both lists, then tick again what each program may do. A copy of the
+whole data volume needs one more step; see [Putting a backup
+back](#putting-a-backup-back).
+
+The addresses for programs, all JSON, with the key as a bearer token:
+
+| Address | What it does |
+| --- | --- |
+| `POST /api/v1/program/join` | `{"code"}` gives `{"key", "program"}`, once |
+| `GET /api/v1/program` | its name and what it may do now (`rights`) |
+| `POST /api/v1/program/search` | `{"query", "everything", "limit"}` gives `{"found"}`, best first, at most 10 |
+| `POST /api/v1/program/lessons` | `{"text"}` gives `{"result": "added" or "known", "id"}`; the same words again are the same lesson, and `id` is empty when it is known and not shared |
+| `POST /api/v1/program/lessons/private` | the same, saved and not shared. It has its own address, so an older server refuses it instead of sharing it |
+
+401 means the key was ended, 403 that it may not do this, and 400 says what was
+wrong, such as a password in the text. A server without these addresses answers
+404 and has to be updated.
+
 ## Reaching the server
 
 - **Default binding.** On the server itself, use `http://127.0.0.1:4191/`.
@@ -167,6 +211,12 @@ and start the server again. With the server and clients on 0.14.3 or newer,
 clients can detect a restored server history, reload the shared state, and
 resend changes they still have. Allow time for each computer to sync and
 check its sync messages for recovery or refused changes.
+
+A copy of the whole data volume, made outside KnowItAll2, looks like the
+running server itself. After putting one back, delete the file `server-run`
+in the volume before the first start. If other programs are connected, that
+first start must be a version that has [Other programs](#other-programs): it
+takes their rights back until you have looked, and an older one does not.
 
 Restore detection relies on the server's stored change history. Older
 clients keep their previous sync behavior, and a backup without that history
