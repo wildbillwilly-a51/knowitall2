@@ -2354,6 +2354,8 @@ VIEWS.learning = async (args, params, token) => {
       news.innerHTML = part(learningNews(data));
       news.querySelectorAll('details[data-id]').forEach((element) => { if (open.has(element.dataset.id)) element.open = true; });
       document.getElementById('learning-week').innerHTML = part(learningWeek(data.week));
+      document.getElementById('learning-share').innerHTML = part(learningShare(data.waiting));
+      applyWidths(document.getElementById('learning-share'));
       applyWidths(document.getElementById('learning-week'));
       document.getElementById('learning-runs').innerHTML = part(learningRuns(data.runs));
     }
@@ -2436,6 +2438,7 @@ function learningPage(data) {
       <section class="card" id="learning-now">${learningNow(data)}</section>
       <section class="card" id="learning-limit">${learningLimit(data)}</section>
     </div>
+    <section class="card" id="learning-share">${learningShare(data.waiting)}</section>
     <section class="card" id="learning-engines">${learningEngines(data)}</section>
     <section class="card">
       <div class="card-head"><h2>Recent reviews</h2><span class="sub">What it kept and turned down, with reasons</span></div>
@@ -2718,6 +2721,27 @@ function newsItem(item) {
 function learningNews(data) {
   return data.news.length ? html`<ul class="news-list">${data.news.map(newsItem)}</ul>`
     : html`<p class="muted">Nothing yet. What KnowItAll2 learns shows here, and in the chat itself when a turn ends.</p>`;
+}
+
+function percent(value) { return value > 0 && value < 1 ? 'under 1%' : `${Math.round(value || 0)}%`; }
+
+// Of all the Claude work on this computer, how much was KnowItAll2's own (learning/share.py).
+function learningShare(waiting) {
+  const { week, before } = (waiting && waiting.share) || {};
+  const head = html`<h2 class="card-title">KnowItAll2’s share of your Claude use</h2>`;
+  if (!week) {
+    return html`${head}<p class="muted">${waiting && waiting.refreshing ? 'Working it out… (the first time takes a minute or so)'
+      : waiting && waiting.share ? 'No Claude chats on this computer in the last 7 days to compare with.' : 'Not known yet.'}</p>`;
+  }
+  const rows = [['Your chats and their agents', week.chats], ['Learning from your chats', week.learning]];
+  if (week.other) rows.push(['Tests of KnowItAll2 and one-off runs', week.other]);
+  return html`${head}
+    <p>In the last 7 days, <b>${percent(week.learning)}</b> of the Claude work on this computer was KnowItAll2 learning.
+      ${before ? html`<span class="muted">The 7 days before: ${percent(before.learning)}.</span>` : ''}</p>
+    <div class="kinds mt-12">${rows.map(([label, value]) => html`
+      <div class="row reason"><span>${label}</span><div class="bar"><span data-width="${Math.round(value)}"></span></div><span class="n">${percent(value)}</span></div>`)}</div>
+    <p class="faint small mt-6">An estimate, worked out ${timeTag(waiting.as_of)} from what each answer would cost at list price. It does not count Codex,
+      the Claude app and website, other computers, or the notes your agents read.</p>`;
 }
 
 function learningWeek(week) {

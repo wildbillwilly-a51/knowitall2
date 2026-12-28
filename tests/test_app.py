@@ -538,6 +538,7 @@ class SlowCountTests(AppTestCase):
         # This home has no chats: the separate process answers with an empty count.
         found = api._count_waiting()
         self.assertEqual((0, 0, 0), (found["logs"], found["active"], found["ready"]))
+        self.assertEqual({"week": None, "before": None}, found["share"])   # no chats to compare with
         with mock.patch("knowitall2.learning.learner.learn") as learn:   # never in the app's own process
             api._count_waiting()
         learn.assert_not_called()

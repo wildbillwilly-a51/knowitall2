@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.36.0 (2026-12-28)
+
+- **The Learning page shows KnowItAll2's share of your Claude use:** of all the
+  Claude work on this computer in the last 7 days, how much was KnowItAll2
+  learning from your chats, and how much the 7 days before. It is an estimate
+  from list prices. Codex, other computers and the notes your agents read are
+  not in it. It is worked out in the background; the first time takes a minute
+  or so. Only the usage numbers in the chat logs are used.
+
 ## 0.35.0 (2026-12-27)
 
 - **Other programs can use the memory on a server, and only as far as you

@@ -8,6 +8,8 @@ The app starts this module instead, at a lower priority, and reads the
 answer from the file it writes.
 
     python -m knowitall2.app.waiting --out <file>
+
+It also works out KnowItAll2's share of the user's Claude use (``learning/share.py``), which reads the same logs.
 """
 
 from __future__ import annotations
@@ -32,6 +34,17 @@ def count() -> dict:
             "characters": sum(item.characters for item in report.ready)}
 
 
+def claude_share() -> dict | None:
+    """KnowItAll2's share of the Claude use on this computer; None when it cannot be told, which never stops the count."""
+
+    from ..learning.share import share
+
+    try:
+        return share()
+    except Exception:
+        return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m knowitall2.app.waiting")
     parser.add_argument("--out", required=True, help="the file the count is written to, as JSON")
@@ -42,7 +55,7 @@ def main(argv: list[str] | None = None) -> int:
         except OSError:
             pass
     try:
-        found = count()
+        found = {**count(), "share": claude_share()}
     except Exception as exc:   # the app shows it beside the last good count
         found = {"error": str(exc) or type(exc).__name__}
     out = Path(arguments.out)
