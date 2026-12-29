@@ -5,7 +5,7 @@ learn about your projects, systems, and preferences, learns more as you work,
 and gives Codex, Claude Code, and other MCP-capable agents the right context
 when they need it, without you having to manage it.
 
-> **Status:** pre-release, version 0.36.0. Source-available: free to install
+> **Status:** pre-release, version 0.37.0. Source-available: free to install
 > and use on your own computers; see [`NOTICE`](NOTICE). Testers: start with [`docs/testing.md`](docs/testing.md).
 
 ## Installing
@@ -17,6 +17,9 @@ Ask your coding agent to install it for you:
 
 The agent checks the prerequisites, asks which agents to set up, and runs
 KnowItAll2's own `setup` and `doctor` commands.
+
+For Codex CLI and Claude Code together in a container, see the
+[headless Docker client](docs/docker-client.md).
 
 ### Sharing memory between computers
 

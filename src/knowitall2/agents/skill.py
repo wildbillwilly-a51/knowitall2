@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from .. import __version__
+from ..paths import data_home
+
+_UPDATE = """8. When the user asks to update KnowItAll2, run its update script with Python 3.12 or later: `python "%USERPROFILE%\\.knowitall2\\update.py"` on Windows (in PowerShell, `python "$env:USERPROFILE\\.knowitall2\\update.py"`), or `python3 ~/.knowitall2/update.py` on Linux. It downloads the new version and refreshes every agent's setup. Show the user its output, including anything under "What to do now". If the script is missing, follow the Updating section of `docs/install-for-agents.md` in the KnowItAll2 folder (usually `~/.knowitall2/app`)."""
 
 SKILL_MARKDOWN = f"""---
 name: knowitall2
@@ -27,7 +30,13 @@ KnowItAll2 is available through MCP tools: `briefing`, `recall`, `remember`, `co
 5. For a directly checked change to a memory, use `correct` with its ID, each wrong or outdated passage (exactly as it stands there), what takes its place, and what you saw. The rest of the memory stays by itself, so do not write it all again. When checked edits make two conflicting memories agree in full, include the conflict task and the accepted memory's version in `correct` under `conflict`. Use `settle` to report a check without supplying edits. Save independent facts separately with `remember` and `distinct: true`. What the user said about a system gives way to what you observed; the user's rules, preferences, and decisions change only by the user's own words. If the user just asked you for the change, record their choice with `answer` as the reply says.
 6. When the briefing says KnowItAll2 has a question about this project's memories, call `questions` once, at a natural point in the chat. Look into each question first (`recall` its memories, check the files they name), then ask the user in plain words with what you found and the answer you recommend. Record each choice with `answer`, and only a choice the user made: an answer counts as the user's own word. If the user does not answer, let it be; never raise KnowItAll2's questions in every turn.
 7. A briefing or recall result may include an optional KnowItAll2 request with a task id such as `t-1a2b3c4d`: a check of which of two memories is right, or something to find out about a system. Help only when this session's work already shows the answer or one quick look-only check does, and never let it get in the way of the user's task or change anything to find out. Report with `settle`, and set `certain` to false when it is not settled.
-8. When the user asks to update KnowItAll2, run its update script with Python 3.12 or later: `python "%USERPROFILE%\\.knowitall2\\update.py"` on Windows (in PowerShell, `python "$env:USERPROFILE\\.knowitall2\\update.py"`), or `python3 ~/.knowitall2/update.py` on Linux. It downloads the new version and refreshes every agent's setup. Show the user its output, including anything under "What to do now". If the script is missing, follow the Updating section of `docs/install-for-agents.md` in the KnowItAll2 folder (usually `~/.knowitall2/app`).
+{_UPDATE}
 9. When the user asks you to go on with work another chat left unfinished ("pick up what Codex was doing on the export", "my last chat ran out of usage"), call `pickup` with their words, open the chat they mean, and read its log instead of asking them to explain the work again. Tell them in a few lines what you understood before you change anything. Use it for nothing else.
 10. If KnowItAll2 is unavailable, continue normally. Never block a task on it.
 """
+
+
+def skill_markdown() -> str:
+    if (data_home() / "headless.profile").is_file():
+        return SKILL_MARKDOWN.replace(_UPDATE, "8. This client is updated by replacing its container image.")
+    return SKILL_MARKDOWN

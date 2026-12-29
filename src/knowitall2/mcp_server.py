@@ -66,7 +66,7 @@ _CORRECTION = {
 
 # Claude Code shows an MCP server's instructions only up to a length: the 0.11.0 text (about 2,450 characters) lost
 # its end, the update sentence, in a live session (2026-10-14). Kept under 2,000; the Skill holds the details.
-INSTRUCTIONS = (
+_COMMON = (
     "KnowItAll2 is the user's long-term memory for coding work: projects, systems, procedures, decisions, "
     "lessons, and the user's rules. At the start of a session call `briefing` with project_path set to the "
     "workspace root, unless a KnowItAll2 briefing is already in your context. Before working out anything that "
@@ -82,10 +82,20 @@ INSTRUCTIONS = (
     "and provisional memories as leads to check. Show a briefing's question with `questions` once, at a natural "
     "point, with what you found and your recommendation; record only the user's own choice with `answer`. Help "
     "with an optional request (task id t-...) only if it is quick and look-only; report with `settle`. When the user asks "
-    "you to go on with another chat's work, call `pickup`. To update "
-    "KnowItAll2, run `update.py` in the `.knowitall2` folder of the user's home with Python 3.12 or later and show "
-    "its output. If KnowItAll2 is unavailable, continue normally."
+    "you to go on with another chat's work, call `pickup`. "
 )
+_UPDATE = (
+    "To update KnowItAll2, run `update.py` in the `.knowitall2` folder of the user's home with Python 3.12 or "
+    "later and show its output. "
+)
+_END = "If KnowItAll2 is unavailable, continue normally."
+INSTRUCTIONS = _COMMON + _UPDATE + _END
+
+
+def _instructions() -> str:
+    if (data_home() / "headless.profile").is_file():
+        return _COMMON + "This client is updated by replacing its container image. " + _END
+    return INSTRUCTIONS
 
 _PROJECT_PATH = {
     "type": "string",
@@ -609,7 +619,7 @@ class McpServer:
             # The front announces a changed tool list after an update.
             "capabilities": {"tools": {"listChanged": True}},
             "serverInfo": {"name": "knowitall2", "title": "KnowItAll2", "version": __version__},
-            "instructions": INSTRUCTIONS,
+            "instructions": _instructions(),
         }
 
     def _call_tool(self, params: Any) -> dict[str, Any]:

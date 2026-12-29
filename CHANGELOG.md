@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.37.0 (2026-12-29)
+
+- **Run Codex CLI and Claude Code together in a headless Docker container.**
+  Each agent connects separately to the same server. Both use a persistent
+  local copy that keeps working offline and syncs when the server returns.
+  The container includes health checks. Background learning stays off until
+  you enable it. Existing desktop installations need no setup changes.
+
 ## 0.36.0 (2026-12-28)
 
 - **The Learning page shows KnowItAll2's share of your Claude use:** of all the

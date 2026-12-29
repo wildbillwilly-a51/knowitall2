@@ -32,6 +32,10 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("serve", help="run the MCP server on stdio (started by coding agents)")
     commands.add_parser("serve-once", help=argparse.SUPPRESS)
 
+    headless = commands.add_parser('headless', help='manage both coding agents in a headless container')
+    headless.add_argument('action', choices=('init', 'run', 'live', 'ready'))
+    headless.add_argument('--interval', type=int, default=60, help='seconds between syncs (5 to 300)')
+
     serve_http = commands.add_parser(
         "serve-http", help="run a KnowItAll2 server that agents on several computers share (usually in Docker)",
     )
@@ -325,6 +329,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         except (AttributeError, ValueError, OSError):
             pass
     arguments = build_parser().parse_args(argv)
+    if arguments.command == 'headless':
+        from .headless import main as headless_main
+
+        return headless_main(arguments.action, arguments.interval)
     if arguments.command == "version":
         print(f"knowitall2 {__version__}")
         return 0

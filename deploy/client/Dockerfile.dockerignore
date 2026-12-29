@@ -1,0 +1,6 @@
+**
+!pyproject.toml
+!README.md
+!src/knowitall2/**/*.py
+!src/knowitall2/app/static/*
+!src/knowitall2/server/static/*

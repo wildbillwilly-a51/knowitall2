@@ -23,7 +23,7 @@ from .. import __version__
 from ..files import is_file, read_bytes, read_text, write_text_atomic, write_text_over
 from ..mcp_server import TOOLS
 from ..paths import HOME_ENVIRONMENT_VARIABLE
-from .skill import SKILL_MARKDOWN
+from .skill import skill_markdown
 
 SERVER_NAME = "knowitall2"
 SKILL_NAME = "knowitall2"
@@ -307,7 +307,7 @@ def install_skill(skills_dir: Path) -> str | None:
     if skill_state(skills_dir) == "current":
         return None
     target.mkdir(parents=True, exist_ok=True)
-    write_text_atomic(target / "SKILL.md", SKILL_MARKDOWN)
+    write_text_atomic(target / "SKILL.md", skill_markdown())
     write_text_atomic(marker, _marker_text())
     return f"installed the knowitall2 Skill in {target}"
 
@@ -337,7 +337,7 @@ def skill_state(skills_dir: Path) -> str:
     if not is_file(target / MANAGED_MARKER):
         return "foreign"
     try:
-        current = read_text(target / "SKILL.md") == SKILL_MARKDOWN
+        current = read_text(target / "SKILL.md") == skill_markdown()
     except (OSError, UnicodeDecodeError):
         current = False
     return "current" if current else "outdated"
