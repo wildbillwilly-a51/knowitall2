@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "product": "knowitall2",
+  "channel": "stable",
+  "version": "0.37.0",
+  "sequence": 8,
+  "commit": "bebc5b7c0ac20bfde1db479a104319c8e72e2086",
+  "released": "2026-12-29T20:24:28Z",
+  "state_layout": 5,
+  "notes": "- Run Codex CLI and Claude Code together in a headless Docker container. Each agent connects separately to the same server. Both use a persistent local copy that keeps working offline and syncs when the server returns. The container includes health checks. Background learning stays off until you enable it. Existing desktop installations need no setup changes.",
+  "images": {
+    "amd64": {
+      "file": "knowitall2-0.37.0-amd64.tar.gz",
+      "sha256": "110f6f9790b4a3ac86cc0c4951fb461c425801bad2a00f5317d5dfed5b59a4a5",
+      "size": 49942545,
+      "reference": "knowitall2-server:0.37.0"
+    }
+  }
+}
