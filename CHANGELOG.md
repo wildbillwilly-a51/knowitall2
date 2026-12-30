@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.37.1 (2026-12-30)
+
+- **Faster searches in large memory stores.** Searches with several keywords
+  could time out when looking across projects. The fix also speeds up finding
+  related memories and checking for repeats. No setup changes or database
+  rebuild are needed.
+
 ## 0.37.0 (2026-12-29)
 
 - **Run Codex CLI and Claude Code together in a headless Docker container.**

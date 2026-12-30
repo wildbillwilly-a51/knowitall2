@@ -17,8 +17,8 @@ from knowitall2.sources import evidence
 from knowitall2.store import Store
 
 
-def plan(store: Store, run) -> str:
-    """How SQLite answers the last query ``run`` makes."""
+def plan(store: Store, run, *, containing: str = "") -> str:
+    """Explain the last matching statement. FTS5 can trace its own reads after the query."""
 
     asked: list[str] = []
     store.connection.set_trace_callback(asked.append)
@@ -26,7 +26,8 @@ def plan(store: Store, run) -> str:
         run()
     finally:
         store.connection.set_trace_callback(None)
-    return " | ".join(row[3] for row in store.connection.execute("EXPLAIN QUERY PLAN " + asked[-1]))
+    sql = next(query for query in reversed(asked) if containing in query)
+    return " | ".join(row[3] for row in store.connection.execute("EXPLAIN QUERY PLAN " + sql))
 
 
 class LookupTests(unittest.TestCase):
@@ -45,6 +46,79 @@ class LookupTests(unittest.TestCase):
     def test_the_memories_of_a_chat_are_found_by_index(self) -> None:
         self.assertIn("records_by_session (source_session=? AND status=?)",
                       plan(self.store, lambda: self.store.from_session("chat-1", limit=5)))
+
+    def test_full_text_search_starts_with_matches_even_when_project_sizes_differ(self) -> None:
+        db = self.store.connection
+        now = "2026-12-30T00:00:00Z"
+        db.executemany("INSERT INTO projects (id, name, created_at, last_seen_at) VALUES (?, ?, ?, ?)",
+                       [(str(i), f"Project {i}", now, now) for i in range(257)])
+
+        def add(i: int, project: int, text: str = "router") -> None:
+            self.store.insert_record(
+                record_id=f"k-{i}", kind="fact", text=f"{text} {i}",
+                subjects=[], tags=[], scope="project", project_id=str(project), verification="observed",
+                source_kind="observed", source_agent=None, content_hash=str(i), now=now)
+
+        def check(statistics: str) -> None:
+            match = '"print"*'
+            for label, run in (
+                ("all counts", lambda: self.store.count_matching(match, project_id=None, scope="everywhere")),
+                ("project counts", lambda: self.store.count_matching(match, project_id="0", scope="project")),
+                ("ranking", lambda: self.store.search(match, project_id="0", scope="project", limit=8)),
+                ("context", lambda: self.store.context_candidates(match, project_ids=["0"], limit=8)),
+            ):
+                with self.subTest(statistics=statistics, query=label):
+                    steps = plan(self.store, run, containing="records_fts MATCH")
+                    # SQLite can seek by rowid through the primary key or a covering index.
+                    self.assertRegex(steps, r"records_fts VIRTUAL TABLE.*SEARCH r [^|]*rowid=")
+
+        add(0, 0, "printer driver network setup")
+        add(1, 1, "printer")
+        add(2, 0, "printer printer")
+        for i in range(3, 8):
+            add(i, i)
+        check("absent")
+        db.execute("ANALYZE records")
+        # The largest project grows while hundreds of others have just one record each.
+        with self.store.transaction():
+            for i in range(8, 1281):
+                add(i, i if i <= 256 else 0)
+        check("stale")
+        db.execute("ANALYZE records")
+        check("fresh")
+        match = '"print"*'
+        self.assertEqual(3, self.store.count_matching(match, project_id=None, scope="everywhere"))
+        self.assertEqual(2, self.store.count_matching(match, project_id="0", scope="project"))
+        ranked = self.store.search(match, project_id="0", scope="project", limit=8)
+        context = self.store.context_candidates(match, project_ids=["0"], limit=8)
+        for results in (ranked, context):
+            self.assertEqual(["k-2", "k-0"], [row.id for row, _ in results])
+
+        # A search of other projects stays FTS-first even when this project shrinks.
+        add(1281, 1, "printer")
+
+        def small():
+            return self.store.search(match, project_id="1", scope="project", limit=8)
+
+        def count_small():
+            return self.store.count_matching(match, project_id="1", scope="project")
+
+        def others():
+            return self.store.search(match, project_id="1", scope="project", limit=8, other_projects=True)
+
+        self.assertEqual(2, len(small()))
+        self.assertRegex(plan(self.store, small, containing="records_fts MATCH"), r"records_fts VIRTUAL TABLE.*SEARCH r ")
+        self.store.retire("k-1281", reason=None, now=now)
+        for run in (small, count_small):
+            steps = plan(self.store, run, containing="records_fts MATCH")
+            self.assertRegex(steps, r"SEARCH r .*records_fts VIRTUAL TABLE")
+        self.assertRegex(plan(self.store, others, containing="records_fts MATCH"), r"records_fts VIRTUAL TABLE.*SEARCH r ")
+        self.assertEqual(["k-1"], [row.id for row, _ in small()])
+        self.assertEqual(["k-2", "k-0"], [row.id for row, _ in others()])
+        self.assertEqual(1, count_small())
+        self.assertEqual([], self.store.search(match, project_id="2", scope="project", limit=8))
+        self.assertEqual([], self.store.search(match, project_id=None, scope="project", limit=8))
+        self.assertEqual(0, self.store.count_matching(match, project_id=None, scope="project"))
 
     def test_a_store_made_before_gains_the_indexes_when_opened(self) -> None:
         path = Path(self.temporary.name) / "knowitall2.db"

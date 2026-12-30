@@ -731,6 +731,10 @@ _COLUMNS = (
     "(SELECT value FROM meta WHERE key = 'correction.revision.' || r.id) AS write_revision"
 )
 _FROM = "FROM records r LEFT JOIN projects p ON p.id = r.project_id"
+# Let FTS5 find matches once, then look up each record by rowid. With an ordinary JOIN,
+# SQLite can probe FTS5 once per active record per keyword, even after ANALYZE when
+# a large project shares the index with many small ones.
+_FROM_MATCHES = "FROM records_fts CROSS JOIN records r ON r.seq = records_fts.rowid"
 
 
 _WAL_ATTEMPTS = 10
@@ -1630,6 +1634,19 @@ class Store:
             "outcome NOT IN ('saved', 'saved with a question', 'updated') THEN ? ELSE summary END WHERE kind = 'candidate' AND session = ?",
             (ERASED_TEXT, session))
 
+    def _match_from(self, scope: str, project_id: str | None) -> str:
+        """A project with at most one active memory needs at most one FTS probe.
+
+        In that case a common word can cost more to look up across the whole store.
+        Check only for a second record. The search itself still applies all filters.
+        """
+        if scope == "project" and self._connection.execute(
+            "SELECT 1 FROM records WHERE status = 'active' AND scope = 'project' AND project_id = ? "
+            "LIMIT 1 OFFSET 1", (project_id,),
+        ).fetchone() is None:
+            return "FROM records r CROSS JOIN records_fts ON r.seq = records_fts.rowid"
+        return _FROM_MATCHES
+
     def search(
         self, match: str, *, project_id: str | None, scope: str, limit: int, other_projects: bool = False,
         system_kinds: Sequence[str] | None = None,
@@ -1649,9 +1666,10 @@ class Store:
             where += (" AND EXISTS (SELECT 1 FROM record_notes n JOIN systems s ON s.id = n.system_id "
                       f"WHERE n.record_id = r.id AND s.kind IN ({marks}))")
             parameters = (*parameters, *system_kinds)
+        source = _FROM_MATCHES if other_projects else self._match_from(scope, project_id)
         sql = (
             f"SELECT {_COLUMNS}, bm25(records_fts, 1.0, 2.0, 1.5) AS rank "
-            "FROM records_fts JOIN records r ON r.seq = records_fts.rowid "
+            f"{source} "
             "LEFT JOIN projects p ON p.id = r.project_id "
             f"WHERE records_fts MATCH ? AND r.status = 'active' AND {where} "
             "ORDER BY rank LIMIT ?"
@@ -1672,7 +1690,7 @@ class Store:
             return 0
         try:
             row = self._connection.execute(
-                "SELECT COUNT(*) FROM records_fts JOIN records r ON r.seq = records_fts.rowid "
+                f"SELECT COUNT(*) {self._match_from(scope, project_id)} "
                 f"WHERE records_fts MATCH ? AND r.status = 'active' AND {where}",
                 (match, *parameters),
             ).fetchone()
@@ -1697,7 +1715,7 @@ class Store:
         historical = " AND r.created_at <= ? AND r.updated_at <= ?" if as_of else ""
         sql = (
             f"SELECT {_COLUMNS}, bm25(records_fts, 1.0, 2.0, 1.5) AS rank "
-            "FROM records_fts JOIN records r ON r.seq = records_fts.rowid "
+            f"{_FROM_MATCHES} "
             "LEFT JOIN projects p ON p.id = r.project_id "
             f"WHERE records_fts MATCH ? AND r.status = 'active' AND ({scope}) "
             "AND r.verification IN ('observed', 'user_stated') "
