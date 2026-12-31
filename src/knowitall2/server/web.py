@@ -685,8 +685,9 @@ def _program(handler: ServerHandler, query: dict[str, list[str]], body: dict[str
 def _program_search(handler: ServerHandler, query: dict[str, list[str]], body: dict[str, Any]) -> None:
     def work(store: Store) -> dict[str, Any]:
         everything = body.get("everything") is True
-        handler.program(store, "everything" if everything else "shared")
-        return {"found": programs.search(store, body.get("query"), everything=everything, limit=body.get("limit"))}
+        program = handler.program(store, "everything" if everything else "shared")
+        return {"found": programs.search(store, body.get("query"), everything=everything,
+                                         limit=body.get("limit"), program_id=program["id"])}
 
     _with_store(handler, work)
 

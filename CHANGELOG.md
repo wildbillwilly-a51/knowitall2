@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.38.0 (2026-12-31)
+
+- **Choose which programs can find a memory.** Under Other programs, you
+  can share a memory with specific connections or with all programs. New
+  lessons appear in shared search only for the program that added them.
+  Private lessons stay out of shared search. Existing shares still include
+  future connections, so review them before adding a new reader. Agents
+  and programs with Search everything keep their existing access.
+- **Connect an AI application.** The new [integration guide](docs/program-integration.md)
+  includes runnable examples for permissions, retries and restricted requests.
+
 ## 0.37.1 (2026-12-30)
 
 - **Faster searches in large memory stores.** Searches with several keywords

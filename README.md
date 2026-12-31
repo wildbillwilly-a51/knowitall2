@@ -5,7 +5,7 @@ learn about your projects, systems, and preferences, learns more as you work,
 and gives Codex, Claude Code, and other MCP-capable agents the right context
 when they need it, without you having to manage it.
 
-> **Status:** pre-release, version 0.37.1. Source-available: free to install
+> **Status:** pre-release, version 0.38.0. Source-available: free to install
 > and use on your own computers; see [`NOTICE`](NOTICE). Testers: start with [`docs/testing.md`](docs/testing.md).
 
 ## Installing
@@ -28,6 +28,12 @@ on more than one computer, you can run a KnowItAll2 server in Docker and
 connect each agent to it with a one-time code from the server's page; see
 [`docs/server.md`](docs/server.md). Each computer keeps its own copy, so
 KnowItAll2 keeps working when the server is down.
+
+### Connecting an AI application
+
+An application that calls a model API can look up earlier work through the
+server's **Other programs** interface. See the [integration guide and
+runnable examples](docs/program-integration.md) before giving it access.
 
 ## What works today
 

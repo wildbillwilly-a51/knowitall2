@@ -155,7 +155,9 @@ class ProgramTests(unittest.TestCase):
         self.assertEqual(("lesson", "global", "unverified", "Console", "agent"),
                          (row.kind, row.scope, row.verification, row.source_agent, row.source_kind))
         self.assertIn(first["id"], self.memory.recall("spooler stopped"))
-        self.assertEqual([first["id"]], self.found("spooler stopped"))
+        self.assertEqual([], self.found("spooler stopped"))
+        found = programs.search(self.store, "spooler stopped", everything=False, program_id=program["id"])
+        self.assertEqual([first["id"]], [item["id"] for item in found])
         self.assertEqual({"result": "known", "id": first["id"]}, programs.add_lesson(self.store, program, text, now=LATER))
         with self.assertRaises(MemoryInputError):
             programs.add_lesson(self.store, program, "Sign in with password=hunter2hunter2", now=NOW)
@@ -193,7 +195,9 @@ class ProgramTests(unittest.TestCase):
         self.assertTrue(copy.execute("SELECT 1 FROM records WHERE id = ?", (lesson,)).fetchone())
 
 
-class ProgramRouteTests(unittest.TestCase):
+class ProgramServerCase(unittest.TestCase):
+    """An isolated HTTP server and owner session for program API tests."""
+
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -222,6 +226,8 @@ class ProgramRouteTests(unittest.TestCase):
         finally:
             connection.close()
 
+
+class ProgramRouteTests(ProgramServerCase):
     def test_a_program_reaches_its_own_addresses_and_none_of_the_others(self) -> None:
         made = self.admin("programs/add", {"name": "Console", "rights": ["shared", "add", "everything"]})
         status, joined = self.call("POST", "/api/v1/program/join", {"code": made["code"]})
@@ -292,7 +298,7 @@ class ProgramRouteTests(unittest.TestCase):
 
     def test_changes_need_the_page_itself(self) -> None:
         for path in ("programs/add", "programs/rights", "programs/remove", "programs/cancel", "shared/find", "shared/add",
-                     "shared/end"):
+                     "shared/set", "shared/end"):
             self.assertEqual(403, self.browser.request("POST", f"/admin/api/{path}", {}, form=False)[0], path)
 
     def test_guessing_codes_is_slowed_down(self) -> None:

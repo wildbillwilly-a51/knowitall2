@@ -6,11 +6,10 @@ for a web app. A program, such as a console that repairs computers, gets
 its own kind of key, kept in its own table, so no agent's route accepts it.
 It has only the rights the owner ticked, each of which can be taken back:
 
-- ``shared``: search the memories the owner shared with programs.
+- ``shared``: search the memories shared with this program or with all programs.
 - ``add``: add a lesson. It is saved as the program's own and as inferred,
-  never as the user's words, and is shared at once, because the program
-  knew it already. One that it says is private is saved the same way and not
-  shared: agents find it, and programs only with ``everything``.
+  never as the user's words. Shared search finds it only for the submitting
+  program, unless private. Agents and ``everything`` can find both kinds.
 - ``everything``: search every active memory.
 
 Sharing belongs to the exact words that were shared. A memory that replaces
@@ -145,8 +144,10 @@ def set_rights(store: Store, program_id: str, rights: object) -> bool:
 def remove(store: Store, program_id: str, *, now: str) -> bool:
     """Stop a program's key working, at once. What it added stays."""
 
-    return store.connection.execute("UPDATE server_programs SET removed_at = ? WHERE id = ? AND removed_at IS NULL",
-                                    (now, program_id)).rowcount == 1
+    with store.transaction():
+        store.connection.execute("DELETE FROM server_shared_to WHERE program_id = ?", (program_id,))
+        return store.connection.execute("UPDATE server_programs SET removed_at = ? WHERE id = ? AND removed_at IS NULL",
+                                        (now, program_id)).rowcount == 1
 
 
 def pause_all(connection: sqlite3.Connection, *, now: str) -> None:
@@ -164,7 +165,8 @@ def _words(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def share(store: Store, record_id: str, *, text: object, by: str, now: str) -> RecordRow:
+def share(store: Store, record_id: str, *, text: object, by: str, now: str, audience: object = "all",
+          legacy: bool = False) -> RecordRow:
     """Let programs find one memory with exactly these words, which are the ones that were read before."""
 
     with store.transaction():
@@ -173,12 +175,29 @@ def share(store: Store, record_id: str, *, text: object, by: str, now: str) -> R
             raise AccountError("there is no such memory in use any more")
         if row.text != text:
             raise AccountError("its words changed meanwhile, so it was not shared. Look for it again and read it first")
-        store.connection.execute(
-            "INSERT INTO server_shared (record_id, text_hash, shared_at, shared_by) VALUES (?, ?, ?, ?) "
-            "ON CONFLICT (record_id) DO UPDATE SET text_hash = excluded.text_hash, shared_at = excluded.shared_at, "
-            "shared_by = excluded.shared_by", (row.id, _words(row.text), now, by[:80]))
+        if legacy and store.connection.execute(
+                "SELECT 1 FROM server_shared_to WHERE record_id = ?", (row.id,)).fetchone():
+            raise AccountError("reload the page to choose which programs can find this memory")
+        values = (row.id, _words(row.text), now, by[:80])
+        if audience != "all":
+            if not isinstance(audience, list) or not audience or not all(isinstance(p, str) for p in audience):
+                raise AccountError("choose at least one program or all programs")
+            selected = set(audience)
+            if not selected.issubset(p["id"] for p in programs(store)):
+                raise AccountError("a selected program is no longer connected")
+        end_sharing(store, row.id)
+        if audience == "all":
+            store.connection.execute(
+                "INSERT INTO server_shared (record_id, text_hash, shared_at, shared_by) VALUES (?, ?, ?, ?)", values)
+        else:
+            store.connection.executemany(
+                "INSERT INTO server_shared_to (program_id, record_id, text_hash, shared_at, shared_by) "
+                "VALUES (?, ?, ?, ?, ?)", ((p, *values) for p in selected))
         # What it came in the place of has nothing left to share.
-        for mark in store.connection.execute("SELECT record_id FROM server_shared WHERE record_id <> ?", (row.id,)).fetchall():
+        for mark in store.connection.execute(
+                "SELECT record_id FROM server_shared UNION SELECT record_id FROM server_shared_to").fetchall():
+            if mark["record_id"] == row.id:
+                continue
             old = store.get(mark["record_id"])
             if old is not None and old.status == "superseded" and (now_is := Memory(store)._standing(old)) and now_is.id == row.id:
                 end_sharing(store, old.id)
@@ -188,15 +207,23 @@ def share(store: Store, record_id: str, *, text: object, by: str, now: str) -> R
 def end_sharing(store: Store, record_id: str) -> bool:
     """Programs no longer find it. Agents still do, and an answer already given cannot be taken back."""
 
-    return store.connection.execute("DELETE FROM server_shared WHERE record_id = ?", (record_id,)).rowcount == 1
+    with store.transaction():
+        everyone = store.connection.execute("DELETE FROM server_shared WHERE record_id = ?", (record_id,)).rowcount
+        selected = store.connection.execute("DELETE FROM server_shared_to WHERE record_id = ?", (record_id,)).rowcount
+        return bool(everyone or selected)
 
 
 def _is_shared(row: RecordRow | None, text_hash: str) -> bool:
     return row is not None and row.status == "active" and _words(row.text) == text_hash
 
 
-def _shared_rows(store: Store) -> list[RecordRow]:
-    marks = store.connection.execute("SELECT record_id, text_hash FROM server_shared").fetchall()
+# Both search and duplicate receipts must respect the authenticated program's audience.
+_VISIBLE = """SELECT record_id, text_hash FROM server_shared
+              UNION ALL SELECT record_id, text_hash FROM server_shared_to WHERE program_id = ?"""
+
+
+def _shared_rows(store: Store, program_id: str | None) -> list[RecordRow]:
+    marks = store.connection.execute(_VISIBLE, (program_id,)).fetchall()
     return [row for mark in marks if _is_shared(row := store.get(mark["record_id"]), mark["text_hash"])]
 
 
@@ -204,13 +231,16 @@ def shared(store: Store) -> list[dict[str, Any]]:
     """What the owner sees: every shared memory, and for one that is no longer in use what came in its place."""
 
     marks = store.connection.execute(
-        "SELECT * FROM server_shared ORDER BY shared_at DESC, record_id").fetchall()
+        "SELECT record_id, text_hash, shared_at, shared_by, NULL AS recipients FROM server_shared "
+        "UNION ALL SELECT record_id, text_hash, shared_at, shared_by, group_concat(program_id) "
+        "FROM server_shared_to GROUP BY record_id ORDER BY shared_at DESC, record_id").fetchall()
     held = {mark["record_id"] for mark in marks}
     listed = []
     for mark in marks:
         row = store.get(mark["record_id"])
         entry = {"id": mark["record_id"], "text": row.text if row else "", "shared_at": mark["shared_at"],
-                 "shared_by": mark["shared_by"], "found": _is_shared(row, mark["text_hash"])}
+                 "shared_by": mark["shared_by"], "found": _is_shared(row, mark["text_hash"]),
+                 "audience": sorted(mark["recipients"].split(",")) if mark["recipients"] else "all"}
         if not entry["found"]:
             now_is = Memory(store)._standing(row) if row and row.status == "superseded" else row
             if now_is is not None and now_is.status == "active" and (now_is.id == mark["record_id"] or now_is.id not in held):
@@ -241,7 +271,8 @@ def _ranked(rows: Iterable[tuple[RecordRow, list[str]]], weights: dict[Any, floa
     return [row for _, _, row in sorted(scored, key=lambda item: item[:2])[:limit]]
 
 
-def search(store: Store, query: object, *, everything: bool, limit: object = 5) -> list[dict[str, Any]]:
+def search(store: Store, query: object, *, everything: bool, limit: object = 5,
+           program_id: str | None = None) -> list[dict[str, Any]]:
     """The memories that fit, best first. Without ``everything`` it looks at the shared ones only, and at nothing
     else in any way: not for the ranking, nor in the answer when there is none."""
 
@@ -257,7 +288,7 @@ def search(store: Store, query: object, *, everything: bool, limit: object = 5) 
                 store.search(match, project_id=None, scope="everywhere", limit=max(60, count * 6))]
     else:
         # The words only: labels can come from private memories that were joined to it.
-        rows = [(row, _tokens(row.text)) for row in _shared_rows(store)]
+        rows = [(row, _tokens(row.text)) for row in _shared_rows(store, program_id)]
         weights = {term: math.log(1 + max(1, len(rows)) / (sum(_covers(tokens, term) for _, tokens in rows) or 0.5))
                    for term in terms}
     return [_described(row, everything=everything) for row in _ranked(rows, weights, count)]
@@ -265,7 +296,7 @@ def search(store: Store, query: object, *, everything: bool, limit: object = 5) 
 
 def add_lesson(store: Store, program: dict[str, Any], text: object, *, private: bool = False, now: str,
                ) -> dict[str, Any]:
-    """Save what a program learned, and share it unless it is private.
+    """Save what a program learned. Only its own shared search sees a new, non-private lesson.
 
     Sent again after a lost answer, it is the same lesson.
     """
@@ -278,8 +309,8 @@ def add_lesson(store: Store, program: dict[str, Any], text: object, *, private: 
             text, kind="lesson", scope="global", source="inferred", detect_project=False, touch_existing=False)
         if result.status == "already_known":
             # Only its own: that a private memory says the same must not make that one visible.
-            mark = store.connection.execute("SELECT text_hash FROM server_shared WHERE record_id = ?",
-                                            (result.record.id,)).fetchone()
+            mark = store.connection.execute(f"SELECT text_hash FROM ({_VISIBLE}) WHERE record_id = ?",
+                                            (program["id"], result.record.id)).fetchone()
             seen = mark is not None and _is_shared(result.record, mark["text_hash"])
             return {"result": "known", "id": result.record.id if seen else None}
         if recent >= ADDED_PER_DAY:
@@ -287,5 +318,6 @@ def add_lesson(store: Store, program: dict[str, Any], text: object, *, private: 
         store.connection.execute("INSERT INTO server_program_lessons (record_id, program_id, added_at) VALUES (?, ?, ?)",
                                  (result.record.id, program["id"], now))
         if not private:
-            share(store, result.record.id, text=result.record.text, by=program["name"], now=now)
+            share(store, result.record.id, text=result.record.text, by=program["name"], now=now,
+                  audience=[program["id"]])
     return {"result": "added", "id": result.record.id}

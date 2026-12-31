@@ -14,7 +14,7 @@ admin's session is never accepted on the agents' routes.
 - ``POST agents/add``, ``agents/remove``, ``codes/cancel``.
 - ``POST programs/add``, ``programs/rights``, ``programs/remove``,
   ``programs/cancel``: other programs and what each may do (``programs``).
-- ``POST shared/find``, ``shared/add``, ``shared/end``, ``shared/forget``:
+- ``POST shared/find``, ``shared/add``, ``shared/set``, ``shared/end``:
   the memories shared with them.
 - ``POST password``, ``recovery-code``.
 - ``GET backup``: a consistent copy of the server's database to download.
@@ -382,7 +382,13 @@ ROUTES: dict[tuple[str, str], Callable[[Any, dict[str, list[str]], dict[str, Any
         lambda store, body, now, by: {"found": programs.search(store, body.get("query"), everything=True, limit=8)}),
     ("POST", "/admin/api/shared/add"): _change(
         lambda store, body, now, by: {
-            "id": programs.share(store, str(body.get("id") or ""), text=body.get("text"), by=by, now=now).id}),
+            "id": programs.share(store, str(body.get("id") or ""), text=body.get("text"), by=by, now=now,
+                                 audience=body.get("audience", "all"), legacy=True).id}),
+    # A new page must never send a selection to an older server that ignores it and shares with everyone.
+    ("POST", "/admin/api/shared/set"): _change(
+        lambda store, body, now, by: {
+            "id": programs.share(store, str(body.get("id") or ""), text=body.get("text"), by=by, now=now,
+                                 audience=body.get("audience")).id}),
     ("POST", "/admin/api/shared/end"): _change(
         lambda store, body, now, by: {"ended": programs.end_sharing(store, str(body.get("id") or ""))}),
     ("POST", "/admin/api/password"): _password,

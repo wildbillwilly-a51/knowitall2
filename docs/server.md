@@ -1,10 +1,9 @@
 # Running a KnowItAll2 server
 
 A KnowItAll2 server lets your coding agents on several computers share one
-memory: something Codex learns on your laptop is there for Claude Code on
-your desktop. You only need one if you use agents on more than one
-computer; otherwise KnowItAll2 keeps memory on your computer, as it does by
-default.
+memory. Something Codex learns on your laptop is there for Claude Code on
+your desktop. You can also use a server to [connect an application](program-integration.md).
+For agents on one computer alone, memory stays local by default.
 
 Each computer keeps its own copy of the shared memory and keeps it in step
 with the server in the background, so KnowItAll2 keeps working when the
@@ -102,21 +101,33 @@ An agent's key reads and changes the whole memory. A program that is not a
 coding agent, such as a console for repairing computers, gets a key that can
 do only what you tick on the server's page under **Other programs**:
 
-- **Search what you shared**: only the memories in the list on that page.
-- **Add lessons**: what the program learned, saved under its name and as
-  inferred, never as your words. Agents find it like any other memory, and it
-  is shared with programs at once, unless the program says that it is
-  private. At most 50 a day.
-- **Search everything**: every memory, private ones too. Tick it only for a
-  program that keeps such answers to you.
+- **Search what you shared** lets the program find memories you shared
+  with it or with all programs.
+- **Add lessons** saves up to 50 new lessons a day as the program's own
+  inferences. Only that program can find a new lesson in shared search
+  until you change the selection. Private lessons stay out of shared search.
+- **Search everything** includes every memory, even private ones. Tick it
+  only for a program that keeps such answers to you.
 
 **Add a program** shows a code that works once, for 15 minutes; enter it in
 the program's own settings. Each tick can be changed later and counts from the
-next request, and **Remove** ends the key at once. Such a key never gets a copy
-of the memory and changes nothing in it.
+next request, and **Remove** ends the key at once. A program cannot download
+a synchronized copy or edit existing memories. With **Add lessons**, it can
+create new ones. A private lesson is still visible to agents and programs
+with **Search everything**.
+
+Under **Shared with programs**, find a memory, tick one or more programs
+and choose **Share**. Change the selection with **Save**. Choosing **All
+programs** includes future connections. Ticking each current program
+individually excludes future ones. Removing a connection clears its
+individual selections, even if you later reuse its name.
+
+**On upgrade**, existing shares stay under **All programs**. Review them
+before connecting another reader. Agents and programs with **Search
+everything** can still find memories regardless of these selections.
 
 Sharing holds for the exact words you shared. When a memory is replaced or its
-words change, programs stop finding it until you share the new one. After
+words change, shared searches stop finding it until you share the new one. After
 **Stop sharing**, answers a program already gave can still be there. Agents
 still find the memory; tell one of them when it is wrong.
 
@@ -126,17 +137,19 @@ Look at both lists, then tick again what each program may do. A copy of the
 whole data volume needs one more step; see [Putting a backup
 back](#putting-a-backup-back).
 
-The addresses for programs, all JSON, with the key as a bearer token:
+See the [integration guide and executable tests](program-integration.md) for
+examples of what to send to a model and what to leave out. All routes use
+JSON. After joining, use the program key as a bearer token.
 
 | Address | What it does |
 | --- | --- |
 | `POST /api/v1/program/join` | `{"code"}` gives `{"key", "program"}`, once |
 | `GET /api/v1/program` | its name and what it may do now (`rights`) |
 | `POST /api/v1/program/search` | `{"query", "everything", "limit"}` gives `{"found"}`, best first, at most 10 |
-| `POST /api/v1/program/lessons` | `{"text"}` gives `{"result": "added" or "known", "id"}`; the same words again are the same lesson, and `id` is empty when it is known and not shared |
+| `POST /api/v1/program/lessons` | `{"text"}` gives `{"result": "added" or "known", "id"}`; the same words again are the same lesson, and `id` is empty when it is known and outside this program’s shared search |
 | `POST /api/v1/program/lessons/private` | the same, saved and not shared. It has its own address, so an older server refuses it instead of sharing it |
 
-401 means the key was ended, 403 that it may not do this, and 400 says what was
+401 means the key is missing or invalid, 403 that it may not do this, and 400 says what was
 wrong, such as a password in the text. A server without these addresses answers
 404 and has to be updated.
 

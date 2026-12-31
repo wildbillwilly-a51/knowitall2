@@ -128,6 +128,16 @@ CREATE TABLE IF NOT EXISTS server_shared (
     shared_at TEXT NOT NULL,
     shared_by TEXT NOT NULL
 );
+-- Keep selected shares out of server_shared so even an older server cannot read them as global.
+CREATE TABLE IF NOT EXISTS server_shared_to (
+    program_id TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    text_hash TEXT NOT NULL,
+    shared_at TEXT NOT NULL,
+    shared_by TEXT NOT NULL,
+    PRIMARY KEY (program_id, record_id)
+);
+CREATE INDEX IF NOT EXISTS server_shared_to_record ON server_shared_to(record_id);
 -- What each program added, for how much it may add in a day. Ending a lesson's sharing changes nothing here.
 CREATE TABLE IF NOT EXISTS server_program_lessons (
     record_id TEXT PRIMARY KEY,

@@ -267,8 +267,8 @@ function agentsCard(data) {
 // --- Other programs ---
 
 const PROGRAM_RIGHTS = [
-  ["shared", "Search what you shared", "Only the memories in the list below."],
-  ["add", "Add lessons", "Saved as the program's own, never as your words. Shared at once, unless the program says that a lesson is private."],
+  ["shared", "Search what you shared", "Only memories shared with this program or with all programs."],
+  ["add", "Add lessons", "Saved as the program's own, never as your words. Only this program sees new lessons in shared search, unless marked private."],
   ["everything", "Search everything", "Every memory. Choose this only for a program that keeps the answers to you."],
 ];
 
@@ -279,6 +279,54 @@ function rightsBoxes(chosen, onchange) {
 }
 
 const ticked = (node) => [...node.querySelectorAll("input[type=checkbox]:checked")].map((box) => box.value);
+
+function sharingRow(item, programs, stop) {
+  const memory = item.now ?? item;
+  const error = errorBox();
+  const text = el("td", {},
+    item.found === false ? el("p", { class: "hint" }, item.now
+      ? "The words changed. Review the new text before sharing again." : "No longer in use.") : null,
+    memory.text, item.shared_by ? el("p", { class: "hint" }, "From ", item.shared_by) : null, error);
+  const choices = el("td", {});
+  const actions = el("td", { class: "actions" });
+  const row = el("tr", { "data-memory": item.id }, text, choices, actions);
+  if (item.found !== false || item.now) {
+    const save = el("button", { class: "button quiet", type: "button", disabled: true, onclick: async () => {
+      const ids = ticked(choices);
+      save.disabled = true;
+      error.hidden = true;
+      try {
+        await api("POST", "shared/set", { id: memory.id, text: memory.text, audience: ids.includes("all") ? "all" : ids });
+        if (stop) row.removeAttribute("data-edited");
+        else row.remove();
+        toast("Sharing saved.");
+        refresh(false);
+      } catch (err) { save.disabled = false; fail(error, err); }
+    } }, item.found ? "Save" : "Share");
+    function change({ target }) {
+      const boxes = [...choices.querySelectorAll("input")];
+      if (target.checked) {
+        for (const box of boxes) {
+          if (box !== target && (box.value === "all" || target.value === "all")) box.checked = false;
+        }
+      }
+      const edited = boxes.some((box) => box.checked !== box.defaultChecked);
+      row.toggleAttribute("data-edited", edited);
+      save.disabled = !edited || !ticked(choices).length;
+    }
+    const selected = item.found ? [item.audience].flat() : [];
+    for (const { id, name } of [{ id: "all", name: "All programs" }, ...programs]) {
+      const duplicate = id !== "all" && (name === "All programs" || programs.some((p) => p.name === name && p.id !== id));
+      choices.append(el("label", { class: "check" },
+        el("input", { type: "checkbox", value: id, checked: selected.includes(id), onchange: change }),
+        duplicate ? `${name} (${id})` : name));
+    }
+    actions.append(save);
+  }
+  if (stop) actions.append(el("div", {}, el("button", { type: "button", class: "link",
+    onclick: () => { row.removeAttribute("data-edited"); stop(item.id); } }, "Stop sharing")));
+  return row;
+}
 
 function programsCard(data) {
   const box = errorBox();
@@ -335,19 +383,11 @@ function programsCard(data) {
     el("thead", {}, el("tr", {}, ["Name", "May", "Last used", ""].map((title) => el("th", {}, title)))),
     el("tbody", {}, codes, rows))) : el("p", { class: "empty" }, "No other programs are connected.");
 
-  const share = ({ id, text }) => act("shared/add", { id, text }, "Shared.");
+  const stop = (id) => act("shared/end", { id }, "Sharing stopped.");
   const shared = data.shared.length ? el("div", { class: "table-wrap" }, el("table", {},
-    el("thead", {}, el("tr", {}, ["Shared memory", "From", ""].map((title) => el("th", {}, title)))),
-    el("tbody", {}, data.shared.map((item) => el("tr", {},
-      el("td", {}, item.found ? item.text : el("div", {},
-        el("p", { class: "hint" }, item.now ? "Its words changed since you shared it, so programs do not find it. Now it says:"
-          : "Not in use any more, so programs do not find it."),
-        el("p", {}, item.now ? item.now.text : item.text),
-        item.now ? el("button", { type: "button", class: "button quiet", onclick: () => share(item.now) }, "Share this one") : null)),
-      el("td", {}, item.shared_by),
-      el("td", { class: "actions" },
-        el("button", { type: "button", class: "button quiet",
-          onclick: () => act("shared/end", { id: item.id }, "Programs no longer find it.") }, "Stop sharing"))))))) : el("p", { class: "empty" }, "Nothing is shared yet.");
+    el("thead", {}, el("tr", {}, ["Shared memory", "Shared with", ""].map((title) => el("th", {}, title)))),
+    el("tbody", {}, data.shared.map((item) => sharingRow(item, data.programs, stop)))))
+    : el("p", { class: "empty" }, "Nothing is shared yet.");
 
   const results = el("div", {});
   const find = el("form", { onsubmit: async (event) => {
@@ -355,12 +395,12 @@ function programsCard(data) {
     box.hidden = true;
     try {
       const { found } = await api("POST", "shared/find", { query: find.elements.query.value });
-      results.replaceChildren(found.length ? el("div", { class: "table-wrap" }, el("table", {}, el("tbody", {}, found.map((item) => el("tr", {},
-        el("td", {}, item.text),
-        el("td", { class: "actions" }, el("button", { type: "button", class: "button quiet", onclick: (click) => {
-          click.target.disabled = true;
-          share(item);
-        } }, "Share"))))))) : el("p", { class: "empty" }, "Nothing found."));
+      const current = await api("GET", "overview");
+      const sharedIds = new Set(current.shared.filter((item) => item.found || item.now).map((item) => item.now?.id ?? item.id));
+      results.replaceChildren(found.length ? el("div", { class: "table-wrap" }, el("table", {}, el("tbody", {},
+        found.map((item) => sharedIds.has(item.id)
+          ? el("tr", {}, el("td", {}, item.text), el("td", { class: "hint" }, "See the list below."))
+          : sharingRow(item, current.programs))))) : el("p", { class: "empty" }, "Nothing found."));
     } catch (error) { fail(box, error); }
   } },
   el("div", { class: "row" },
@@ -373,8 +413,8 @@ function programsCard(data) {
         + "tick here. It never gets a copy of the memory and cannot change what is in it.")),
     form, fresh, el("div", { id: "programs" }, programs),
     el("h3", {}, "Shared with programs"),
-    el("p", { class: "hint" }, "Everyone who uses such a program may see these. If you stop sharing one, answers it "
-      + "already gave can still be there."),
+    el("p", { class: "hint" }, "Choose which programs can find each memory in shared search. “All programs” includes future connections. "
+      + "Anyone using a selected program may see it. Earlier answers can remain after you stop sharing."),
     find, results, el("div", { id: "shared" }, shared));
 }
 
@@ -620,7 +660,12 @@ async function refresh(whole) {
     document.getElementById("agents")?.replaceWith(card.querySelector("#agents"));
     const others = programsCard(data);
     document.getElementById("programs")?.replaceWith(others.querySelector("#programs"));
-    document.getElementById("shared")?.replaceWith(others.querySelector("#shared"));
+    // Keep unsaved choices through the periodic refresh.
+    const shared = others.querySelector("#shared");
+    for (const row of document.querySelectorAll("#shared [data-edited]")) {
+      shared.querySelector(`[data-memory="${CSS.escape(row.dataset.memory)}"]`)?.replaceWith(row);
+    }
+    document.getElementById("shared")?.replaceWith(shared);
     document.getElementById("sources")?.replaceWith(sourcesCard(data).querySelector("#sources"));
   } catch (error) {
     if (error.status === 401) start();
