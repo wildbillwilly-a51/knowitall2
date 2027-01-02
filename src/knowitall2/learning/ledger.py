@@ -41,7 +41,7 @@ KEPT_DAYS = 15
 LOCK_SECONDS = 1.0   # bookkeeping waits this long at most for another writer, then gives up (fail-open)
 # What a context may carry: everything else is dropped, so no payload text can slip in.
 FIELDS = ("purpose", "origin", "mode", "trigger", "run", "work", "session", "source", "preferred_engine",
-          "route_reason")
+          "route_reason", "helper_effort", "native_engine", "helper_fallback")
 
 _context: ContextVar[dict[str, Any]] = ContextVar("knowitall2_call_context", default={})
 
@@ -77,6 +77,14 @@ def _id() -> str:
     return "a-" + secrets.token_hex(6)
 
 
+def report_usage(engine):
+    """Keep API receipts out of the CLI token totals in mixed learning runs."""
+    usage = getattr(engine, "last_usage", None) or {}
+    if getattr(engine, "name", None) in ("openai-quick", "openai-filing"):
+        return {("api_" + k if k.endswith("_tokens") else k): v for k, v in usage.items()}
+    return usage
+
+
 def start(extractor: Any) -> str:
     """A call is about to be made; returns its id."""
 
@@ -92,7 +100,8 @@ def start(extractor: Any) -> str:
 def end(attempt: str, extractor: Any, *, outcome: str, category: str, launch: str) -> None:
     _append({"event": "end", "id": attempt, "at": _now(), "outcome": outcome, "category": category,
              "launch": launch, "model_resolved": getattr(extractor, "resolved_model", None),
-             "usage": getattr(extractor, "last_usage", None)})
+             "usage": getattr(extractor, "last_usage", None),
+             **({"api_payer": extractor.api_payer} if getattr(extractor, "api_payer", None) else {})})
 
 
 def deferred(*, reason: str, category: str, backend: str | None = None) -> str:

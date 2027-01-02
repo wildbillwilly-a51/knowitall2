@@ -1474,6 +1474,17 @@ def _one_literal_change(before: str, after: str) -> bool:
     return all(re.fullmatch(literal, value) is not None for value in (left[1], right[1]))
 
 
+_QUALIFIER = re.compile(r"(?<!-)\b(?:only|except(?:ion|ions)?|unless|excluding|without|never|always|must|"
+                        r"production|prod|staging|demo|sandbox|simulator|preview)\b", re.I)
+
+
+def _same_restrictions(texts: list[str]) -> bool:
+    # Word overlap alone can silently broaden access or move an exception to a different environment.
+    if not any(_QUALIFIER.search(text) for text in texts):
+        return True
+    return len({tuple(_WORD.findall(text)) for text in texts}) == 1
+
+
 def may_merge(copy: RecordRow, keep: RecordRow) -> bool:
     """Whether ``copy`` may be merged into ``keep`` as a duplicate. Never when the copy names a thing ``keep``
     does not ("in PostgreSQL" is no duplicate of "in MySQL", even in otherwise the same words). The user's own
@@ -1481,6 +1492,8 @@ def may_merge(copy: RecordRow, keep: RecordRow) -> bool:
     model's finding only when every significant source word, name, address, path, and number is in ``keep`` and neither has
     a "not" or "never" the other lacks ("the NAS is nas01" is no duplicate of "the router is rtr01")."""
 
+    if not _same_restrictions([copy.text, keep.text]):
+        return False
     if not keeps_everything([copy.text], keep.text, minimum_word_share=1.0):
         return False
     if not _proper_names(copy.text) <= {word.casefold() for word in _WORD.findall(keep.text)}:
@@ -1593,6 +1606,8 @@ def _combine(memory: Memory, records: list[RecordRow], text: str, detail: str, c
         return refused(why)
     if not 20 <= len(combined) <= COMBINED_CHARACTERS:
         return refused("combined text missing or too long")
+    if not _same_restrictions([combined] + [record.text for record in records]):
+        return refused("different scope or restrictions")
     if not keeps_everything([record.text for record in records], combined):
         return refused("the combined text drops a name, number, or 'not'")
     kinds = {record.kind for record in records}
@@ -1905,6 +1920,10 @@ def _statements(text: str) -> tuple[list[int], dict[int, int]]:
         ends = max((spot for spot, mark in enumerate(token) if mark.isalnum()), default=-1)
         following = tokens[place + 1] if place + 1 < len(tokens) else None
         goes_on = following is not None and next((mark for mark in following[0] if mark.isalnum()), "").islower()
+        # A new inline command after a period can start its own sentence
+        # with a lower-case executable. Its flags and effects belong to it.
+        if following and token.endswith(".") and following[0].startswith("`") and "`" not in following[0][1:]:
+            goes_on = False
         own: int | None = None
         for spot, mark in enumerate(token):
             if mark.isalnum() and own is None:

@@ -66,6 +66,16 @@ class HomeTestCase(unittest.TestCase):
 
 
 class QuestionTests(HomeTestCase):
+    def test_api_learning_never_offers_to_move_final_review(self):
+        from knowitall2.learning.state import LearnerSettings, save_settings
+
+        settings = LearnerSettings(enabled=True, api_quick_model="gpt-6-luna", api_limit_usd=1)
+        save_settings(settings)
+        pause(waiting=["a"])
+        self.assertEqual("", cover.offer("codex", "chat-1"))
+        self.assertIn("original agent", cover.answer(CLAUDE, "catch_up", by="app"))
+        self.assertEqual(CLAUDE, cover.waits_for("claude-code", settings))
+
     def test_the_other_agent_is_given_the_question_and_the_paused_one_is_not(self) -> None:
         pause(waiting=["a", "b"])
         self.assertEqual("", cover.offer("claude-code", "chat-1"))
@@ -260,7 +270,7 @@ class WarningTests(HomeTestCase):
         for since, category in ((80, "availability"), (24 * 9, "quota")):
             pause(since=since, category=category)
             said = health._maintenance_notice(NOW)[0].text
-            self.assertIn("because Claude Code, its main engine, cannot run", said)
+            self.assertIn("tidy-up is waiting for Claude Code", said)
         # A weekly limit passes by itself.
         pause(since=24 * 6, category="quota")
         self.assertEqual((None, None), health._maintenance_notice(NOW))
@@ -278,16 +288,33 @@ class WarningTests(HomeTestCase):
     def test_with_only_codex_installed_codex_is_the_one_waited_for(self) -> None:
         pause(CODEX, since=60, category="availability")
         chosen = LearnerSettings(enabled=True)   # its main engine is still set to Claude Code
-        self.assertIsNone(cover.main_engine_out(chosen))
+        self.assertIsNone(cover.upkeep_out(chosen))
         self.assertIsNone(cover.waits_for("claude-code", chosen))
         with mock.patch.object(cover, "installed", side_effect=lambda engine: engine == CODEX):
-            self.assertEqual("Codex", cover.main_engine_out(chosen)["name"])
+            self.assertEqual("Codex", cover.upkeep_out(chosen)["name"])
             self.assertEqual(CODEX, cover.waits_for("claude-code", chosen))
             pause(CODEX, waiting=["a"])
             self.assertEqual("", cover.offer("claude-code", "chat-1"))   # it could not learn them
             availability.clear(CODEX)
             pause(CLAUDE, since=200, category="availability")   # signed out, then removed: Codex does the work now
-            self.assertIsNone(cover.main_engine_out(chosen))
+            self.assertIsNone(cover.upkeep_out(chosen))
+
+    def test_upkeep_warnings_follow_activity_without_suggesting_settings_changes(self) -> None:
+        from knowitall2.learning.engines import note_prompt
+
+        chosen = LearnerSettings(enabled=True)
+        save_settings(chosen)
+        Store.open(database_path()).close()
+        pause(CLAUDE, since=80, category="availability")
+        note_prompt("codex")
+        self.assertIsNone(cover.upkeep_out(chosen))
+        self.assertNotIn("Claude Code", doctor._maintenance_check().detail)
+        pause(CODEX, since=81, category="availability")
+        self.assertIn("waits for Codex", doctor._maintenance_check().detail)
+        self.assertNotIn("choose", cover.upkeep_help(cover.upkeep_out(chosen)))
+        note_prompt("claude-code")
+        availability.clear(CLAUDE)
+        self.assertIsNone(cover.upkeep_out(chosen))
 
     def test_a_run_that_only_waited_is_not_said_to_wait_for_its_budget(self) -> None:
         store = Store.open(database_path())

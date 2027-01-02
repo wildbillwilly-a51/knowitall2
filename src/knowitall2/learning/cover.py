@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
 from . import availability
-from .state import LockBusy, waiting_lock
+from .state import LockBusy, load_settings, waiting_lock
 from ..files import write_text_atomic
 
 CLAUDE, CODEX = "claude-cli", "codex-cli"
@@ -34,7 +34,7 @@ ASK_AGAIN = timedelta(hours=4)
 WORTH_ASKING = timedelta(hours=1)
 FAILURES_WORTH_ASKING = 3
 NOT_SAVED = "The answer could not be saved just now, so nothing changed. Try again in a moment."
-# How long tidying up may wait for the main engine before the user hears of it: a weekly limit passes by itself.
+# How long tidying up may wait for an engine before the user hears of it: a weekly limit passes by itself.
 LONGEST_LIMIT, LONG_OUT = timedelta(days=8), timedelta(days=3)
 WAITING_KEPT = 500
 
@@ -114,6 +114,8 @@ def answer(engine: str | None, said: str, *, by: str) -> str:
         raise ValueError("the answer must be catch_up or wait")
     if engine not in NAMES:
         raise ValueError("only Claude Code and Codex learn chats")
+    if load_settings().api_active:
+        return "API-assisted learning waits for the original agent to review its chats."
     name, stand_in = NAMES[engine], NAMES[other(engine)]
 
     def change(item: dict[str, Any]) -> bool:
@@ -141,7 +143,7 @@ def offer(agent: str, chat: str | None, *, now: datetime | None = None) -> str:
     now = now or datetime.now(timezone.utc)
     if engine is None or not chat or pause(AGENT_ENGINES[agent], now=now) is not None:
         return ""
-    if not _due(pause(engine, now=now), chat, now) or not installed(AGENT_ENGINES[agent]):
+    if not _due(pause(engine, now=now), chat, now) or load_settings().api_active or not installed(AGENT_ENGINES[agent]):
         return ""
 
     def change(item: dict[str, Any]) -> bool:
@@ -169,6 +171,8 @@ def waits_for(agent: str | None, settings: Any) -> str | None:
     """The engine a chat of ``agent`` waits for now, or None; read from the pauses alone, for what is said to the
     user and for doctor (a run decides for itself, ``Engines.waits_for``)."""
 
+    if settings.api_active and (source := AGENT_ENGINES.get(agent or "")):
+        return source if pause(source) is not None or not installed(source) else None
     engine = AGENT_ENGINES.get(agent or "") if settings.route_by_source else None
     engine = engine or settings.backend
     stand_in = other(engine)
@@ -178,7 +182,7 @@ def waits_for(agent: str | None, settings: Any) -> str | None:
     return None if covered(engine) and pause(stand_in) is None else engine
 
 
-def main_engine_out(settings: Any, *, now: datetime | None = None) -> dict[str, Any] | None:
+def upkeep_out(settings: Any, *, now: datetime | None = None) -> dict[str, Any] | None:
     """The engine tidying up waits for, or None: its ``name``, ``since`` when, and whether that is ``late``, longer
     than a limit lasts, so the user has to hear of it.
 
@@ -191,9 +195,16 @@ def main_engine_out(settings: Any, *, now: datetime | None = None) -> dict[str, 
                  and now - _time(item.get("retry_at")) <= LONG_OUT}
     except (OSError, ValueError, TypeError, AttributeError):
         return None
-    engine = settings.backend
-    if items and not installed(engine):
-        engine = other(engine)   # as ``command.primary_engine`` chooses
+    if not items:
+        return None
+    from .engines import upkeep_order
+
+    present = {name for name in (CLAUDE, CODEX) if installed(name)}
+    primary = settings.backend if settings.backend in present else other(settings.backend)
+    candidates = [name for name in upkeep_order(settings, primary) if name in present]
+    if not candidates or any(name not in items for name in candidates):
+        return None   # a healthy recent agent can do the work, even if the main one is paused
+    engine = candidates[0]
     item = items.get(engine)
     since = _time((item or {}).get("since")) or _time((item or {}).get("at"))
     if item is None or since is None:
@@ -202,11 +213,8 @@ def main_engine_out(settings: Any, *, now: datetime | None = None) -> dict[str, 
     return {"name": NAMES.get(engine, engine), "since": since, "late": now - since > limit}
 
 
-def main_engine_help(out: dict[str, Any]) -> str:
-    """What to do about a main engine out for ``late`` long."""
-
-    return (f"Check that {out['name']} is signed in and has usage left, or choose the other one as the main engine "
-            "in KnowItAll2's app, under Learning.")
+def upkeep_help(out: dict[str, Any]) -> str:
+    return f"Check that {out['name']} is signed in and has usage left."
 
 
 def installed(engine: str) -> bool:

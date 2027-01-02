@@ -77,10 +77,11 @@ p { margin: 0; }
 
 /* Layout */
 
+html[style*="--tablet-content"] .shell > main { position: relative; top: var(--tablet-content); }
 .shell { display: grid; grid-template-columns: 220px minmax(0, 1fr); min-height: 100vh; }
 
 .sidebar {
-  position: sticky; top: 0; height: 100vh;
+  position: sticky; top: var(--tablet-pan, 0); height: calc(100vh - var(--tablet-pan, 0px));
   display: flex; flex-direction: column; gap: 18px;
   padding: 18px 12px;
   background: var(--surface);
@@ -537,6 +538,7 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .table-wrap { overflow-x: auto; }
 
 .form-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 10px 16px; align-items: center; }
+.helper-route { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; }
 .form-grid label { color: var(--muted); }
 .switch { display: inline-flex; align-items: center; gap: 10px; }
 .switch input { width: 36px; height: 20px; appearance: none; border-radius: 10px; background: var(--border); position: relative; cursor: pointer; transition: background 0.15s; margin: 0; }

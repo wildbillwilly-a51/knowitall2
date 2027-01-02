@@ -57,6 +57,8 @@ def engine_environment(base: dict[str, str] | None = None) -> dict[str, str]:
     """The environment for a standalone engine: the host session's plumbing removed."""
 
     environment = dict(os.environ if base is None else base)
+    environment.pop("KNOWITALL2_OPENAI_API_KEY", None)
+    environment.pop("KNOWITALL2_OPENAI_API_KEY_FILE", None)
     hosted = any(marker in environment for marker in _HOST_MARKERS)
     for name in _HOST_SESSION_VARIABLES:
         environment.pop(name, None)
@@ -441,16 +443,24 @@ def _count(value: object, *, whole: bool = True) -> float:
     return int(value) if whole else float(value)
 
 
-_CODEX_TOKENS = re.compile(r"tokens used\W*([\d,]+)", re.IGNORECASE)
+_CODEX_TOKENS = re.compile(
+    rb"^[ \t]*tokens used\b(?:[ \t]*:)?[ \t]*(?:\r?\n[ \t]*)?"
+    rb"([0-9]{1,18}|[0-9]{1,3}(?:,[0-9]{3}){1,5})[ \t]*\r?$", re.I | re.M)
+_CODEX_COLOR = re.compile(rb"\x1b\[[0-9;]*m")
 
 
 def codex_usage(stderr: bytes, stdout: bytes) -> dict[str, float] | None:
-    """The token total that ``codex exec`` prints when it finishes, when it prints one."""
+    """Read the last complete CLI total, ignoring echoed prose and malformed usage.
 
+    The answer has already been produced. Missing telemetry must not discard
+    it or cause another call. Bounded ASCII counts also fit the usage ledger.
+    """
     for stream in (stderr, stdout):
-        match = _CODEX_TOKENS.search(stream.decode("utf-8", errors="replace"))
-        if match:
-            return {"total_tokens": int(match.group(1).replace(",", ""))}
+        last = None
+        for match in _CODEX_TOKENS.finditer(_CODEX_COLOR.sub(b"", stream or b"")):
+            last = match[1]
+        if last is not None:
+            return {"total_tokens": int(last.replace(b",", b""))}
     return None
 
 

@@ -165,7 +165,7 @@ SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
-SYSTEM_PROMPT = """You keep the asset inventory of a home lab, like the device record in an RMM or network monitoring tool. You receive what is known about one device, server, service, or software product as memories, each with an id in brackets, how it was learned, and its date. Fill in its record from the memories only: never guess and never add general knowledge. Leave a field's value "" when no memory states it.
+SYSTEM_PROMPT = """You keep the asset inventory of a home lab, like the device record in an RMM or network monitoring tool. You receive what is known about one device, server, service, or software product as memories, each with an id in brackets, how it was learned, and its date. Cite at most four supporting memory IDs per field or row. If more are needed, narrow the claim. Fill in its record from the memories only: never guess and never add general knowledge. Leave a field's value "" when no memory states it.
 
 Return:
 - summary: what it is, in at most 100 characters, such as "Ubuntu VM that runs GitLab and the CI runners".
@@ -190,7 +190,7 @@ PROJECT_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
-PROJECT_PROMPT = """You keep the record of one software or homelab project for its owner, like an asset record in an RMM tool: facts in fields and tables, never prose. The owner said: "I don't need a document on the system, I need the facts." You receive what is known about the project as memories, each with an id in brackets, how it was learned, and its date. Fill in the record from the memories only: never guess and never add general knowledge. Leave a field's value "" when no memory states it.
+PROJECT_PROMPT = """You keep the record of one software or homelab project for its owner, like an asset record in an RMM tool: facts in fields and tables, never prose. The owner said: "I don't need a document on the system, I need the facts." You receive what is known about the project as memories, each with an id in brackets, how it was learned, and its date. Cite at most four supporting memory IDs per field or row. If more are needed, narrow the claim. Keep demo, preview and staging URLs in test_site only. Fill in the record from the memories only: never guess and never add general knowledge. Leave a field's value "" when no memory states it.
 
 Return:
 - summary: what the project is, in at most 100 characters.
@@ -365,7 +365,8 @@ def _cites(value: object, shown: set[str]) -> list[str]:
         cite = str(item).strip().strip("[]").strip()
         if cite in shown and cite not in found:
             found.append(cite)
-    return found[:MAX_CITES]
+    # Never strip supporting sources from a claim and keep the claim as if fully grounded.
+    return found if len(found) <= MAX_CITES else []
 
 
 def _day(value: object) -> str:
@@ -541,7 +542,14 @@ def supported(asset: dict[str, Any] | None, active: set[str],
     found = {**asset, "fields": {key: value for key, value in (asset.get("fields") or {}).items()
                                  if keeps(value, " ".join([str(value.get("value") or ""), str(value.get("older") or "")])
                                           if isinstance(value, dict) else "")}}
-    if asset.get("profile") == "project":
+    project = asset.get("profile") == "project"
+    field = "web_address" if project else "hostname"
+    item = found["fields"].get(field)
+    if item and texts is not None and item.get("cite"):
+        check = _main_url if project else _hostname_stated
+        if not check(str(item.get("value") or ""), [i for i in item["cite"] if i in active], texts):
+            del found["fields"][field]
+    if project:
         # A project's rows: any URL in them must still be given word for word, and a literal command (how agents
         # get in, a how-to) verbatim, by an active memory it cites, as when it was filled.
         def commands(item: dict[str, Any], value: str) -> bool:
@@ -592,6 +600,8 @@ def clean(answer: object, shown: set[str], texts: dict[str, str] | None = None,
         if not isinstance(item, dict):
             continue
         value, cite = _text(item.get("value"), VALUE_CHARACTERS), _cites(item.get("cite"), shown)
+        if key == "hostname" and value and not _hostname_stated(value, cite, texts):
+            continue
         if value and cite and _grounded(value, cite, texts, own) and _direct(value, cite, texts, False):
             fields[key] = {"value": value, "as_of": _day(item.get("as_of")),
                            "older": _text(item.get("older"), VALUE_CHARACTERS), "cite": cite}
@@ -627,6 +637,29 @@ def clean(answer: object, shown: set[str], texts: dict[str, str] | None = None,
     return record
 
 
+def _hostname_stated(value: str, cite: list[str], texts: dict[str, str] | None) -> bool:
+    """A short asset label alone does not establish a DNS hostname."""
+    if texts is None:
+        return True
+    if not value:
+        return False
+    name = re.escape(value)
+    end = r"(?![\w-]|\.[\w-])"
+    explicit = rf"\b(?:host\s*name|dns name|fqdn)(?:\s+is\s+|\s*[:=]\s*|\s+)[\x60'\"]?{name}{end}"
+    literal = rf"(?<![\w.-]){name}{end}"
+    pattern = literal if "." in value else explicit
+    return any(re.search(pattern, texts.get(key, "").rstrip("."), re.I) for key in cite)
+
+
+def _main_url(value: str, cite: list[str], texts: dict[str, str] | None) -> bool:
+    """A test site alone cannot establish a project's main address."""
+    if texts is None:
+        return True
+    return all(any(_url_said(url, [key], texts) and not re.search(
+        r"\b(?:demo|sandbox|preview|staging|test site|test environment)\b", _URL.sub("", texts[key]), re.I)
+                   for key in cite) for url in _URL.findall(value))
+
+
 def _clean_project(answer: object, shown: set[str], texts: dict[str, str] | None,
                    own: str) -> dict[str, Any] | None:
     """A project's record from the model's answer, checked as an asset's is: the whole answer first, then only
@@ -643,6 +676,7 @@ def _clean_project(answer: object, shown: set[str], texts: dict[str, str] | None
         item = answer["fields"][key]
         value, cite = _text(item.get("value"), VALUE_CHARACTERS), _cites(item.get("cite"), shown)
         if (value and cite and _grounded(value, cite, texts, own) and _direct(value, cite, texts, False)
+                and (key != "web_address" or _main_url(value, cite, texts))
                 and (key != "admin_access" or _commands_quoted(value, cite, texts))):
             fields[key] = {"value": value, "as_of": _day(item.get("as_of")),
                            "older": _text(item.get("older"), VALUE_CHARACTERS), "cite": cite}

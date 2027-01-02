@@ -509,6 +509,8 @@ def _text(body: dict[str, Any], name: str, *, required: bool = True) -> str:
 def learning(query, body, match) -> dict[str, Any]:
     """Learning's settings, state, the last week's results, and its recent runs."""
 
+    from ..learning import helpers
+
     now = datetime.now(timezone.utc)
     week = _iso(now - timedelta(days=7))
     settings = load_settings()
@@ -533,6 +535,7 @@ def learning(query, body, match) -> dict[str, Any]:
                     totals["tokens"][name] += value
     return {
         "settings": asdict(settings),
+        "api_learning": helpers.status(),
         "review_progress": review_progress,
         "engines": {name: {"name": _ENGINE_NAMES[name], "found": engine_path(name) is not None,
                            "path": str(engine_path(name) or "")} for name in _ENGINE_NAMES},
@@ -555,7 +558,7 @@ def _engines_view(settings, *, today: datetime, now: datetime) -> list[dict[str,
     in the last 7 days, from the call ledger."""
 
     from ..learning import availability, cover, ledger
-    from ..learning.engines import CLAUDE, CODEX
+    from ..learning.engines import CLAUDE, CODEX, upkeep_target
 
     windows = {"today": today, "week": now - timedelta(days=7)}
     try:
@@ -564,17 +567,18 @@ def _engines_view(settings, *, today: datetime, now: datetime) -> list[dict[str,
         use = {}
     empty = {"calls": 0, "upkeep": 0, "chats": 0, "took_over": 0}
     rows = []
+    by_source = settings.route_by_source or settings.api_active
     for name in (CLAUDE, CODEX):
         primary = name == settings.backend
-        if settings.route_by_source:
+        if by_source:
             learns = "own"            # chats with its own agent
         else:
             learns = "all" if primary else "none"
         if name == CODEX:
-            model, effort = (settings.model if primary and not settings.route_by_source else settings.codex_model), \
+            model, effort = (settings.model if primary and not by_source else settings.codex_model), \
                 settings.codex_effort
         else:
-            model, effort = (settings.model if primary and not settings.route_by_source else settings.claude_model), None
+            model, effort = (settings.model if primary and not by_source else settings.claude_model), None
         try:
             paused = availability.active(name)
         except Exception:
@@ -588,6 +592,10 @@ def _engines_view(settings, *, today: datetime, now: datetime) -> list[dict[str,
             "waiting": cover.waiting(name), "covered": cover.covered(name),
             "today": counts.get("today", empty), "week": counts.get("week", empty),
         })
+    target = upkeep_target(settings, {row["key"] for row in rows if row["found"]},
+                           {row["key"] for row in rows if row["paused_until"]})
+    for row in rows:
+        row["upkeep"] = row["key"] == target
     return rows
 
 
@@ -653,15 +661,41 @@ def conversations_delete(query, body, match) -> dict[str, Any]:
     return {**decided.to_dict(), "pending": pending}
 
 
+def learning_helpers(query, body, match):
+    from ..learning import helpers
+    values = body.get("values", {})
+    if not isinstance(values, dict):
+        raise MemoryInputError("Invalid AI helper settings.")
+    return helpers.action(body.get("action"), values, expected=body.get("expected"))
+
+
 def learning_settings(query, body, match) -> dict[str, Any]:
     """The user's learning choices; turning it on is the user's consent."""
 
+    from ..learning import api_engine, availability
     from ..learning.command import BACKENDS, configure_learning
     from ..learning.state import save_settings
 
     settings = load_settings(to_change=True)
     before = asdict(settings)
+    # Accept 0.39 dashboard submissions until helper preferences are first saved.
+    # A stale page cannot silently undo a newer master switch.
+    if any(k.startswith("api_") for k in body):
+        from ..learning import helper_settings
+        if "api_helpers" in helper_settings._config():
+            raise MemoryInputError("Reload Learning and use the AI helpers controls.")
+    for name in ("api_quick_model", "api_filing_model"):
+        if name in body:
+            value = body[name]
+            if not isinstance(value, str) or (value and value not in api_engine.RATES):
+                raise MemoryInputError("Choose the agent or a listed OpenAI model.")
+            setattr(settings, name, value)
+    if "api_fallback" in body:
+        if not isinstance(body["api_fallback"], bool):
+            raise MemoryInputError("Choose whether to use the agent when the API is unavailable.")
+        settings.api_fallback = body["api_fallback"]
     for name, low, high in (("max_calls_per_run", 1, 50), ("max_calls_per_day", 1, 500), ("settle_minutes", 15, 480),
+                            ("api_limit_usd", 0, api_engine.MAX_ALLOWANCE),
                             ("maintenance_calls_per_day", 0, MAINTENANCE_CALLS_MOST)):
         if name in body:
             value = body[name]
@@ -680,6 +714,8 @@ def learning_settings(query, body, match) -> dict[str, Any]:
     enable = body.get("enabled")
     if enable is not None and not isinstance(enable, bool):
         raise MemoryInputError("'enabled' must be true or false.")
+    if (settings.api_quick_model or settings.api_filing_model) and not settings.api_limit_usd:
+        raise MemoryInputError("Set a monthly API allowance of at least $1 or choose the agent for both steps.")
     if enable or (enable is None and settings.enabled and (backend or model)):
         configure_learning(settings, enable=True, backend=backend, model=model or None, agent=APP_AGENT)
     elif enable is False and settings.enabled:
@@ -695,6 +731,9 @@ def learning_settings(query, body, match) -> dict[str, Any]:
         if model:
             settings.model, settings.model_chosen = model, True
         save_settings(settings)
+    for stage in ("quick", "filing"):
+        if any(before[key] != getattr(settings, key) for key in (f"api_{stage}_model", "api_limit_usd")):
+            availability.clear("openai-" + stage)
     changed = [name.replace("_", " ") for name in ("max_calls_per_run", "max_calls_per_day", "settle_minutes",
                                                    "maintenance_calls_per_day")
                if before[name] != getattr(settings, name)]
@@ -1594,6 +1633,7 @@ ROUTES: list[tuple[str, str, Any]] = [
     ("POST", r"/api/memories/(?P<id>[A-Za-z0-9_.:-]{1,64})/(?P<action>forget|restore|confirm|correct)", memory_action),
     ("GET", r"/api/learning", learning),
     ("POST", r"/api/learning/settings", learning_settings),
+    ("POST", r"/api/learning/helpers", learning_helpers),
     ("POST", r"/api/learning/run", learning_run),
     ("POST", r"/api/learning/waiting", learning_waiting),
     ("GET", r"/api/conversations", conversations_status),

@@ -37,6 +37,32 @@ const state = {
   profile: null,
 };
 
+// iPad can pan its visual viewport for the hardware shortcut bar. This page
+// scrolls normally, so compensate only the extra pan, never document scrolling.
+(function tabletBar() {
+  const viewport = window.visualViewport;
+  if (!viewport || !(/iPad/.test(navigator.userAgent) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1))) return;
+  const style = document.documentElement.style;
+  let applied = 0;
+  function sync() {
+    const field = document.activeElement;
+    const editing = field && (field.isContentEditable || field.matches('textarea, input:not([type=checkbox]):not([type=radio]):not([type=button])'));
+    const shrink = window.innerHeight - viewport.height;
+    const pan = editing && viewport.scale === 1 && shrink > 0 && shrink <= 120 ?
+      Math.max(0, Math.min(shrink, viewport.pageTop - window.scrollY)) : 0;
+    // Leave room for a field at the very bottom of the visible area.
+    const bottom = pan ? field.getBoundingClientRect().bottom - applied : 0;
+    applied = pan ? Math.min(pan, Math.max(0, viewport.height + pan - bottom)) : 0;
+    style.setProperty('--tablet-pan', pan + 'px');
+    style.setProperty('--tablet-content', applied + 'px');
+  }
+  const update = () => requestAnimationFrame(sync);
+  for (const event of ['scroll', 'resize']) viewport.addEventListener(event, update);
+  for (const event of ['focusin', 'focusout']) document.addEventListener(event, update);
+  update();
+})();
+
 /* ---------- The key, safely ---------- */
 
 function storageGet(name) {
@@ -2336,7 +2362,7 @@ VIEWS.learning = async (args, params, token) => {
   let last = '';
   const render = async () => {
     const data = await load(token, '/api/learning');
-    const signature = JSON.stringify([data.runs, data.running, data.waiting, data.calls_today, data.week, data.now, data.news, data.maintenance, data.routing]);
+    const signature = JSON.stringify([data.runs, data.running, data.waiting, data.calls_today, data.week, data.now, data.news, data.maintenance, data.routing, data.api_learning]);
     if (signature === last) { refreshTimes(); return; }
     const first = !last;
     last = signature;
@@ -2348,6 +2374,9 @@ VIEWS.learning = async (args, params, token) => {
       document.getElementById('learning-now').innerHTML = part(learningNow(data));
       document.getElementById('learning-limit').innerHTML = part(learningLimit(data));
       document.getElementById('learning-engines').innerHTML = part(learningEngines(data));
+      refreshHelpers(data.api_learning);
+      const intro = document.querySelector('.page-head p');
+      if (intro) intro.textContent = learningIntro(data);
       applyWidths(document.getElementById('learning-limit'));
       const news = document.getElementById('learning-news');
       const open = new Set([...news.querySelectorAll('details[open]')].map((element) => element.dataset.id));
@@ -2371,7 +2400,7 @@ const OWN_CHATS = { 'claude-cli': 'Claude Code chats', 'codex-cli': 'Codex chats
 function engineRole(engine) {
   const parts = [engine.learns === 'own' ? `learns your ${OWN_CHATS[engine.key] || 'chats'}`
     : engine.learns === 'all' ? 'learns every chat' : 'learns no chats now'];
-  if (engine.primary) parts.push('does the daily tidy-up');
+  if (engine.upkeep ?? engine.primary) parts.push('does the daily tidy-up');
   return parts.join(', and ');
 }
 
@@ -2393,15 +2422,17 @@ function engineCount(row, engine) {
 // The sign-ins learning uses: both engines' when chats go to their own agent's engine.
 function signIns(data) {
   const routing = data.routing || [];
-  const names = routing.filter((engine) => engine.found && (engine.primary || data.settings.route_by_source)).map((engine) => engine.name);
+  const names = routing.filter((engine) => engine.found && (engine.primary || data.settings.route_by_source || data.api_learning?.active)).map((engine) => engine.name);
   if (!names.length) return `${(data.engines[data.settings.backend] || { name: data.settings.backend }).name} sign-in`;
   return names.length > 1 ? `${names.join(' and ')} sign-ins` : `${names[0]} sign-in`;
 }
 
 function learningEngines(data) {
   const routing = data.routing || [];
+  const assisted = data.api_learning?.active;
   return html`
-    <div class="card-head"><h2>Who does the learning</h2><span class="sub">${data.settings.route_by_source
+    <div class="card-head"><h2>Who does the learning</h2><span class="sub">${assisted
+      ? 'Each chat waits for its original agent to do the final review' : data.settings.route_by_source
       ? 'Each chat is learned by the engine of the agent that did the work' : 'Every chat is learned by the main engine'}</span></div>
     <div class="table-wrap"><table class="table">
       <thead><tr><th scope="col">Engine</th><th scope="col">What it does</th><th scope="col">Model</th><th scope="col">Today</th><th scope="col">Last 7 days</th><th scope="col">State</th></tr></thead>
@@ -2413,8 +2444,9 @@ function learningEngines(data) {
         <td>${engineCount(engine.week, engine)}</td>
         <td>${engineChip(engine)}</td></tr>`)}</tbody>
     </table></div>
-    ${routing.map((engine) => waitingChats(engine, routing))}
-    <p class="faint small mt-6">When one engine is paused (a usage limit, say), its chats wait until it is back and nothing is lost. The other engine learns them only if you say so. The main engine is the one chosen in the settings below.</p>`;
+    ${assisted ? html`<p class="faint small mt-6">Quick learning uses ${data.settings.api_quick_model || 'the original agent'}. Catalog filing uses ${data.settings.api_filing_model || 'the agent'}. Final review waits if the original agent is paused.</p>`
+      : html`${routing.map((engine) => waitingChats(engine, routing))}
+        <p class="faint small mt-6">When one engine is paused (a usage limit, say), its chats wait until it is back and nothing is lost. The other engine learns them only if you say so. The main engine is the one chosen in the settings below.</p>`}`;
 }
 
 // A paused engine's chats wait for it. Only the user lets the other engine learn them, and only until it is back.
@@ -2431,9 +2463,14 @@ function waitingChats(engine, routing) {
     ${COMPUTER ? '' : html`<button class="btn small" type="button" data-waiting="${engine.key}" data-answer="catch_up">Catch up with ${other.name}</button>`}</p>`;
 }
 
+function learningIntro(data) {
+  const helpers = data.api_learning?.active ? ' and the OpenAI API for the steps you chose' : '';
+  return `When a chat with an agent ends (or you commit, or ask it to), KnowItAll2 reads it and keeps what will be useful later. It uses your own ${signIns(data)}${helpers}.`;
+}
+
 function learningPage(data) {
   return html`<div class="page">
-    ${pageHead('Learning', `When a chat with an agent ends (or you commit, or ask it to), KnowItAll2 reads it and keeps what will be useful later. It uses your own ${signIns(data)}, within a daily limit you set.`)}
+    ${pageHead('Learning', learningIntro(data))}
     <div class="two even">
       <section class="card" id="learning-now">${learningNow(data)}</section>
       <section class="card" id="learning-limit">${learningLimit(data)}</section>
@@ -2460,6 +2497,7 @@ function learningPage(data) {
       <div class="btn-row mt-8"><a class="btn" href="#/conversations">Open conversation history</a></div>
     </section>
     <section class="card">${learningSettings(data)}</section>
+    ${apiLearningSettings(data.api_learning)}
   </div>`;
 }
 
@@ -2649,7 +2687,10 @@ function learningLimit(data) {
       ${progress.source_pending ? html`<dt>Memories awaiting a source check</dt><dd>${number(progress.source_pending)}</dd>` : ''}
       ${progress.history_holds ? html`<dt>History repairs in progress</dt><dd>${number(progress.history_holds)}</dd>` : ''}
       ${tidyUpLine(data.maintenance)}
-      <dt>What is sent</dt><dd>A cleaned-up excerpt of each chat (passwords and keys removed), to your own ${signIns(data).replace(/ sign-ins?$/, '')} account only</dd>
+      <dt>What is sent</dt><dd>${data.api_learning?.active
+        ? 'The original agent reviews the chat. ' + (settings.api_quick_model ? 'The API reads cleaned-up excerpts for quick learning. ' : '')
+          + (settings.api_filing_model ? 'The API receives memories and system names for filing.' : '')
+        : `A cleaned-up excerpt of each chat (passwords and keys removed), to your own ${signIns(data).replace(/ sign-ins?$/, '')} account only`}</dd>
     </dl>
     ${tidyUpNotice(data.maintenance)}`;
 }
@@ -2916,6 +2957,136 @@ function shortFolder(folder) {
   return parts.length > 2 ? `…${folder.includes('\\') ? '\\' : '/'}${parts.slice(-2).join(folder.includes('\\') ? '\\' : '/')}` : folder;
 }
 
+function apiMeter(info) {
+  const sources = { environment: 'Environment variable', file: 'Mounted key file', windows: 'Windows user', none: 'No key' };
+  const key = info.key_available ? 'Key detected' : info.key_source === 'none' ? 'Connect a key to use OpenAI' : 'Key unavailable. Reconnect';
+  const usd = (amount) => amount.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 6 });
+  const usage = info.used_usd === null ? 'Usage unavailable' :
+    `Estimated usage this month is ${usd(info.used_usd)}, leaving ${usd(info.remaining_usd)}. ` +
+    (info.used_usd ? `That includes ${usd(info.developer_usd)} billed to the API account, ${usd(info.unknown_usd)} with an unknown payer and ${usd(info.reserved_usd)} reserved. ` : '') +
+    `Complimentary usage (${usd(info.complimentary_usd)}) is excluded. Resets ${info.resets_at.slice(0, 10)} at 00:00 UTC`;
+  const running = info.active ? 'Helpers enabled' : info.preferences.enabled ? 'Waiting for learning to be turned on' : 'Helpers off';
+  return `${running}. ${sources[info.key_source]}. ${key}. ${usage}.`;
+}
+
+function helperUsage(info) {
+  const stageName = (stage) => stage === 'quick' ? 'Quick learning' : 'Catalog filing';
+  const pauses = Object.entries(info.pauses).map(([stage, pause]) =>
+    html`<p>${stageName(stage)} paused until ${new Date(pause.until).toLocaleString()} (${pause.category}).</p>`);
+  const rows = info.recent.map((row) => {
+    const agent = { 'codex-cli': 'Codex', 'claude-cli': 'Claude Code', unknown: 'agent' }[row.agent];
+    if (row.fallbacks) return html`<p>${stageName(row.stage)} · ${number(row.fallbacks)} fallback attempts with ${agent}, ${number(row.fallback_failed)} failed or unconfirmed.</p>`;
+    const estimate = row.estimated_native_tokens === null ? 'Too few comparable native receipts to estimate tokens.'
+      : `About ${number(row.estimated_native_tokens)} native tokens, based on the median of ${row.baseline.samples} calls as of ${row.baseline.date}.`;
+    return html`<p><strong>${stageName(row.stage)} · ${row.model} ${row.effort}</strong><br>
+      ${number(row.tokens)} API tokens · $${(row.gross_usd || 0).toFixed(5)} estimated gross.
+      Calls by payer — ${number(row.openai)} complimentary, ${number(row.developer)} developer, ${number(row.unknown)} unknown.<br>
+      ${number(row.failed)} failed (including ${number(row.incomplete)} incomplete), ${number(row.unconfirmed)} unconfirmed, ${number(row.paused)} deferred.<br>
+      Estimated ${agent} calls avoided — ${number(row.avoided_calls)}. ${estimate}</p>`;
+  });
+  return html`${pauses}${rows.length ? rows : 'No helper activity recorded in the last seven days.'}`;
+}
+
+function refreshHelpers(info) {
+  const meter = document.getElementById('learning-api-meter');
+  if (!meter || !info?.preferences) return;
+  meter.textContent = apiMeter(info);
+  document.getElementById('helper-usage').innerHTML = part(helperUsage(info));
+  document.getElementById('helper-remove').hidden = !info.saved_key;
+  document.getElementById('helper-connect').textContent = info.saved_key ? 'Replace key' : 'Save key';
+}
+
+function apiLearningSettings(info) {
+  if (COMPUTER || SERVER || !info) return '';
+  if (!info.preferences) return html`<p class="muted">${info.error}</p>`;
+  const c = info.preferences;
+  const option = (value, selected) =>
+    html`<option value="${value}" ${value === selected ? raw('selected') : ''}>${value || 'Use the agent'}</option>`;
+  const stage = (key, title) => html`
+    <label for="learning-${key}">${title}</label>
+    <div class="helper-route">
+      <select class="input" id="learning-${key}">${['', ...info.models].map((m) => option(m, c[key + '_model']))}</select>
+      <select class="input" id="learning-${key}-effort" aria-label="${title} reasoning effort">${info.efforts.map((e) => option(e, c[key + '_effort']))}</select>
+    </div>`;
+  return html`<section class="card" id="helper-card">
+    <h2 class="card-title">AI helpers</h2>
+    <p class="muted">These settings apply to this client. When helpers are on, each chat waits for its original agent for final review.</p>
+    <div class="form-grid mt-12">
+      <label for="helper-enabled">Use API helpers</label>
+      <span class="switch"><input type="checkbox" role="switch" id="helper-enabled" ${c.enabled ? raw('checked') : ''}><span id="helper-label" aria-hidden="true"></span></span>
+      ${stage('quick', 'Quick learning')}
+      ${stage('filing', 'Catalog filing')}
+      <label for="learning-api-limit">Monthly API limit (USD)</label>
+      <input class="input" id="learning-api-limit" type="number" min="0" max="${info.max_usd}" value="${c.limit_usd}" aria-describedby="learning-api-help">
+      <span></span><div class="faint small" id="learning-api-help">Choose $1 to $${info.max_usd} to enable helpers. Both steps share this monthly limit on this client. Each call needs room for its estimated maximum cost.</div>
+      <label for="learning-fallback">If the API can’t start</label>
+      <select class="input" id="learning-fallback"><option value="wait">Wait</option>
+        <option value="agent" ${c.fallback ? raw('selected') : ''}>Use the agent instead</option></select>
+    </div>
+    <div class="btn-row mt-12"><button class="btn primary" type="button" id="helper-save">Save helpers</button></div>
+    <p class="muted mt-12" id="learning-api-meter">${apiMeter(info)}</p>
+    <div class="form-grid mt-12" ${info.can_save ? '' : raw('hidden')}>
+      <label for="helper-key">OpenAI API key</label>
+      <input type="password" class="input" id="helper-key" autocomplete="off" maxlength="4096" placeholder="Save for this Windows user">
+    </div>
+    <div class="btn-row mt-12">
+      <button class="btn" type="button" id="helper-connect" ${info.can_save ? '' : raw('hidden')}>${info.saved_key ? 'Replace key' : 'Save key'}</button>
+      <button class="btn" type="button" id="helper-test">Test connection</button>
+      <button class="btn" type="button" id="helper-remove" ${info.saved_key ? '' : raw('hidden')}>Remove saved key</button>
+    </div>
+    <p class="muted small" id="helper-message" role="status"></p>
+    ${details(html`<div id="helper-usage" class="muted small">${helperUsage(info)}</div>`, { show: 'Helper usage over seven days' })}
+  </section>`;
+}
+
+function bindHelpers(info) {
+  const card = document.getElementById('helper-card');
+  if (!card) return;
+  const get = (id) => card.querySelector('#' + id);
+  const enabled = get('helper-enabled');
+  const key = get('helper-key');
+  const message = get('helper-message');
+  function update() {
+    get('helper-label').textContent = enabled.checked ? 'On' : 'Off';
+    for (const stage of ['quick', 'filing']) {
+      get('learning-' + stage + '-effort').disabled = !get('learning-' + stage).value;
+    }
+  }
+  update();
+  card.addEventListener('change', update);
+  const models = () => ['quick', 'filing'].map((stage) => get('learning-' + stage).value);
+  async function act(action, values, success) {
+    const buttons = card.querySelectorAll('button');
+    buttons.forEach((b) => { b.disabled = true; });
+    message.textContent = action === 'test' ? 'Testing…' : '';
+    try {
+      const result = await api('/api/learning/helpers', { method: 'POST', body: { action, values, expected: action === 'configure' ? info.preferences : undefined } });
+      if (!card.isConnected) return;
+      if (action === 'connect' || action === 'remove') key.value = '';
+      if (action === 'configure') info.preferences = result.preferences;
+      refreshHelpers(result);
+      message.textContent = result.message || success;
+    } catch (error) {
+      message.textContent = error.message;
+    } finally {
+      buttons.forEach((b) => { b.disabled = false; });
+    }
+  }
+  get('helper-save').onclick = () => {
+    const [quick_model, filing_model] = models();
+    const choices = { enabled: enabled.checked, quick_model, filing_model,
+      quick_effort: get('learning-quick-effort').value, filing_effort: get('learning-filing-effort').value,
+      limit_usd: get('learning-api-limit').valueAsNumber, fallback: get('learning-fallback').value === 'agent' };
+    act('configure', choices, 'Helper settings saved.');
+  };
+  get('helper-connect').onclick = () => act('connect', { key: key.value.trim() }, 'Key saved for this Windows user.');
+  get('helper-remove').onclick = () => act('remove', {}, 'Saved Windows key removed.');
+  get('helper-test').onclick = () => {
+    if (key.value) message.textContent = 'Save the key first to test it.';
+    else act('test', { models: models().filter(Boolean) });
+  };
+}
+
 function learningSettings(data) {
   const s = data.settings;
   const engineOption = (key) => {
@@ -2929,7 +3100,9 @@ function learningSettings(data) {
       <span class="switch"><input type="checkbox" role="switch" id="learning-enabled" ${s.enabled ? raw('checked') : ''}><span id="learning-enabled-label" aria-hidden="true">${s.enabled ? 'On' : 'Off'}</span></span>
       <label for="learning-backend">Main engine</label>
       <select class="input" id="learning-backend">${engineOption('claude-cli')}${engineOption('codex-cli')}</select>
-      <span></span><span class="faint small">It does the daily tidy-up${s.route_by_source ? '. Each chat is still learned by its own agent’s engine.' : ', and learns every chat.'}</span>
+      <span></span><span class="faint small">${s.route_by_source || data.api_learning?.active
+        ? 'Tidy-up follows your recent chats. After 90 quiet minutes it uses the main engine.'
+        : 'The main engine does the daily tidy-up.'}</span>
     </div>
     ${details(html`
       <div class="form-grid">
@@ -2946,11 +3119,12 @@ function learningSettings(data) {
         <input class="input" id="learning-tidy" type="number" min="0" max="100" value="${s.maintenance_calls_per_day}" aria-describedby="learning-tidy-help">
         <span></span><span class="faint small" id="learning-tidy-help">Tidy-up merges duplicate memories and retires outdated ones, with calls of its own apart from the limit above. 0 turns it off on this computer.</span>
       </div>`, { show: 'Advanced settings' })}
-    <p class="notice info mt-12" id="learning-consent" ${s.enabled ? raw('hidden') : ''}>Turning learning on is your OK for KnowItAll2 to send cleaned-up excerpts of your finished chats to your own Claude Code or Codex account. Nothing is sent anywhere else.</p>
+    <p class="notice info mt-12" id="learning-consent" hidden>Turning learning on lets KnowItAll2 use the engines and models you selected.</p>
     <div class="btn-row mt-12"><button type="button" class="btn primary" id="learning-save">Save</button></div>`;
 }
 
 function bindLearningSettings(data) {
+  bindHelpers(data.api_learning);
   const enabled = document.getElementById('learning-enabled');
   const backend = document.getElementById('learning-backend');
   const model = document.getElementById('learning-model');

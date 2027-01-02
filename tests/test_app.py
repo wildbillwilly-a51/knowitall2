@@ -696,6 +696,52 @@ class MemoryScreenTests(AppTestCase):
 
 
 class LearningScreenTests(AppTestCase):
+    def test_helper_switch_preserves_preferences_and_rejects_stale_saves(self):
+        path = "/api/learning/helpers"
+        original = self.request("GET", "/api/learning")[1]["api_learning"]["preferences"]
+        body = {"action": "configure", "values": {"enabled": True, "limit_usd": 3, "filing_model": ""},
+                "expected": original}
+        code, result, _ = self.request("POST", path, body=body)
+        self.assertEqual(200, code)
+        self.assertFalse(result["active"])  # still needs learning consent
+        self.assertEqual(400, self.request("POST", path, body=body)[0])
+        self.assertEqual(400, self.request("POST", "/api/learning/settings",
+                                           body={"api_limit_usd": 9})[0])
+        with mock.patch.dict(os.environ, {"KNOWITALL2_OPENAI_API_KEY": "synthetic"}), \
+                mock.patch("knowitall2.learning.api_engine._post", return_value={"input_tokens": 3}) as post:
+            os.environ.pop("KNOWITALL2_OPENAI_API_KEY_FILE", None)
+            self.assertEqual(200, self.request("POST", path, body={"action": "test"})[0])
+            self.assertEqual("/input_tokens", post.call_args.args[0])
+        self.assertEqual(200, self.request("POST", path, body={
+            "action": "configure", "values": {"enabled": False}})[0])
+        data = self.request("GET", "/api/learning")[1]
+        self.assertEqual("", data["settings"]["api_quick_model"])
+        self.assertEqual("gpt-5.6-luna", data["api_learning"]["preferences"]["quick_model"])
+
+
+    def test_api_routes_are_optional_independent_and_validated(self):
+        path = "/api/learning/settings"
+        view = self.request("GET", "/api/learning")[1]
+        self.assertFalse(view["api_learning"]["active"])
+        self.assertEqual("", view["settings"]["api_quick_model"])
+        self.assertEqual("", view["settings"]["api_filing_model"])
+        for bad in ({"api_quick_model": "gpt-6-luna"}, {"api_limit_usd": True}, {"api_limit_usd": 101},
+                    {"api_limit_usd": 1.5}, {"api_filing_model": []}, {"api_fallback": "false"},
+                    {"api_quick_model": "anything", "api_limit_usd": 5}):
+            with self.subTest(body=bad):
+                self.assertEqual(400, self.request("POST", path, body=bad)[0])
+        choices = {"api_quick_model": "gpt-6-luna", "api_filing_model": "gpt-5.6-luna",
+                   "api_limit_usd": 3, "api_fallback": True}
+        with mock.patch.dict(os.environ, {"KNOWITALL2_OPENAI_API_KEY": "hidden-placeholder"}):
+            self.assertEqual(200, self.request("POST", path, body=choices)[0])
+            view = self.request("GET", "/api/learning")[1]
+            self.assertTrue(view["api_learning"]["key_available"])
+            self.assertNotIn("hidden-placeholder", str(view))
+            self.assertEqual(choices, {key: view["settings"][key] for key in choices})
+        self.assertEqual(200, self.request("POST", path, body={"api_quick_model": ""})[0])
+        saved = self.request("GET", "/api/learning")[1]["settings"]
+        self.assertEqual(("", "gpt-5.6-luna"), (saved["api_quick_model"], saved["api_filing_model"]))
+
     def test_learning_keeps_failed_final_review_visible_after_quick_success(self) -> None:
         from knowitall2.learning.state import LearnerState
         from knowitall2.learning.provenance import hold

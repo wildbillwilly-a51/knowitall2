@@ -201,9 +201,9 @@ def _maintenance_check() -> Check:
         return Check(name, True, "nothing to tidy up yet")
     from .learning import cover
 
-    if out := cover.main_engine_out(settings):
-        detail = f"waits for {out['name']}, the main engine, out since {out['since']:%Y-%m-%d %H:%M} UTC"
-        return Check(name, False, detail, cover.main_engine_help(out)) if out["late"] else Check(name, True, detail)
+    if out := cover.upkeep_out(settings):
+        detail = f"waits for {out['name']}, out since {out['since']:%Y-%m-%d %H:%M} UTC"
+        return Check(name, False, detail, cover.upkeep_help(out)) if out["late"] else Check(name, True, detail)
     try:
         found = inspect_maintenance(path)
     except StoreError as exc:

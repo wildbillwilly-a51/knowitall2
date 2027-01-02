@@ -92,6 +92,7 @@ UNDECIDED = "final_undecided"
 # says it again is what makes it a lasting preference (the user, 2026-10-11: a single statement in a chat must
 # not become a permanent rule).
 _STANDING_RULE = re.compile(
+    r"\bthis is a standing rule(?=[.!]?(?:\s|$))|"
     r"\b(?:make|add|save|keep)\s+(?:it|that|this|these|those|them)\s+(?:as\s+)?"
     r"(?:a|one\s+of\s+my|my)\s+(?:standing\s+|permanent\s+)?rules?\b(?![\s-]+of[\s-]+thumb\b)",
     re.IGNORECASE,
@@ -163,10 +164,13 @@ def makes_a_rule(words: str | None, text: str) -> bool:
     rule: "make that a rule", or "from now on" and an instruction, said of what ``text`` says. Anything else the
     user says about how to work is a preference (the user, 2026-10-13)."""
 
-    said = " ".join(str(words or "").split())
+    said = str(words or "").strip()
     if not said or not _made_a_rule(said, [said]):
         return False
     instruction = _rule_instruction(said)
+    block = _verbatim_rule(text, instruction, [said])
+    if not block or (_RULE_CONDITION.search(block) and not same_statement_text(text, block)):
+        return False
     # The text says the instruction the user made a rule, all of it and nothing more: not another sentence of the
     # same message, and not the rule without its limits ("push to main" from "push to main only after review").
     # And the same words that turn it around ("never", "not", "instead") and the same numbers (C-M2).
@@ -176,8 +180,7 @@ def makes_a_rule(words: str | None, text: str) -> bool:
 
 
 _RULE_MARKS = re.compile(r"\b(?:from\s+now\s+on|going\s+forward)\b[\s,;:-]*|"
-                         r"\b(?:make|add|save|keep)\s+(?:it|that|this|these|those|them)\s+(?:as\s+)?"
-                         r"(?:a|one\s+of\s+my|my)\s+(?:standing\s+|permanent\s+)?rules?\b", re.IGNORECASE)
+                         + _STANDING_RULE.pattern, re.IGNORECASE)
 
 
 def _rule_instruction(said: str) -> str:
@@ -201,6 +204,8 @@ def _says_make_it_a_rule(text: str, span: tuple[int, int], excluded: list[tuple[
     if _asks(text, start, end):
         return False
     for match in _STANDING_RULE.finditer(text, start, end):
+        if match.group().lower().startswith("this is") and text[start:end].strip(" .!").lower() != match.group().lower():
+            continue
         if _inside(match.start(), excluded):
             continue
         window = max(start, match.start() - _NEGATION_WINDOW)
@@ -232,6 +237,10 @@ def _not_typed(text: str) -> list[tuple[int, int]]:
     everything after a paragraph that asks about what follows (ending in ":" or "?"), which is pasted."""
 
     spans = [match.span() for match in _NOT_TYPED.finditer(text)]
+    spans.extend(m.span() for m in re.finditer(r"(?<!\w)['‘][^'\n’]+['’](?!\w)", text))
+    pasted = re.search(r"(?im)^(?:[^\n]*(?:says|wrote|pasted|example|quote|transcript|manual|document)):\s*\n", text)
+    if pasted:
+        spans.append((pasted.end(), len(text)))
     start = 0
     for match in _PARAGRAPH_BREAK.finditer(text):
         if text[start:match.start()].rstrip().endswith((":", "?")):
@@ -298,6 +307,7 @@ class LearnReport:
     not_recorded: int = 0  # chats the user asked not to record, or deleted from this computer's history
     # Model calls by the engine that made them, and engines found unusable during the run (routing, plan step 2).
     engines: Counter = field(default_factory=Counter)
+    filing_engines: Counter = field(default_factory=Counter)
     engine_blocks: dict[str, str] = field(default_factory=dict)
     # Chats that wait for their own agent's engine, by engine: the names of their logs (``cover``).
     waiting: dict[str, set[str]] = field(default_factory=dict)
@@ -693,6 +703,12 @@ def learn(
                 _finish(entry, session.session_id, end, moment, settled=True, complete=end >= status.st_size,
                         event_index=dossiers[-1].end_event_index if dossiers else 0)
                 continue
+            # Only the quick pass can use the API. Keep the original route
+            # for attached filing and all final/recovery work.
+            native = engine
+            if settings.api_active and settings.api_quick_model:
+                from .api_engine import ApiEngine
+                engine = ApiEngine(settings, "quick", native)
             budget = remaining()
             progress: dict[str, int] | None = None
             completed = True
@@ -712,11 +728,12 @@ def learn(
                         with ledger.context(**work_context):
                             candidates = engine.extract(dossier)
                     finally:
-                        report.usage.update(getattr(engine, "last_usage", None) or {})
+                        report.usage.update(ledger.report_usage(engine))
                     attempt = getattr(engine, "last_attempt", None)
                     budget -= 1
                     report.calls += 1
                     report.engines[getattr(engine, "name", "engine")] += 1
+                    report.filing_engines[getattr(native, "name", "engine")] += 1
                     state.record_call(at=datetime.now(timezone.utc), session=session.session_id, outcome="ok",
                                       origin=origin, attempt=attempt)
                     published: Counter = Counter()
@@ -748,6 +765,10 @@ def learn(
                     entry.update(progress)
                 if exc.blocking:
                     # The backend itself is unusable: keep progress, blame no session, stop the run.
+                    if getattr(engine, "name", None) == "openai-quick" and chargeable(exc):
+                        report.calls += 1
+                        state.record_call(at=datetime.now(timezone.utc), session=session.session_id, outcome="failed",
+                                          origin=origin, attempt=engine.last_attempt)
                     _pending_review(entry, phase, int(entry.get("offset", start)), int(entry.get("event_index", 0)),
                                     end, dossiers[-1].end_event_index, session.session_id, moment, exc)
                     if _engine_blocked(engines, engine, exc, report, log):
@@ -823,6 +844,10 @@ def _rest_waits(engines: Any, report: LearnReport, state: LearnerState, rest: li
 def _engine_blocked(engines: Any, engine: Any, error: ExtractionError, report: LearnReport, log: Path) -> bool:
     """Whether the run goes on without ``engine``, now unusable: True while another engine can still learn."""
 
+    if getattr(engine, "name", "") == "openai-quick":
+        # This request waits. The native reviewers remain available to other requests.
+        report.engine_blocks[engine.name] = str(error)[:300]
+        return False
     if engines is None or error.category == "budget":
         # The calls of every engine are counted in the same place: another engine cannot be counted either.
         return False
@@ -1039,7 +1064,8 @@ def _save_candidate(memory: Memory, candidate: dict[str, Any], dossier: Dossier,
             # An agent's paraphrase of a preference is not the user saying it again (review 2026-10-24, F-05).
             return "already known", [known.id]
         older = known   # nearly the same words, with another number or a "not": the user changed it
-    if older is None and checked["relation"] == "repeats" and not _named_a_preference(memory, checked, dossier):
+    if (older is None and checked["relation"] == "repeats" and checked["kind"] != "rule"
+            and not _named_a_preference(memory, checked, dossier)):
         return "already known", []   # it repeats something that is not one of the user's preferences
     if older is None:
         older = _changed_memory(memory, checked, dossier)
@@ -1063,15 +1089,20 @@ def _save_candidate(memory: Memory, candidate: dict[str, Any], dossier: Dossier,
             older = None
             checked["text"] = " ".join(str(candidate.get("own_text") or checked["text"]).split())
         # Otherwise it changes what a better-supported memory, or the user's own words, say: kept, and asked.
+    conflict = None
     if merge and older is not None and not in_users_words(older):
         from .maintenance import keeps_everything
 
         if not keeps_everything([older.text], checked["text"]):
             # Evidence enough to take the known memory's place, but the merged text drops something it says: a
             # replacement may reword, never lose. Both stand, the candidate in its own words (review 2026-10-24,
-            # F-07).
-            older = None
+            # F-07). When the two disagree on a value, retain the
+            # relationship as well, even if the quick pass saved it already.
             checked["text"] = " ".join(str(candidate.get("own_text") or checked["text"]).split())
+            if (_different_value(older.text, checked["text"]) and _about_the_same(older, checked)
+                    and older.scope == checked["scope"]):
+                conflict = older
+            older = None
     earlier = older is not None and _said_before(memory, checked, older)
     if earlier and VERIFICATION_STRENGTH[older.verification] >= VERIFICATION_STRENGTH[verification]:
         return "already known", [older.id]   # older words: what is known now was said since, and newer words win
@@ -1111,9 +1142,10 @@ def _save_candidate(memory: Memory, candidate: dict[str, Any], dossier: Dossier,
     except MemoryInputError:
         return "rejected (not accepted by memory)", []
     ids = [result.record.id] + ([replaces] if replaces else [])
-    if result.status == "already_known" and dropping is None:
+    older = older or conflict
+    if result.status == "already_known" and dropping is None and older is None:
         return ("updated" if result.replaced else "already known"), ids
-    if older is not None:
+    if older is not None and older.id != result.record.id:
         review.ask_conflict(memory, older, result.record)
         return "saved with a question", ids + [older.id]
     return ("updated" if replaces else "saved"), ids
@@ -1136,7 +1168,7 @@ def _save_provisional(memory: Memory, checked: dict[str, Any], dossier: Dossier)
     questions, or counts against a known memory, nor marks one provisional: the final pass decides all that,
     knowing how the chat ended (candidate review, C-H1 and C-H2)."""
 
-    if checked["relation"] == "repeats" and PREFERENCE_TAG not in checked["tags"]:
+    if checked["relation"] == "repeats" and checked["kind"] != "rule" and PREFERENCE_TAG not in checked["tags"]:
         return "already known", []
     if PREFERENCE_TAG in checked["tags"] and checked["source"] == "user":
         # The user's own words, said again in another chat, word for word or nearly: counted on the user's own
@@ -1315,6 +1347,12 @@ def _changed_memory(memory: Memory, checked: dict[str, Any], dossier: Dossier) -
     if checked["relation"] not in ("updates", "contradicts") or checked["known_id"] not in dossier.known_ids:
         return None
     record = memory.store.get(checked["known_id"])
+    if record and record.scope == "project":
+        if not dossier.project or record.project_id != dossier.project.id:
+            return None
+        # A proposed change to a project decision stays in that project,
+        # including a weaker contradiction awaiting a user answer.
+        checked["scope"] = "project"
     if record is None or record.status != "active" or not _about_the_same(record, checked):
         return None  # an unrelated memory is never replaced or questioned: the candidate is new
     return record
@@ -1378,6 +1416,19 @@ def _moment(value: object) -> datetime | None:
 
 
 
+def _different_value(before: str, after: str) -> bool:
+    """A changed value under the same label, not simply a missing detail."""
+    def fields(text):
+        return set(re.findall(r"\b([a-z][\w-]+) (?:is |to |of )?(v?\d+(?:\.\d+)*)\b", text.lower()))
+    old, new = fields(before), fields(after)
+    return bool({key for key, _ in old - new} & {key for key, _ in new - old})
+
+
+def _missing_constraint(source: str, proposed: str) -> bool:
+    markers = r"\b(?:only|never|must|not|unless|except|exempt|required)\b"
+    return bool(set(re.findall(markers, source.lower())) - set(re.findall(markers, proposed.lower())))
+
+
 def validate(candidate: dict[str, Any], dossier: Dossier) -> tuple[dict[str, Any] | None, str | None]:
     """Deterministic checks the model cannot talk its way past."""
 
@@ -1416,11 +1467,32 @@ def validate(candidate: dict[str, Any], dossier: Dossier) -> tuple[dict[str, Any
         # makes a memory observed or the user's own words, or makes a rule; the
         # user's words must also say what the memory says.
         return None, "quote too short" if too_short(evidence) else "evidence not in the session"
+    user_sources = [said for said in dossier.user_texts if _quoted_in(evidence, [said])
+                    and not dossier.from_documents]
+    if (re.search(r"(?:--dry-run\b|\b(?:plan|preview) only\b)", evidence, re.I)
+            and re.search(r"\b(?:applied|upgraded|deleted|deployed|pruned|migrated|installed)\b", text, re.I)
+            and not re.search(r"\b(?:not|never|no|nothing|without|would|simulated)\b", text, re.I)):
+        return None, "dry run does not establish a change"
+    if (not user_sources and
+            re.search(r"\b(?:owner|user)\s+(?:authori[sz]es|allows|permits|approved|granted permission)\b",
+                      text, re.I)):
+        return None, "unsupported permission"
+    if (kind in ("procedure", "decision") and not dossier.from_documents
+            and _missing_constraint(evidence, text) and not candidate.get("own_text")):
+        # Preserve a complete instruction with its exception. A partial quote
+        # or a composite with additional claims must not acquire authority.
+        for said in dossier.user_texts:
+            if (same_statement_text(said, evidence) and not _not_typed(said)
+                    and _says_what_was_quoted(text, said, share=USER_STATEMENT_SHARE)
+                    and not _added_words(text, [said]) and len(said) <= MAX_TEXT_CHARACTERS
+                    and not contains_secret(said) and not _WORK_STATE.search(said)):
+                text = " ".join(said.split())
+                break
     source = "inferred"
     tags: list[str] = []
     if kind in ("rule", "preference"):
-        quoted = _quoted_in(evidence, dossier.user_texts)
-        actual = _complete_user_quote(evidence, dossier.user_texts) if quoted else None
+        quoted = bool(user_sources)
+        actual = _complete_user_quote(evidence, user_sources) if quoted else None
         if (actual is not None and _says_what_was_quoted(actual, text, share=USER_STATEMENT_SHARE)
                 and not any(_matters(token) and token.strip(".,;:!?()[]{}\"'`") not in
                             {part.strip(".,;:!?()[]{}\"'`") for part in actual.split()}
@@ -1433,9 +1505,12 @@ def validate(candidate: dict[str, Any], dossier: Dossier) -> tuple[dict[str, Any
                 if work.casefold() not in {subject.casefold() for subject in subjects}:
                     subjects.append(work)
             text = actual
-        in_their_words = quoted and _authorized_statement(text, dossier.user_texts)
-        if kind == "rule" and in_their_words and _made_a_rule(evidence, dossier.user_texts):
-            source = "user"   # the user plainly made it a rule
+        in_their_words = quoted and _authorized_statement(text, user_sources)
+        rule = _verbatim_rule(text, evidence, user_sources) if kind == "rule" and quoted else None
+        if rule:
+            text, source = rule, "user"
+            if dossier.project and re.search(r"\bthis (?:project|repo|repository|codebase|workspace)\b", rule, re.I):
+                scope = "project"
         elif quoted or _nearly_quoted_in(evidence, dossier.user_texts):
             # How the user wants things done, said once: a preference, never a rule and never a question. It
             # stays with the project it was said in, not every project (the user, 2026-12-15: "no, I dont want
@@ -1450,7 +1525,7 @@ def validate(candidate: dict[str, Any], dossier: Dossier) -> tuple[dict[str, Any
                 scope = "project"
         if work_state and source != "user":
             return None, "work state"
-    elif _quoted_in(evidence, dossier.user_texts) and _authorized_statement(text, dossier.user_texts):
+    elif user_sources and _authorized_statement(text, user_sources):
         source = "user"   # the user's own words stay theirs, whatever a command printed (candidate review, C-H3)
     elif _observed(text, evidence, dossier):
         source = "observed"
@@ -1621,6 +1696,67 @@ def _says_what_was_quoted(text: str, quote: str, *, share: float = USER_WORDS_SH
     return found / len(words) >= share
 
 
+_RULE_CONDITION = re.compile(
+    r"(?:^|[.!]\s+)(?:except|unless|only (?:if|when|after|before|for|in|on)|but only|this applies only|"
+    r"only [^.!?]*\b(?:exempt|may skip|can skip))\b", re.I)
+_ONE_OFF = re.compile(
+    r"\b(?:this time only|just this once|only this time|only for this (?:one|task|session|run|demo|test)|"
+    r"for this (?:one|task|session|run|demo|test) only|for (?:today|now) only)\b", re.I)
+
+
+def _verbatim_rule(text: str, evidence: str, sources: list[str]) -> str | None:
+    """Resolve formatting and reported speech to one explicit instruction.
+
+    Match in the original message with quotation boundaries intact. Both
+    passes use the same span even if one quotes only the first sentence.
+    """
+    if _ELISION.search(evidence):
+        return None
+    wrapper = re.fullmatch(r"([^;!?]{0,120}[:,]\s*)?[\"“‘'](.+)[\"”’']", text)
+    if wrapper and not _RULE_NEGATED.search(wrapper[1] or ""):
+        text = wrapper[2].strip()
+    for said in sources:
+        if not _made_a_rule(evidence, [said]) or _ONE_OFF.search(said):
+            continue
+        if re.search(r"\b(?:do not|don't|don’t|never) (?:make|save|keep) (?:it|that|this) (?:a |as a )?"
+                     r"(?:standing )?rule\b|\b(?:not|isn't|isn’t) a (?:standing )?rule\b", said, re.I):
+            continue
+        spans = _sentence_spans(said)
+        excluded = _not_typed(said)
+        for i, (start, end) in enumerate(spans):
+            sentence = said[start:end].strip()
+            if _inside(start, excluded) or _asks(said, start, end):
+                continue
+            for left, right in spans[i + 1:]:
+                if _inside(left, excluded) or _asks(said, left, right):
+                    break
+                marker = (_RULE_MARKS.fullmatch(said[left:right].strip(" .!")) and
+                          _says_make_it_a_rule(said, (left, right), excluded))
+                if not marker and not _RULE_CONDITION.match(said[left:right]):
+                    break
+                end = right
+            block = " ".join(said[start:end].split())
+            if not _made_a_rule(evidence, [block]) or len(block) > MAX_TEXT_CHARACTERS or contains_secret(block):
+                continue
+            instruction = _rule_instruction(block)
+            if not instruction or not any(_in_the_users_words(evidence, part)
+                                          for part in (block, sentence, instruction)):
+                continue
+            # Accept "ask the user" or a subject moved to "For X, ...".
+            # Never store any of the model's paraphrase as a rule.
+            proposed = re.sub(r"\bask the user\b", "ask me", text, flags=re.I)
+            context = _CONTEXT_CLAUSE.match(proposed)
+            target = instruction
+            if context and context[1] in instruction:
+                proposed = proposed[context.end():]
+                if context[1] not in proposed:
+                    target = instruction.replace(context[1] + " ", "", 1)
+            if (same_statement_text(text, block) or same_statement_text(text, sentence)
+                    or _in_the_users_words(proposed, target)):
+                return block
+    return None
+
+
 def _complete_user_quote(evidence: str, sources: list[str]) -> str | None:
     if _ELISION.search(evidence):
         return None
@@ -1635,8 +1771,16 @@ def _complete_user_quote(evidence: str, sources: list[str]) -> str | None:
 
 
 def _authorized_statement(text: str, sources: list[str]) -> bool:
-    return complete_statement_in(text, sources) or any(
-        same_statement_text(text, _rule_instruction(said)) for said in sources if _made_a_rule(said, [said]))
+    for source in sources:
+        if not complete_statement_in(text, [source]):
+            continue
+        excluded = _not_typed(source)
+        if not excluded:
+            return True
+        if any(not _inside(start, excluded) and same_statement_text(text, source[start:end])
+               for start, end in _sentence_spans(source)):
+            return True
+    return False
 
 
 def _in_the_users_words(text: str, quote: str) -> bool:

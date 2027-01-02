@@ -2387,6 +2387,15 @@ class Store:
             (status, scrub(result), now, task_id),
         )
 
+    def conflicting_ids(self, shown: list[str]) -> list[str]:
+        """Only identify conflicts for records visible in this answer."""
+        if not shown:
+            return []
+        rows = self._connection.execute(
+            "SELECT record_ids FROM questions WHERE status = 'open' AND kind = 'conflict'")
+        held = {key for row in rows for key in json.loads(row[0])}
+        return [key for key in shown if key in held]
+
     def open_question_record_ids(self, *, except_id: str | None = None) -> set[str]:
         """The memories an open question is about, which maintenance and corrections leave alone. An unresolved
         disagreement holds its memories too: a merge or a partial correction would replace one with a copy that

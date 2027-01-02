@@ -26,6 +26,7 @@ nothing about a memory's own text changes.
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -40,6 +41,7 @@ from .state import chargeable
 
 CATALOG_AGENT = "catalog"
 FILE_BATCH = 25
+API_FILE_BATCH = 8
 ATTACHED_FILE_WAIT_SECONDS = 30 * 60
 ATTACHED_FILE_SINCE = "catalog.attached_file_since"
 PROFILE_BATCH = 5
@@ -95,7 +97,7 @@ FILE_SCHEMA: dict[str, Any] = {
 
 FILE_PROMPT = """You organize the long-term memory of a user's coding agents so that someone who is not a developer can understand it. You receive the systems already known and a batch of memories. For every memory return:
 - id: the memory's id.
-- headline: one short plain-English sentence, at most 100 characters, saying what the memory tells. Name the system. Leave out ids, paths, commands, and version numbers unless they are the point. Never include a secret.
+- headline: one short plain-English sentence, at most 100 characters, saying what the memory tells. Name the system. Keep limits, exceptions, error conditions and the difference between optional and required steps. If they cannot fit, name the topic without giving an instruction. Leave out ids, paths, commands, and version numbers unless they are the point. Never include a secret.
 - system_id: the id of the known system the memory is mainly about, or "" when it is about a new system or no particular system.
 - system_name, system_area, system_kind, system_aliases: for a new system, its common name, area, kind, and other names it goes by, such as host names or product names. """ + ALIAS_RULE + """ For a known system or no system, give "" for the name, "Other" for the area, "other" for the kind, and [] for the aliases.
 - facet: the part of the system's profile the memory fills: about (what it is or does), where (its address, host, or location), access (how agents reach or operate it, such as an API, a command-line tool, SSH, or a route through another host), signin (where its credentials are kept, never the credentials), can_do (what agents are able to do with it), howto (steps for a task), rule (an instruction from the user), decision, lesson (something learned from a problem), status (a current state that will change), other.
@@ -224,14 +226,14 @@ class CatalogReport:
 
 def run_catalog(*, memory: Memory, engine: Any, budget: int, state: Any = None,
                 run: str | None = None, origin: str = "catalog", coalesce_filing: bool = False,
-                file_only: bool = False) -> CatalogReport:
+                file_only: bool = False, settings: Any = None) -> CatalogReport:
     """File, describe, and review, within ``budget`` model calls; ``state`` counts them, as from ``origin``."""
 
     report = CatalogReport()
     report.queue_before = _queue_quietly(memory)
     try:
         return _run(memory, engine, budget, run, report, state, origin,
-                    coalesce_filing=coalesce_filing, file_only=file_only)
+                    coalesce_filing=coalesce_filing, file_only=file_only, settings=settings)
     finally:
         report.queue_after = _queue_quietly(memory)
         if state is not None:
@@ -278,7 +280,9 @@ _STEP_PURPOSE = {"_review_step": "catalog-review", "_file_step": "catalog-file",
 
 
 def _run(memory: Memory, engine: Any, budget: int, run: str | None, report: CatalogReport, state: Any,
-         origin: str, *, coalesce_filing: bool, file_only: bool) -> CatalogReport:
+         origin: str, *, coalesce_filing: bool, file_only: bool, settings: Any = None) -> CatalogReport:
+    native = engine
+
     def counted(outcome: str) -> None:
         if state is not None:
             state.record_call(at=datetime.now(timezone.utc), session="catalog", outcome=outcome, origin=origin,
@@ -303,14 +307,18 @@ def _run(memory: Memory, engine: Any, budget: int, run: str | None, report: Cata
     # That first look never takes the run's last call: with one call a run it took every one (2026-10-11).
     steps = ((_file_step, False),) if file_only else (
         (_review_step, True), (_file_step, False), (_profile_step, False), (_review_step, False))
+    filing_block = None
     for step, first in steps:
+        engine = native
         taken = 0
         while not report.blocked and not (first and taken):
             if report.calls >= budget - (1 if first else 0):
                 if not first and step(memory, report, peek=True):
                     report.deferred += 1
                 break
-            options = {"coalesce": coalesce_filing, "engine": engine} if step is _file_step else {}
+            api_filing = step is _file_step and settings and settings.api_active and settings.api_filing_model
+            size = API_FILE_BATCH if api_filing else FILE_BATCH
+            options = {"coalesce": coalesce_filing, "engine": native, "size": size} if step is _file_step else {}
             available = step(memory, report, peek=True, **options)
             if available is None:
                 report.deferred += 1
@@ -318,6 +326,9 @@ def _run(memory: Memory, engine: Any, budget: int, run: str | None, report: Cata
             if not available:
                 break
             report.attempt, report.latencies = {}, []
+            if api_filing:
+                from .api_engine import ApiEngine
+                engine = ApiEngine(settings, "filing", native)
             purpose = _STEP_PURPOSE.get(step.__name__, "catalog")
             before = (report.filed, report.profiled, report.new_systems, sum(report.questions.values()),
                       report.filed_general)
@@ -325,9 +336,16 @@ def _run(memory: Memory, engine: Any, budget: int, run: str | None, report: Cata
                 with ledger.context(purpose=purpose, origin=origin, run=run):
                     calls = step(memory, report, engine=engine, run=run)
             except ExtractionError as exc:
-                report.usage.update(getattr(engine, "last_usage", None) or {})
+                report.usage.update(ledger.report_usage(engine))
                 if exc.blocking:
-                    report.blocked = str(exc)
+                    if getattr(engine, "name", None) == "openai-filing" and chargeable(exc):
+                        report.calls += 1
+                        report.failed += 1
+                        counted("failed")
+                    if getattr(engine, "name", None) == "openai-filing":
+                        filing_block = str(exc)  # Only filing is paused. Native upkeep can still run.
+                    else:
+                        report.blocked = str(exc)
                     break
                 if not chargeable(exc):
                     break   # refused before any call: nothing was spent, and nothing in the batch is blamed
@@ -346,7 +364,7 @@ def _run(memory: Memory, engine: Any, budget: int, run: str | None, report: Cata
                                   latency_max_s=latencies[-1] if latencies else None)
                 taken += 1
                 continue
-            report.usage.update(getattr(engine, "last_usage", None) or {})
+            report.usage.update(ledger.report_usage(engine))
             report.calls += calls
             taken += 1
             if calls:
@@ -362,6 +380,8 @@ def _run(memory: Memory, engine: Any, budget: int, run: str | None, report: Cata
                                   questions=sum(report.questions.values()) - before[3],
                                   latency_median_s=latencies[len(latencies) // 2] if latencies else None,
                                   latency_max_s=latencies[-1] if latencies else None)
+    if filing_block and not report.blocked:
+        report.blocked = filing_block
     return report
 
 
@@ -379,18 +399,104 @@ def plan(memory: Memory) -> dict[str, int]:
 # --- Step 1: file memories ---
 
 
+# A headline is an index entry. Check boundaries that a fluent paraphrase
+# can silently change. Use the record itself or a topic when unsure.
+_ADDED_CLAIM = re.compile(
+    r"\b(?:approved?|approval|mandatory|must|pass|earlier|previously|obsolete|dedicated|manually|server|each|every)\b", re.I)
+_EXCEPTION = re.compile(r"\bonly ([\w -]{2,48}?) (?:may skip|are exempt|can skip)\b", re.I)
+_LIMIT = re.compile(r"\b(?:no more than|up to|at most|limited to|limit of|maximum of) (\d+)\b", re.I)
+
+
+def _unsafe_headline(source: str, title: str) -> bool:
+    source, title = source.lower(), title.lower()
+    # Modal words can survive a reversal ("must not" becomes "must").
+    # Keep each negation tied to the action it qualifies.
+    negative = r"(?:\bnot|\bnever|\bcannot|n['’]t)\s+\w+"
+    if sorted(re.findall(negative, source)) != sorted(re.findall(negative, title)):
+        return True
+    if set(_ADDED_CLAIM.findall(title)) - set(_ADDED_CLAIM.findall(source)):
+        return True
+    if set(re.findall(r"\b\d+\b", title)) - set(re.findall(r"\b\d+\b", source)):
+        return True
+    if re.search(r"\b(?:unless|except|exempt|may skip|can skip)\b", source):
+        # A concise "except for X" can preserve "only X may skip".
+        exception = _EXCEPTION.search(source)
+        if not exception or not re.search(r"\bexcept (?:for |in |during )?" + re.escape(exception[1]) + r"\b", title):
+            return True
+        if re.search(r"\b(?:and|or|also|all)\b", title):
+            return True
+    if re.search(r"\b(?:ask me|ask the user)\b", source) and not re.search(r"\bask\b", title):
+        return True
+    if re.search(r"\b(?:must|should|never|do not)\b", source):
+        for modal in ("must", "should", "never", "do not"):
+            if (modal in source) != (modal in title):
+                return True
+    if re.search(r"\b(?:dry[- ]run|preview only)\b", source):
+        if re.search(r"\b(?:preview|dry[- ]run)\b", title) and not re.search(
+                r"\b(?:can|may|optional|previews|preview only)\b", title):
+            return True
+    if re.search(r"\b(?:error|fails?|failed|failing|failure|if|when|rather than)\b", source):
+        return True
+    if "utc" in source and ("utc" not in title or "utc-" in title):
+        return True
+    if re.search(r"(?:^|\s)/\w+", source) and re.search(
+            r"\b(?:in|under|on|to)\b", title) and not any(path in title for path in re.findall(r"/[\w./-]+", source)):
+        return True
+    for value in _LIMIT.findall(source):
+        if value not in _LIMIT.findall(title) and not re.search(rf"\b{value}[- ]\w+ limit\b", title):
+            return True
+    if re.search(r"\b(?:under|less than|fewer than|more than|at least|over) \d+", title):
+        return True
+    for field in re.findall(r"\b(?:port \d+|v\d+(?:\.\d+)*|\d+ (?:days|generations))\b", source):
+        if field not in title:
+            return True
+    return "only" in source and "only" not in title and "except" not in title
+
+
+def _headline(record, proposed: object) -> str:
+    source = " ".join(redact(record.text).split())
+    title = " ".join(redact(str(proposed or "")).split())
+    preference = "preference" in record.tags
+    if (title and len(title) <= HEADLINE_CHARACTERS and not _unsafe_headline(source, title)
+            and (not preference or "prefer" in title.lower())):
+        return title
+    compact = re.sub(r" (?:This is|Make that) a standing rule\.$", "", source).replace("`", "")
+    if preference:
+        compact = "User preference — " + compact
+    if len(compact) <= HEADLINE_CHARACTERS:
+        return compact
+    # Remove a location only from a list of requirements, retaining its
+    # subject, quantitative bound and prohibition verbatim.
+    shorter = re.sub(r" (?:belong in|are stored in) /\S+, (?=must )", " ", compact, count=1)
+    if len(shorter) <= HEADLINE_CHARACTERS:
+        return shorter
+    # A cut-off command can reverse the meaning. Use a subject instead.
+    topics = [s for s in record.subjects if s and s.casefold() in source.casefold() and len(s) <= 40]
+    if not topics:
+        lead = re.split(r"[,;:]| (?:must|uses?|can|are|is|stay|live|belong|requires?|supports?|run|when|fails?)\b",
+                        compact, maxsplit=1, flags=re.I)[0]
+        if 4 <= len(lead) <= 60 and 2 <= len(lead.split()) <= 6 and lead.lower() != "the user":
+            topics = [lead.removeprefix("For ")]
+    topic = _clean(", ".join(dict.fromkeys(topics or keywords(source, limit=3))), 67) or "Details"
+    suffix = (" — see the full preference for details." if preference else
+              " — check the full memory for conditions and details.")
+    return topic + suffix
+
+
 def _file_step(memory: Memory, report: CatalogReport, *, peek: bool = False, engine: Any = None,
-               run: str | None = None, coalesce: bool = False) -> int | None:
+               run: str | None = None, coalesce: bool = False, size: int = FILE_BATCH) -> int | None:
     """With ``peek``, check for work, or return None to wait for an undersized attached batch."""
 
+    if getattr(engine, "name", None) == "openai-filing":
+        size = API_FILE_BATCH
     skips = _skips(memory)
-    waiting = [record for record in memory.store.unnoted_records(limit=FILE_BATCH + len(report.left_out) + len(skips))
+    waiting = [record for record in memory.store.unnoted_records(limit=size + len(report.left_out) + len(skips))
                if record.id not in report.left_out]
-    batch = _fresh_first(waiting, skips, lambda record: record.id, FILE_BATCH)
+    batch = _fresh_first(waiting, skips, lambda record: record.id, size)
     if peek and not batch and memory.store.get_meta(ATTACHED_FILE_SINCE):
         if not memory.store.count_unnoted():
             memory.store.set_meta(ATTACHED_FILE_SINCE, "")
-    if peek and coalesce and 0 < len(batch) < FILE_BATCH:
+    if peek and coalesce and 0 < len(batch) < size:
         if not memory.store.get_meta(ATTACHED_FILE_SINCE):
             memory.store.set_meta(ATTACHED_FILE_SINCE, f"{getattr(engine, 'name', None) or 'default'}|{memory.now()}")
         if not due_attached_filing(memory):
@@ -400,6 +506,8 @@ def _file_step(memory: Memory, report: CatalogReport, *, peek: bool = False, eng
     now = memory.now()
     report.attempt = {record.id: _filing_as_general(memory, record, now) for record in batch}
     shown = memory.store.systems_list()
+    if getattr(engine, "name", None) == "openai-filing":
+        engine.expected_ids = {record.id for record in batch}
     payload = engine.run(_render_file_input(shown, batch, catalog.machine_names(memory.store)), schema=FILE_SCHEMA,
                          system_prompt=FILE_PROMPT)
     applied = memory.now()   # when the answer is applied: the wait for filing includes the call itself
@@ -417,7 +525,7 @@ def _file_step(memory: Memory, report: CatalogReport, *, peek: bool = False, eng
                 continue
             system_id = _system_for(memory, guard, item, report, now)
             if memory.store.add_note(
-                record.id, headline=_clean(item.get("headline"), HEADLINE_CHARACTERS) or _clean(record.text, 100),
+                record.id, headline=_headline(record, item.get("headline")),
                 system_id=system_id, facet=item.get("facet") if item.get("facet") in catalog.FACETS else "other",
                 written_by=CATALOG_AGENT, now=now,
             ):
@@ -453,7 +561,7 @@ class _FileAsGeneral:
         self.memory, self.record, self.now = memory, record, now
 
     def __call__(self) -> bool:
-        return self.memory.store.add_note(self.record.id, headline=_clean(self.record.text, 100), system_id=None,
+        return self.memory.store.add_note(self.record.id, headline=_headline(self.record, None), system_id=None,
                                           facet="other", written_by=CATALOG_AGENT, now=self.now)
 
 

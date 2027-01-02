@@ -76,19 +76,30 @@ class LearnerSettings:
     project_calls_per_day: int = 3
     # Learning on the engine that did the work (``engines``; plan step 2, 2026-11-13), on by default: no engine may
     # be a requirement, and each learns in its own right (the user, 2026-11-15). ``backend``/``model`` stay the primary
-    # engine (upkeep, documents, finding out). While an engine cannot run its chats wait (``engines``, ``cover``).
+    # engine (idle upkeep, documents, finding out). While an engine cannot run its chats wait (``engines``, ``cover``).
     route_by_source: bool = True
     claude_model: str = CLAUDE_MODEL
     codex_model: str = "gpt-6.1-sol"
     codex_effort: str = "medium"
+    api_quick_model: str = ""
+    api_filing_model: str = ""
+    api_quick_effort: str = "medium"
+    api_filing_effort: str = "medium"
+    api_limit_usd: int = 0
+    api_fallback: bool = False
     # No longer used: Codex was once allowed to learn only after a quality gate against Sonnet. Kept so an older
     # configuration still reads.
     codex_qualified: str = ""
 
+    @property
+    def api_active(self) -> bool:
+        return self.enabled is True and bool(self.api_quick_model or self.api_filing_model)
+
 
 # Settings checked by type, whatever the file says: a hand-edited "false" must not turn routing on.
 STRICT_SETTINGS = ("route_by_source", "claude_model", "codex_model", "codex_effort", "codex_qualified",
-                   "maintenance_reserve_owner", "daily_limit_chosen")
+                   "maintenance_reserve_owner", "daily_limit_chosen", "api_quick_model", "api_filing_model",
+                   "api_fallback")
 
 
 # Where a model call came from: learning from the user's work and its filing ("work"), background learning, the
@@ -167,7 +178,17 @@ def load_settings(*, to_change: bool = False) -> LearnerSettings:
     if "settle_minutes" not in chosen and isinstance(old_wait, int) and not isinstance(old_wait, bool):
         # Before 0.11 the wait was ``idle_minutes``: a longer wait the user chose is kept (candidate review, C-L6).
         chosen["settle_minutes"] = max(old_wait, defaults.settle_minutes)
-    return LearnerSettings(**chosen)
+    settings = LearnerSettings(**chosen)
+    if "api_helpers" in data:
+        from .helper_settings import effective
+        effective(settings, data["api_helpers"])
+    return settings
+
+
+def settings_lock(path):
+    # changing() provides mutual exclusion on Windows, atomic replacement alone
+    # on POSIX cannot serialize a helper update against a concurrent learner save.
+    return changing(path) if os.name == "nt" else waiting_lock(path.with_suffix(".learning.lock"))
 
 
 def save_settings(settings: LearnerSettings) -> None:
@@ -175,13 +196,17 @@ def save_settings(settings: LearnerSettings) -> None:
     in it (conversation history, knowledge files) would be lost."""
 
     path = config_path()
-    with changing(path):
+    with settings_lock(path):
         try:
             data = json.loads(read_text(path))
         except (FileNotFoundError, ValueError):
             data = {}
         if not isinstance(data, dict):
             data = {}
+        # A simultaneous CLI or dashboard helper change wins over an older sweep's settings.
+        if "api_helpers" in data:
+            from .helper_settings import effective
+            effective(settings, data["api_helpers"])
         data["learning"] = asdict(settings)
         write_text_atomic(path, json.dumps(data, indent=2) + "\n")
 
@@ -581,7 +606,8 @@ def chargeable(error: BaseException | None) -> bool:
         return True
     if not getattr(error, "attempted", False):
         return False
-    return getattr(error, "category", None) == "timeout" or not getattr(error, "blocking", True)
+    # A dispatched API request can consume tokens even when the answer is unusable.
+    return getattr(error, "category", None) in ("timeout", "api") or not getattr(error, "blocking", True)
 
 
 OTHER_CALLS_FILE = "other-calls.jsonl"

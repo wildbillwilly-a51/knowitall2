@@ -220,6 +220,28 @@ def settle(memory: Memory, extractor: Any, parts: list[Dossier], *, session: Ses
             for item in held_back:
                 provenance.hold(memory.store, item.record, "the final pass deferred its decision repeatedly")
                 report.outcomes["held for source review"] += 1
+            if (reviewing and extract_new and not partial and not recovery and selected_ids is None
+                    and not held_back):
+                from . import revisions
+
+                # Update only dated, explicitly restated fields. Even a reviewer
+                # discarding a version as status must not leave its predecessor.
+                originals = [i.record for i in kept if i.corrected and i.record is not None]
+                for change in revisions.revisions(memory, parts, originals):
+                    target = revisions.apply(memory, change, run)
+                    if target is not None:
+                        report.outcomes["updated"] += 1
+                        report.results.append({"outcome": "updated", "ids": [target.id, change.row.id],
+                                               "text": target.text})
+                        for item in items:
+                            if item.record and item.record.id == target.id:
+                                # The provisional text is now independently
+                                # attested, even if the review called it status.
+                                _confirm(memory, target)
+                                item.status = "confirmed"
+                            if item.record and item.record.id in (target.id, change.row.id):
+                                item.outcome_ids = [target.id, change.row.id]
+                                item.outcome = "updated"
             _apply(memory, items, kept, decisions, shown, parts, report, run)
             if after_apply is not None:
                 after_apply(report)
@@ -413,7 +435,7 @@ def _apply(memory: Memory, items: list[_Item], kept: list[_Item], decisions: dic
 
 def _apply_all(memory: Memory, items: list[_Item], kept: list[_Item], decisions: dict[int, dict[str, Any]],
                shown: dict[int, list[RecordRow]], parts: list[Dossier], report: Settled, run: str | None) -> None:
-    from .learner import preference_match, publish_with_ids, result_text
+    from .learner import _missing_constraint, preference_match, publish_with_ids, result_text, validate
 
     standing: dict[int, str | None] = {}   # each kept candidate's memory that stands for it, once decided
     dispositions: dict[str, str] = {}
@@ -448,6 +470,9 @@ def _apply_all(memory: Memory, items: list[_Item], kept: list[_Item], decisions:
                 continue
             retire(item)
     for index, item in enumerate(kept):
+        if item.outcome == "updated":
+            standing[index] = item.outcome_ids[0]
+            continue
         decision = decisions.get(index) or {"action": "new"}
         action = decision.get("action")
         if action not in {"new", "update", "repeat"}:
@@ -503,19 +528,31 @@ def _apply_all(memory: Memory, items: list[_Item], kept: list[_Item], decisions:
             candidate.update(relation="new", known_id="")
         dossier = _dossier_for(candidate, item, parts)
         merge = False
-        if action == "update":
+        # A merge is a model's synthesis. It cannot speak for a user rule.
+        if action == "update" and candidate.get("kind") != "rule":
             from .maintenance import keeps_everything
 
             known = _shown(shown, decision, memory=memory)
             merged_text = str(decision.get("text") or "").strip() or candidate.get("text")
+            # A discarded update target cannot lend a model's additions any
+            # authority. Keep the actual candidate and its provenance instead.
             # A tool rule is rewritten only from its lessons (``tool_rules``), never replaced by one more of them.
-            if (known is not None and RULE_TAG not in known.tags and
+            if (known is not None and RULE_TAG not in known.tags
+                    and not _missing_constraint(str(candidate.get("text") or ""), str(merged_text))
+                    and not _missing_constraint(known.text, str(merged_text)) and
                     keeps_everything([str(candidate.get("text") or "")], str(merged_text))):
                 dossier = dataclasses.replace(dossier, known=[*dossier.known, known])
                 candidate.update(relation="updates", known_id=known.id, own_text=candidate.get("text"),
                                  text=merged_text)
                 merge = True
         preference = item.record is not None and PREFERENCE_TAG in item.record.tags and not merge
+        if preference and item.status == "corrected" and candidate.get("kind") == "rule":
+            # Keep a verified rule correction on the ordinary publishing path.
+            # remember can promote the existing record in place only while it
+            # is active. A rejected promotion still gets the preference checks.
+            checked, _ = validate(candidate, dossier)
+            if checked and checked["kind"] == "rule" and checked["source"] == "user":
+                preference = False
         if preference:
             candidate.update(kind="preference", relation="new", known_id="")
             # Only when the user said it again, changed it, or a rule holds it is there anything to do; otherwise it
@@ -573,6 +610,11 @@ def _apply_all(memory: Memory, items: list[_Item], kept: list[_Item], decisions:
                 # user's words, weaker evidence) takes the gate's path below, with its question.
                 _confirm(memory, item.record)
                 item.compared = target.status == "active"
+                if _missing_constraint(target.text, item.record.text) and item.disputed:
+                    # An exception missing from the older wording can make
+                    # the two instructions disagree. Surface both versions.
+                    from .. import review
+                    review.ask_conflict(memory, item.record, target)
                 note("kept (correction would lose details)", item, [item.record.id, ids[0]])
                 standing[index] = item.record.id
                 continue
@@ -609,7 +651,26 @@ def _apply_all(memory: Memory, items: list[_Item], kept: list[_Item], decisions:
             _confirm(memory, item.record)
             note("confirmed", item, [item.record.id])
             continue
+        if target and sibling.status == "confirmed" and target == sibling.record.id:
+            combined = _combine_repair(memory, item, now_row)
+            if combined:
+                item.candidate = dict(item.candidate, text=combined.text)
+                note("combined", item, [combined.id, item.record.id, target])
+                continue
         item.repeat_of = target or ""
+        # If the reviewer corrected a sibling after identifying a shorter
+        # copy, compare against the same correction, not the stale value.
+        if (target and sibling.corrected and now_row and sibling.disputed
+                and item.record.verification == "unverified"
+                and item.record.text.endswith(".")
+                and sibling.record.text.startswith(item.record.text + " ")
+                and sibling.disputed in item.record.text
+                and re.split(r"\b\d+\b", sibling.record.text) == re.split(r"\b\d+\b", now_row.text)
+                and not memory.correction_drops(sibling.record, now_row.text)
+                and not memory.correction_drops(item.record, now_row.text, disputed=sibling.disputed)
+                and (item.record.project_id, item.record.scope) == (now_row.project_id, now_row.scope)):
+            item.corrected, item.disputed = True, sibling.disputed
+            item.candidate = dict(sibling.candidate, text=now_row.text)
         if target is None:
             source = _dedup_record(item)
             if not _repeat_preserves({"text": source.text}, _dedup_record(sibling), source,
@@ -698,7 +759,10 @@ def _confirm(memory: Memory, record: RecordRow, *, unchecked_promotion: bool = F
         current = memory.store.get(record.id)
         if current is None or PROVISIONAL_TAG not in current.tags:
             return
-        memory.store.set_tags(record.id, [tag for tag in current.tags if tag != PROVISIONAL_TAG], now=memory.now())
+        remove = {PROVISIONAL_TAG}
+        if current.kind == "rule":
+            remove.add(PREFERENCE_TAG)
+        memory.store.set_tags(record.id, [tag for tag in current.tags if tag not in remove], now=memory.now())
         from .provenance import release
         release(memory.store, record.id)
         if unchecked_promotion:
@@ -708,12 +772,69 @@ def _confirm(memory: Memory, record: RecordRow, *, unchecked_promotion: bool = F
                                        source="provisional promotion", session=current.source_session)
 
 
+def _combine_repair(memory: Memory, item: _Item, target: RecordRow | None) -> RecordRow | None:
+    """A reviewer identified a repeated repair, but its diagnosis has extra words.
+
+    Keep both the explanation and the ordered steps in a single searchable
+    procedure, retaining both original records. Never collapse two different
+    commands, an exception, or a user's choice into a generic remedy.
+    """
+    from .maintenance import COMBINED_CHARACTERS, keeps_everything
+    from ..memory import _content_hash, MemoryInputError
+
+    copy = memory.store.get(item.record.id)
+    if (not copy or not target or item.corrected or copy.status != "active" or target.status != "active"
+            or {copy.kind, target.kind} != {"lesson", "procedure"}
+            or copy.verification != "unverified" or target.verification != "unverified"
+            or not copy.source_session or copy.source_session != target.source_session
+            or (copy.scope, copy.project_id) != (target.scope, target.project_id)
+            or set(copy.tags) != {PROVISIONAL_TAG} or target.tags
+            or {copy.id, target.id} & memory.store.open_question_record_ids()):
+        return None
+    lesson, steps = (copy, target) if copy.kind == "lesson" else (target, copy)
+    commands = set(re.findall(r"`([^`]+)`", steps.text))
+    errors = re.findall(r'\bERROR[: ]+([\w -]+)', steps.text, re.I)
+    if (not errors or not all(error.strip().lower() in lesson.text.lower() for error in errors)
+            or len(commands) < 2 or commands != set(re.findall(r"`([^`]+)`", lesson.text))
+            or not re.search(r"\b(?:error|fails?|failures?)\b", steps.text, re.I)
+            or not re.search(r"\b(?:error|fails?|failures?)\b", lesson.text, re.I)
+            or _overlap(significant_words(lesson.text), significant_words(steps.text)) < 0.5
+            or re.search(r"\b(?:except|unless|only|never|must|instead|not|without)\b", lesson.text + " " + steps.text, re.I)):
+        return None
+    # The diagnostic and recovery are complementary. Don't invent a
+    # paraphrase to get the duplicate past the ordinary loss checks.
+    combined = lesson.text + " " + steps.text
+    subjects = list(dict.fromkeys((*steps.subjects, *lesson.subjects)))
+    if (len(combined) > COMBINED_CHARACTERS or len(subjects) > 8
+            or not keeps_everything([lesson.text, steps.text], combined)
+            or memory.store.find_active_duplicate(_content_hash(combined, steps.scope, steps.project_id),
+                                                  text=combined)):
+        return None
+    project = memory.stored_project(steps.project_id) if steps.project_id else None
+    dates = [r.confirmed_at for r in (steps, lesson) if r.confirmed_at]
+    try:
+        holder = memory.remember(combined, kind="procedure", subjects=subjects, scope=steps.scope,
+                                 project=project, detect_project=False, session=steps.source_session,
+                                 evidence_at=max(dates) if dates else None, undated=not dates).record
+    except MemoryInputError:
+        return None
+    for row in (steps, lesson):
+        if memory.supersede_checked(row.id, holder.id, actor="learner", operation="combine",
+                                    reason="Same failure and recovery in this session") != memory.ALLOWED:
+            raise ExtractionError("the repair records changed during review", counted=True)
+    from .provenance import release
+    release(memory.store, copy.id)
+    return holder
+
+
 def _repeat_preserves(candidate: dict[str, Any], target: RecordRow | None, record: RecordRow | None = None,
                       *, require_active: bool = True) -> bool:
     """All duplicate paths use the same conservative detail and authority gates as upkeep."""
     from .maintenance import keeps_everything, may_merge
 
     if target is None or (require_active and target.status != "active"):
+        return False
+    if candidate.get("kind") == "rule" and target.kind != "rule":
         return False
     if record is not None:
         if VERIFICATION_STRENGTH[record.verification] > VERIFICATION_STRENGTH[target.verification]:

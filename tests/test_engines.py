@@ -375,7 +375,7 @@ class FilingEngineTests(unittest.TestCase):
         engines.for_source("codex")
         self.assertIs(codex, _attached_engine(engines, Counter({CODEX: 2})))
         self.assertIs(claude, _attached_engine(engines, Counter({CLAUDE: 1})))
-        self.assertIsNone(_attached_engine(engines, Counter({CLAUDE: 1, CODEX: 1})))   # the primary files
+        self.assertIs(claude, _attached_engine(engines, Counter({CLAUDE: 1, CODEX: 1})))
         engines.block(CODEX, "usage limit")
         self.assertIsNone(_attached_engine(engines, Counter({CODEX: 2})))
         self.assertIsNone(_attached_engine(None, Counter({CODEX: 2})))

@@ -105,6 +105,12 @@ def ask_conflict(memory: Memory, older: RecordRow, newer: RecordRow) -> bool:
     agent, and none came). The user's own choices are not marked: only the user settles those.
     """
 
+    # Settlement may have just confirmed a provisional row. Never write
+    # tags back from the pre-confirmation snapshot, or reopen a stale pair.
+    older, newer = memory.store.get(older.id), memory.store.get(newer.id)
+    if (not older or not newer or older.id == newer.id
+            or older.status != "active" or newer.status != "active"):
+        return False
     said = "You said" if older.verification == "user_stated" else f"KnowItAll2 has ({older.verification})"
     # Each side in full: either answer retires one of them whole, so the user sees all of what goes.
     prompt = (

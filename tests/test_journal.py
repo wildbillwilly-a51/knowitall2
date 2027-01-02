@@ -359,6 +359,15 @@ class UsageTests(unittest.TestCase):
         self.assertEqual({"total_tokens": 12345}, codex_usage(b"done\ntokens used\n12,345\n", b""))
         self.assertIsNone(codex_usage(b"", b""))
 
+    def test_usage_ignores_echoes_and_malformed_totals(self):
+        for stream in (b"tokens used, including cache", b"tokens used: 1,2", b"tokens used: -12",
+                       b"tokens used: 1.25", b"tokens used: " + b"9" * 5000, b"text about tokens used: 30"):
+            with self.subTest(prefix=stream[:35]):
+                self.assertIsNone(codex_usage(stream, b""))
+                self.assertEqual({"total_tokens": 42}, codex_usage(stream, b"tokens used 42\r\n"))
+        self.assertEqual({"total_tokens": 2048}, codex_usage(
+            b"tokens used 10\ntokens used, not available\n\x1b[32mtokens used\x1b[0m\r\n2,048\r\n", b""))
+
 
 class ActivityCommandTests(HomeTestCase):
     def run_cli(self, *arguments: str) -> tuple[int, str]:

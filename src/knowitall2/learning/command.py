@@ -171,8 +171,7 @@ def _learn_once(settings: LearnerSettings, extractor, *, sweep: bool, override: 
     """Learn the requested sessions; then, for ``sweep``, finished sessions, maintenance, and the catalog.
 
     ``override``: the user forced this run past the daily limit; its sweep is charged as "override". Each chat
-    learns on the engine its source qualifies for (``engines``, plan step 2); upkeep stays on ``extractor``, the
-    primary engine.
+    learns on its own route. Only shared background work follows recent interactive prompts.
     """
 
     from .engines import Engines
@@ -200,15 +199,14 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
                 # the engine that learned it (the plan's attached upkeep; the primary when several engines did).
                 moments.set_now({"since": moments.now_iso(), "doing": "filing what it learned"})
                 run = new_run_id()
-                filer = _attached_engine(engines, requested.engines) or _upkeep_engine(engines, extractor)
+                filer = _attached_engine(engines, requested.engines) if engines is not None else extractor
                 if filer is None:
-                    # The main engine cannot run now: the filing waits for it, as the rest of upkeep does.
                     share_quietly(store)
                     return
                 with ledger.context(mode="work-request", trigger="filing after work"):
                     filing = run_catalog(memory=Memory(store, agent=CATALOG_AGENT), engine=filer, state=state,
                                          run=run, budget=min(2, _remaining_budget(work_limits(settings), state, used=0)),
-                                         origin="work", coalesce_filing=True)
+                                         origin="work", coalesce_filing=True, settings=settings)
                 if filing.calls:
                     journal.record(store, "catalog", filing.describe(), outcome="stopped" if filing.blocked else "ok",
                                    agent=CATALOG_AGENT, run=run, details=filing.details())
@@ -244,10 +242,7 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
         reconcile_questions(store)
         upkeep = filing = None
         expired = credited = 0
-        # Upkeep runs on the primary engine, and waits for it when it cannot run now.
-        worker = _upkeep_engine(engines, extractor)
-        upkeep_possible = not report.blocked and worker is not None
-        if upkeep_possible or settings.maintenance_calls_per_day:
+        if not report.blocked or settings.maintenance_calls_per_day:
             # The turn first, then a whole sync, then anything decided from the shared memory: what another
             # computer changed in its turn is here before this one plans, expires a status or reports health
             # A store that did not sync waits for the next good sync.
@@ -256,6 +251,9 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
                 if ours and not synced:
                     print("The sync before tidying up failed; tidying up is left for later.")
                 if synced:
+                    # Select once after the sync. A prompt during this turn affects the next one.
+                    worker = engines.upkeep() if engines is not None else extractor
+                    upkeep_possible = not report.blocked and worker is not None
                     still_ours = _turn_check(ours)
                     _turn_call(ours, "working")
                     capture = capture_turn_writes(store)
@@ -287,7 +285,7 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
                         moments.set_now({"since": moments.now_iso(), "doing": "filing memories under systems"})
                         filing = run_catalog(
                             memory=Memory(store, agent=CATALOG_AGENT), engine=worker, state=state, run=run,
-                            budget=_upkeep_budget(settings, state, "catalog"),
+                            budget=_upkeep_budget(settings, state, "catalog"), settings=settings,
                         )
                         print(filing.describe())
                         if not filing.blocked:
@@ -323,7 +321,7 @@ def _learn_once_now(settings: LearnerSettings, extractor, *, sweep: bool, overri
         if not report.blocked:
             # Attached filing was already local work. Renewing or losing the maintenance lease must not
             # strand it. Let the ordinary catalog satisfy any pending filing first when it can.
-            _flush_attached_filing(store, worker, state, run, engines=engines)
+            _flush_attached_filing(store, extractor, state, run, engines=engines, settings=settings)
         if settings.maintenance_calls_per_day:
             if upkeep is None:
                 # Without the lease (or an engine) this computer only counts the queue for doctor. That count
@@ -424,14 +422,15 @@ def _note_learning_backlog(state: LearnerState, settings: LearnerSettings, *, bl
         journal.problem("learning", "Could not record the final-review backlog observation.")
 
 
-def _flush_attached_filing(store: Store, worker: Any, state: LearnerState, run: str, *, engines: Any) -> None:
+def _flush_attached_filing(store: Store, worker: Any, state: LearnerState, run: str, *, engines: Any,
+                           settings: LearnerSettings | None = None) -> None:
     memory = Memory(store, agent=CATALOG_AGENT)
     backend = due_attached_filing(memory)
     if backend is None:
         return
     if backend == "default":
-        engine = worker
-    elif engines is not None:
+        backend = getattr(worker, "name", None)
+    if engines is not None:
         engine = engines.filing_on(backend)
     else:
         engine = worker if backend == getattr(worker, "name", None) else None
@@ -439,7 +438,7 @@ def _flush_attached_filing(store: Store, worker: Any, state: LearnerState, run: 
         return
     with ledger.context(mode="work-request", trigger="deferred filing"):
         report = run_catalog(memory=memory, engine=engine, state=state, run=run, budget=1,
-                             origin="work", file_only=True)
+                             origin="work", file_only=True, settings=settings)
     if report.calls or report.blocked:
         journal.record(store, "catalog", report.describe(), outcome="stopped" if report.blocked else "ok",
                        agent=CATALOG_AGENT, run=run, details=report.details())
@@ -597,14 +596,12 @@ class RequestsReport:
 
 
 def _attached_engine(engines, used: Counter):
-    """The one engine the requests learned on, when it can file now; None otherwise (the primary files)."""
+    """Keep filing with the learning engine. Mixed batches use the configured primary."""
 
-    if engines is None or len(used) != 1:
+    if engines is None:
         return None
-    [name] = used
-    if name in engines.blocked:
-        return None
-    return engines.primary if getattr(engines.primary, "name", None) == name else engines.built(name)
+    name = next(iter(used)) if len(used) == 1 else getattr(engines.primary, "name", None)
+    return engines.filing_on(name)
 
 
 def learn_requests(store, state: LearnerState, settings: LearnerSettings, extractor, *, engines=None) -> RequestsReport:
@@ -660,9 +657,11 @@ def learn_requests(store, state: LearnerState, settings: LearnerSettings, extrac
                             trigger={"reason": chosen["reason"], "detail": detail, "news": entry["id"]})
         moments.done_with(group)
         summary.calls += report.calls
-        summary.engines.update({name: count for name, count in report.engines.items() if count})
+        summary.engines.update({name: count for name, count in (report.filing_engines or report.engines).items()
+                                if count})
         summary.saved += len(entry["saved"]) + len(entry["updated"])
-        summary.blocked = report.blocked
+        if "openai-quick" not in report.engine_blocks:
+            summary.blocked = report.blocked
     return summary
 
 
@@ -898,7 +897,7 @@ def run_catalog_command(arguments: argparse.Namespace) -> int:
                         report = None
                     else:
                         report = run_catalog(memory=Memory(store, agent=CATALOG_AGENT), engine=engine, state=state,
-                                             run=run, budget=settings.max_calls_per_run, origin="user")
+                                             run=run, budget=settings.max_calls_per_run, origin="user", settings=settings)
                         journal.record(store, "catalog", report.describe(),
                                        outcome="stopped" if report.blocked else "ok", agent=CATALOG_AGENT, run=run,
                                        details=report.details())
@@ -1013,14 +1012,6 @@ def primary_engine(settings: LearnerSettings, model: str | None = None):
     if engine is not None and other == "codex-cli":
         engine.effort = settings.codex_effort or engine.effort
     return engine
-
-
-def _upkeep_engine(engines, extractor):
-    """Upkeep's engine: the primary, or None while it is paused or unusable now (upkeep waits for it)."""
-
-    if engines is None:
-        return extractor
-    return engines.upkeep()
 
 
 def build_engine(backend: str, model: str | None) -> ClaudeCliExtractor | CodexCliExtractor | None:
@@ -1160,6 +1151,12 @@ def _answer_waiting(said: str) -> int:
 
 
 def _routing_line(settings: LearnerSettings) -> str:
+    if settings.api_active:
+        return (f"Quick learning uses {settings.api_quick_model or 'the agent'}. "
+                f"Catalog filing uses {settings.api_filing_model or 'the agent'}. "
+                f"The API allowance is ${settings.api_limit_usd} per UTC month on this computer, "
+                "excluding complimentary calls. "
+                "Final review waits for each chat's original agent.")
     codex = f"{settings.codex_model or 'its everyday model'} at {settings.codex_effort} effort"
     if not settings.route_by_source:
         return (f"Routing: off; every chat learns on {_engine_name(settings.backend)}, and waits while it cannot "
@@ -1444,7 +1441,7 @@ def _documents(arguments: argparse.Namespace, settings: LearnerSettings) -> int:
                 # The user's own run: its filing is charged as the user's calls, not the background catalog's
                 # daily allowance.
                 filing = run_catalog(memory=Memory(store, agent=CATALOG_AGENT), engine=extractor, state=state,
-                                     run=run, budget=min(10, max(1, total // 2)), origin="user")
+                                     run=run, budget=min(10, max(1, total // 2)), origin="user", settings=settings)
                 if filing.calls:
                     journal.record(store, "catalog", filing.describe(), outcome="stopped" if filing.blocked else "ok",
                                    agent=CATALOG_AGENT, run=run, details=filing.details())
@@ -1482,6 +1479,7 @@ def _show(prefix: str) -> int:
 
 def _status(settings) -> str:
     from .availability import active
+    from .engines import upkeep_target
     state = LearnerState()
     counts: dict[str, int] = {}
     for entry in state.logs.values():
@@ -1501,6 +1499,9 @@ def _status(settings) -> str:
     recent, limited = state.calls_since(since), state.limited_calls_since(since)
     override = state.calls_since(since, origins=("override",))
     paused = active(settings.backend)
+    target = upkeep_target(settings, {name for name in BACKENDS if _engine_path(name)},
+                           {name for name in BACKENDS if active(name)})
+    choice = _engine_name(target) if target else ("waiting for an available agent" if settings.enabled else "off")
     return "\n".join([
         f"Learning: {'on' if settings.enabled else 'off'} "
         f"(backend {settings.backend}, model {settings.model or 'the engine default'})",
@@ -1509,6 +1510,7 @@ def _status(settings) -> str:
         f"{recent} calls in the last 24 hours, {limited} of them toward the daily limit"
         + (f", {override} from runs past the daily limit (learn --ignore-daily-limit)" if override else ""),
         _routing_line(settings),
+        f"Background upkeep on this computer: {choice}",
         f"Upkeep's own calls a day: maintenance {settings.maintenance_calls_per_day}, catalog "
         f"{settings.catalog_calls_per_day}, noting commands {settings.command_calls_per_day}",
         f"Sessions: {progress}",
@@ -1520,5 +1522,5 @@ def _status(settings) -> str:
         *(f"Chats waiting for {cover.NAMES[name]}: {cover.waiting(name)}"
           + (f"; {cover.NAMES[cover.other(name)]} learns them meanwhile, as you chose" if cover.covered(name) else
              " (`knowitall2 learn --waiting-chats catch-up` lets the other agent's engine learn them until it is back)")
-          for name in cover.paused_engines()),
+          for name in cover.paused_engines() if not settings.api_active),
     ])

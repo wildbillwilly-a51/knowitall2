@@ -275,8 +275,19 @@ def prompt_submit(stdin_text: str, *, agent: str = "claude-code") -> str:
 
     payload = _payload(stdin_text)
     transcript = _transcript(payload, agent)
-    from .known import worked_in
+    from .known import message_parts, worked_in
 
+    enabled = load_settings().enabled
+    if enabled and transcript:
+        try:
+            from .learning.engines import note_prompt
+            from .learning.transcripts import session_folder, typed_by_user
+
+            if (typed_by_user(payload) and message_parts(_text(payload, "prompt"))[0]
+                    and session_folder(Path(transcript), interactive_only=True)):
+                note_prompt(agent)
+        except Exception as exc:
+            journal.problem(f"message hook ({agent})", f"could not note recent activity: {type(exc).__name__}")
     worked_in(_text(payload, "cwd"))
     blocks = []
     try:
@@ -286,7 +297,7 @@ def prompt_submit(stdin_text: str, *, agent: str = "claude-code") -> str:
     except Exception as exc:
         journal.problem(f"message hook ({agent})", f"what is new could not be added: {exc}")
     notice: list[str] = []
-    if load_settings().enabled and not shows_hook_messages(payload, agent, transcript=transcript):
+    if enabled and not shows_hook_messages(payload, agent, transcript=transcript):
         news: list[tuple[str, str]] = []
         now = moments.read_now()
         cwd = _text(payload, "cwd")

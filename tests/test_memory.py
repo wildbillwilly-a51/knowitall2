@@ -856,6 +856,38 @@ class MemoryTests(unittest.TestCase):
         self.assertIn("Nothing is stored for this project yet", text)
         self.assertLess(len(text), 300)
 
+    def test_location_query_can_find_a_path_among_common_terms(self):
+        for text in ("Verify each archive before sending.", "Never upload an archive automatically.",
+                     "Limit each archive to 12 items.", "The archive format is zip."):
+            self.remember(text)
+        self.assertNotIn("[k-", self.recall("archive location"))
+        for path in ("/srv/builds/nightly", r"C:\builds\nightly", r"\\builds\nightly"):
+            saved = self.remember(f"Put the archive in {path}.").record
+            result = self.recall("archive location", limit=1)
+            self.assertIn(saved.id, result)
+            self.assertIn("Partial matches", result)
+            self.assertNotIn(saved.id, self.recall("project location"))
+            self.memory.forget(saved.id)
+
+    def test_a_missing_action_noun_finds_the_users_verbatim_instruction(self):
+        rule = self.remember("Always ask before deleting a restore point.", kind="rule", source="user").record
+        self.assertIn(rule.id, self.recall("deletion"))
+        self.assertNotIn("No memory mentions", self.recall("restore point deletion"))
+        self.assertNotIn(rule.id, self.recall("archive.deletion"))
+
+    def test_undecided_user_conflicts_warn_without_changing_user_tags(self):
+        from knowitall2 import review
+        first = self.remember("Use eight workers on the local server.", kind="decision",
+                              source="user", scope="project").record
+        second = self.remember("Use six workers on the local server.", kind="decision",
+                               scope="project").record
+        review.ask_conflict(self.memory, first, second)
+        self.assertEqual(first.tags, self.store.get(first.id).tags)
+        for answer in (self.recall("workers"), self.recall(first.id),
+                       self.memory.briefing(project_path=self.project)):
+            self.assertIn("unresolved conflict", answer)
+        self.assertNotIn(second.id, self.recall(first.id))
+
     def test_recall_needs_a_meaningful_keyword(self) -> None:
         with self.assertRaises(MemoryInputError):
             self.recall("what is the")

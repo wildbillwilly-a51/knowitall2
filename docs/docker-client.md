@@ -113,6 +113,32 @@ whether a particular session ran a hook.
   exclusions such as Codex exec and Claude sdk sessions still apply.
   Do not assume chats launched by another application are eligible.
 
+### Host signal for automatic upkeep
+
+Native interactive prompt hooks already report activity. Where a host
+handles user turns itself, run one of these commands as the learner's
+user in the same container and data home when a person submits a prompt
+to that agent. Use the provider that actually receives the turn.
+
+```sh
+knowitall2 note-prompt codex
+knowitall2 note-prompt claude-code
+```
+
+Pass only the agent name. Skip background runs, retries, tool messages
+and session restores. Treat the signal as best effort and keep chat
+delivery independent of it. The command records an empty local file's
+modification time when learning is enabled. It starts no learner or
+model call and changes no settings, consent, transcript eligibility
+or budget. Check support with `knowitall2 note-prompt --help` before
+using it on older clients.
+
+Keep source routing on for automatic switching. Leave the main engine
+as the idle default. `knowitall2 learn --status` shows the local choice
+for the next shared turn. Only the computer that gets the turn and
+syncs successfully may use it. This signal never makes an SDK or exec
+transcript eligible for learning.
+
 ## Embedding and upgrades
 
 Install the package at image build time with Python 3.12+ outside the
@@ -155,3 +181,45 @@ config damage, repair and SIGTERM.
 With a compatible second image it also checks same-schema rollback.
 It uses no provider sign-ins. Actual model turns, automatic hook delivery inside a trusted session, extraction by a
 model, cross-schema rollback and AgentLab integration remain unverified.
+
+## Optional AI helpers on a client
+
+Add a separate persistent secret mount to the long-running **client** command
+above, before the image name. Set `HELPER_FILE` to an absolute path to a
+readable, single-line key file supplied by the user's credential manager.
+Leave the shared server unchanged. The join-code mount is temporary and
+independent.
+
+```sh
+--mount "type=bind,src=$HELPER_FILE,dst=/run/kia/openai,readonly" \
+-e KNOWITALL2_OPENAI_API_KEY_FILE=/run/kia/openai
+```
+
+Use the same container, uid and persistent home as learning. An agent can
+check status, configure the two jobs and run a synthetic token count without
+putting the key in a command. Replace the example $2 monthly allowance
+with the amount you authorize. Enabling helpers does not turn learning on.
+
+```sh
+docker exec coding-01 knowitall2 helpers status
+docker exec coding-01 knowitall2 helpers configure --quick gpt-5.6-luna --quick-effort high --filing gpt-5.6-luna --filing-effort high --fallback on --limit-usd 2
+docker exec coding-01 knowitall2 helpers test
+docker exec coding-01 knowitall2 helpers configure --enabled on
+docker exec coding-01 knowitall2 helpers configure --enabled off
+```
+
+Use `--quick agent` or `--filing agent` to leave either job native. The switch
+retains both preferences. The client resolves the file at call time. Recreate
+a container if replacing a bind-mounted file changes its inode. With a missing
+mount the configured file source stays unavailable, even if an environment
+key exists. Reuse the home to keep preferences, allowance and receipts.
+
+An embedding host such as AgentLab can invoke the same CLI inside each user's
+client after upgrading its bundled KnowItAll2. Check for JSON `version: 1`
+on `helpers status`. Read `preferences`, `active`, `key_source`, `key_available`,
+`pauses` and `recent`. The client reports `month_utc` and `resets_at` for its
+monthly limit. Estimated `used_usd` includes `developer_usd`, `unknown_usd`
+and `reserved_usd`. Confirmed `complimentary_usd` is separate.
+`remaining_usd` is the local allowance left for reservations. Amounts are
+null when accounting is unavailable. A failed command exits nonzero. Never write the configuration file from the host or send credentials
+to the shared server. The older 0.37.1 bundle has no helper command.

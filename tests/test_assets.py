@@ -461,6 +461,18 @@ class ProjectRecordTests(unittest.TestCase):
         self.assertEqual((1, 0), (report.calls, report.filled))
         self.assertIsNone(self.store.system(self.project)["asset"])
 
+    def test_asset_name_is_not_hostname_evidence(self):
+        self.assertFalse(assets._hostname_stated("Finch", ["a"], {"a": "Finch is a physical server."}))
+        self.assertTrue(assets._hostname_stated("Finch", ["a"], {"a": "Its hostname is Finch."}))
+        self.assertFalse(assets._hostname_stated("Finch", ["a"], {"a": "Hostname: Finch-Test"}))
+
+    def test_demo_is_not_the_main_address(self):
+        url = "https://example.test/app"
+        self.assertFalse(assets._main_url(url, ["a"], {"a": f"Only the demo runs at {url}."}))
+        self.assertTrue(assets._main_url(url, ["a"], {"a": f"The main site runs at {url}."}))
+        ids = list("abcde")
+        self.assertEqual([], assets._cites(ids, set(ids)))
+
     def test_a_project_value_may_only_point_where_its_memories_do(self) -> None:
         about, decision, howto = self.ids
         texts = {item["id"]: item["text"] for item in self.store.system_records(self.project)}

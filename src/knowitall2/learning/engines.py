@@ -16,19 +16,61 @@ choice, which the call ledger records (``preferred_engine``, ``actual_engine``, 
 - When that engine is not installed on this computer, waiting would never end, so the other one learns the chat. A
   chat from an unknown source learns on the primary engine.
 - With ``route_by_source`` off (the user's choice) every chat learns on the primary engine, and waits for it alike.
-- Upkeep (maintenance, the catalog) runs on the primary engine and waits for it (``upkeep``).
+- Shared background upkeep follows recent interactive prompts on this computer. It never authorizes chat cover.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import time
 from dataclasses import dataclass
 from typing import Any, Callable
+
+from .moments import learner_dir
 
 CLAUDE, CODEX = "claude-cli", "codex-cli"
 # The engine of each transcript source, as the transcript readers name sources (``Session.agent``).
 SOURCE_ENGINES = {"claude-code": CLAUDE, "codex": CODEX}
+ACTIVE_MINUTES = 90  # the ordinary quiet period for a chat, independent of review scheduling
+
+
+def note_prompt(agent: str) -> None:
+    """One empty local file per agent. Its modification time is the entire signal.
+
+    Independent touches need no read-modify-write, even when both hooks run together.
+    Never infer user activity from a learner call, a tool, or the age of a transcript.
+    """
+    if backend := SOURCE_ENGINES.get(agent):
+        path = learner_dir() / f"prompt-{backend}"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+
+
+def upkeep_order(settings: Any, primary: str) -> list[str]:
+    """Newest first, primary breaks ties. Only recent agents can cover shared work for one another.
+
+    When idle or explicitly using one engine, keep the original primary-and-wait policy.
+    """
+    recent = {}
+    if settings.enabled and (settings.route_by_source or settings.api_active):
+        now = time.time_ns()
+        for backend in SOURCE_ENGINES.values():
+            try:
+                stamp = (learner_dir() / f"prompt-{backend}").stat().st_mtime_ns
+            except OSError:
+                continue
+            if 0 <= now - stamp < ACTIVE_MINUTES * 60 * 1_000_000_000:
+                recent[backend] = stamp
+    return sorted(recent, key=lambda name: (recent[name], name == primary), reverse=True) or [primary]
+
+
+def upkeep_target(settings: Any, installed: set[str], paused: set[str]) -> str | None:
+    """Preview the next choice without constructing a CLI engine or probing a model."""
+    if not settings.enabled or not installed:
+        return None
+    primary = settings.backend if settings.backend in installed else next(iter(installed))
+    return next((name for name in upkeep_order(settings, primary) if name in installed and name not in paused), None)
 
 
 def qualification_id(model: str, effort: str) -> str:
@@ -79,6 +121,10 @@ class Engines:
     # --- what one chat learns on
 
     def for_source(self, agent: str | None) -> Route:
+        source = SOURCE_ENGINES.get(agent or "")
+        if source and self.settings.api_active:
+            # A preliminary API answer must always be reviewed by the original agent.
+            return self._try(source, source, "original agent for API-assisted learning")
         preferred, first, reason = self._first(agent)
         primary = getattr(self.primary, "name", None)
         # The primary as configured (its own model) when the chat goes to it; the source's learning model otherwise
@@ -117,6 +163,9 @@ class Engines:
         """The engine a chat of ``agent`` has to wait for now, or None when one can learn it: told without reading
         the chat or building an engine."""
 
+        source = SOURCE_ENGINES.get(agent or "")
+        if source and self.settings.api_active:
+            return source if self._unusable(source) or not self.eligible(source)[0] else None
         _preferred, first, _reason = self._first(agent)
         if self._waits(first):
             return first
@@ -130,20 +179,23 @@ class Engines:
         return None
 
     def upkeep(self) -> Any:
-        """The engine for maintenance and the catalog: the primary as configured; None while it cannot run now
-        (they wait: the user's say on waiting chats is about chats)."""
+        """Choose once for this turn. No retry on a second engine after a call starts."""
 
         primary = getattr(self.primary, "name", None)
-        if primary in (CLAUDE, CODEX):
-            return self.primary if self._unusable(primary) is None else None
-        other = _other(primary) or CLAUDE
-        return self._try(other, None, "upkeep").engine
+        for name in upkeep_order(self.settings, primary or CLAUDE):
+            route = self._try(name, name, "shared upkeep", as_primary=name == primary)
+            if route.engine is not None:
+                return route.engine
+        return None
 
-    def filing_on(self, backend: str) -> Any:
-        """Resume a deferred filing batch on its original backend when available."""
+    def filing_on(self, backend: str | None) -> Any:
+        """Reuse this run's primary or resolve a deferred batch's original native engine."""
+        if not backend or backend in self.blocked:
+            return None
+        if backend == getattr(self.primary, "name", None):
+            return self.primary if self._unusable(backend) is None else None
         if backend in (CLAUDE, CODEX):
-            return self._try(backend, backend, "deferred filing",
-                             as_primary=backend == getattr(self.primary, "name", None)).engine
+            return self._try(backend, backend, "attached filing").engine
         return None
 
     def _unusable(self, backend: str) -> str | None:

@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.40.1 (2027-01-02)
+
+- **Give AI helpers more room to finish.** Quick learning and catalog filing
+  now have separate output limits. The filing helper handles up to eight
+  memories at once. Incomplete answers report when the output limit was reached.
+- **Keep evidence with the right memory.** Tidy-up checks the scope of
+  statements and their citations more closely. Inventory and project
+  summaries use stricter checks for hostnames and addresses.
+
+## 0.40.0 (2027-01-01)
+
+- **Choose AI helpers on each computer.** In Learning, switch helpers on
+  or off and choose separate models and reasoning levels for quick learning
+  and catalog filing. The original agent still reviews each chat while
+  helpers are active. Headless clients can use the helpers command.
+- **Set a monthly limit.** Existing API allowances now renew on the first
+  of each month at midnight UTC. Complimentary calls appear separately.
+  The local meter counts billed and unknown usage and outstanding reservations.
+- **Let shared tidy-up follow your recent chats.** With normal routing, the
+  most recently used available agent handles shared upkeep. After 90 quiet
+  minutes, the main engine takes over again. See the next choice in Learning.
+
+## 0.39.2 (2026-12-31)
+
+- **Keep completed learning results when a token count is missing.** Text
+  about token usage in a conversation could interrupt learning after the
+  agent had already answered. KnowItAll2 now ignores malformed counts and
+  keeps processing the answer.
+
+## 0.39.1 (2026-12-31)
+
+- **Keep the conditions on standing rules.** Learning checks your original
+  instruction, including project limits and exceptions, through final review.
+- **Find the current setting.** Clear, dated corrections can replace an
+  earlier value while preserving other details and the original history.
+  Briefings and searches flag unresolved conflicts.
+- **Read more reliable catalog headlines.** When a short description would
+  change a limit, prohibition or exception, the catalog can show the original
+  wording or direct you to the full memory.
+
+## 0.39.0 (2026-12-31)
+
+- **Keep explicit standing rules through final review.** When a model wraps
+  your instruction in quotes, KnowItAll2 checks the original wording. The
+  final reviewer can correct a preference to a rule when your words support it.
+- **Choose who handles quick learning and catalog filing.** Both steps
+  default to your agent. Each can use an OpenAI API model with a shared
+  allowance on this computer. Final review stays with the original agent.
+
 ## 0.38.0 (2026-12-31)
 
 - **Choose which programs can find a memory.** Under Other programs, you

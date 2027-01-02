@@ -121,6 +121,7 @@ _TOOL_CALL_MARKUP = re.compile(r"</text>|</?parameter\b|</?invoke\b|</?function_
 # while a memory that shares one common word with the query is not shown.
 STRONG_MATCH_SHARE = 0.5
 PARTIAL_MATCH_SHARE = 0.3
+_ABSOLUTE_PATH = re.compile(r"""(?:^|[\s"'=(`])(?:[A-Za-z]:[\\/]|\\\\[^\\\s]+\\|/[\w.-]+/)[\w.-]""")
 PARTIAL_MATCHES_SHOWN = 3
 # A search that names a catalogued service, server, device or software, by its name or an alias, also shows up to
 # this many of the memories filed under it as how to reach it or where its sign-in is kept, below what matched. An agent that guessed the method ("nas1 ... credentials SMB access") was shown four memories about NFS,
@@ -702,6 +703,22 @@ class Memory:
         project_id = project.id if project is not None else None
         now = _parse_time(self._clock())
         weights, unknown = self._term_weights(terms, project_id=project_id, scope=scope)
+        # A missing action noun may be stored as a verb ("deletion" /
+        # "deleting"). Try the exact verb form without shortening technical
+        # identifiers or changing the word comparisons used for validation.
+        for word in list(unknown):
+            if word.isalpha() and len(word) >= 7 and word.endswith("tion"):
+                verb = _Term((word[:-3] + "ing",))
+                alternate, missing = self._term_weights([verb], project_id=project_id, scope=scope)
+                if not missing:
+                    unknown.remove(word)
+                    weights.pop(_Term((word,)))
+                    weights.update(alternate)
+                    match = _fts_match(list(weights))
+        # A concrete filesystem path can answer a location query even when
+        # that noun is absent. Keep this a partial match requiring the other
+        # keywords, since a path alone does not establish what it is for.
+        path_hint = len(unknown) == 1 and unknown[0] in {"location", "path", "folder", "directory"}
         total = sum(weights.values())
         candidates = self.store.search(match, project_id=project_id, scope=scope, limit=max(40, count * 6))
         ranked = []
@@ -709,6 +726,8 @@ class Memory:
             tokens = _row_tokens(row)
             covered = [term for term in weights if _covers(tokens, term)]
             share = sum(weights[term] for term in covered) / total
+            if path_hint and covered and len(covered) == len(weights) - 1 and _ABSOLUTE_PATH.search(row.text):
+                share = max(share, math.nextafter(STRONG_MATCH_SHARE, 0))
             # A partial match of a longer query shares more than one of its keywords.
             if share >= STRONG_MATCH_SHARE or (share >= PARTIAL_MATCH_SHARE and (len(covered) > 1 or len(terms) < 3)):
                 ranked.append((share, _score(row, rank, project_id, now), row))
@@ -931,12 +950,20 @@ class Memory:
                 return "\n".join(lines)
         return ""
 
+    def _conflict_notice(self, shown: list[str]) -> str:
+        conflicts = self.store.conflicting_ids(shown)
+        if not conflicts:
+            return ""
+        return "Check before relying on these memories. An unresolved conflict affects " + ", ".join(
+            f"[{key}]" for key in conflicts) + "."
+
     def _recall_rechecks(self, records: list[RecordRow]) -> str:
         if not records:
             return ""
         from .learning.maintenance import recall_rechecks
 
-        return "".join(f"\n[{target}] has an unresolved recheck against [{evidence}]. "
+        notice = self._conflict_notice([row.id for row in records])
+        return ("\n" + notice if notice else "") + "".join(f"\n[{target}] has an unresolved recheck against [{evidence}]. "
                        "Check both records before relying on the disputed detail."
                        for target, evidence in recall_rechecks(self, records))
 
@@ -1432,6 +1459,8 @@ class Memory:
             lines.force(f"(+{omitted} more; use recall to search.)")
         if notice:
             lines.force(notice)
+        if conflict := self._conflict_notice(shown):
+            lines.force(conflict)
         if project_id is not None:
             for line in self._task_lines(project_id=project_id, record_ids=[]):
                 lines.force(line)

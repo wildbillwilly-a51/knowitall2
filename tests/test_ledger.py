@@ -250,6 +250,20 @@ class GuardTests(HomeCase):
             self.assertIs(failures[0], error.exception)
             self.assertTrue(error.exception.engine_launched)
 
+    def test_malformed_usage_does_not_abort_or_repeat_a_completed_extraction(self):
+        def answer(command, **kwargs):
+            Path(command[command.index("-o") + 1]).write_text('{"memories": []}', encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0, b"", b"tokens used, including cached input\n")
+        engine = CodexCliExtractor(Path("fake-codex"), runner=answer)
+        engine.check_availability = True
+        with ledger.context(purpose="transcript-quick", source="codex"):
+            response = engine.run("session", schema=OUTPUT_SCHEMA, system_prompt="test")
+        self.assertEqual({"memories": []}, response)
+        self.assertIsNone(engine.last_usage)
+        [end] = self.events("end")
+        self.assertEqual(("ok", "confirmed"), (end["outcome"], end["launch"]))
+        self.assertEqual(1, len(self.events("start")))
+
     def test_the_codex_engine_reports_launches_and_its_model(self) -> None:
         def answer(command, **kwargs):
             Path(command[command.index("-o") + 1]).write_text('{"memories": []}', encoding="utf-8")

@@ -5,7 +5,7 @@ learn about your projects, systems, and preferences, learns more as you work,
 and gives Codex, Claude Code, and other MCP-capable agents the right context
 when they need it, without you having to manage it.
 
-> **Status:** pre-release, version 0.38.0. Source-available: free to install
+> **Status:** pre-release, version 0.40.1. Source-available: free to install
 > and use on your own computers; see [`NOTICE`](NOTICE). Testers: start with [`docs/testing.md`](docs/testing.md).
 
 ## Installing
@@ -164,9 +164,52 @@ runnable examples](docs/program-integration.md) before giving it access.
   - `knowitall2 learn --dry-run` lists sessions and planned calls.
     `knowitall2 learn --show <session>` displays the redacted session
     excerpts without calling a model;
-  - `--enable` records your consent. Learning calls run on the Claude Code or
-    the Codex engine already on your computer, on your existing login, sealed
-    from your tools and settings; `--backend claude-cli|codex-cli` chooses;
+  - `--enable` turns learning on. The default uses the Claude Code or Codex
+    engine on your computer with your existing login and no access to tools.
+    `--backend claude-cli|codex-cli` chooses the main engine.
+  - **Learning → AI helpers** is optional and off on new clients. Set
+    **Quick learning** and **Catalog filing** independently to the agent,
+    GPT-5.6 Luna, GPT-5.6 Terra or GPT-6 Luna. Each model has its own effort
+    setting. New preferences start with GPT-5.6 Luna at high for both jobs.
+    Existing configured routes keep their models, medium effort and fallback.
+    **Save helpers** saves just this card. The main Learning switch is separate.
+    Switching helpers off preserves preferences and restores normal routing.
+  - On Windows, save the OpenAI key in the local dashboard under the Windows
+    user who runs learning. Windows protects it with current-user DPAPI.
+    **Test connection** counts synthetic input tokens on the selected models.
+    It sends no chat and does not test generation. The mounted file named by
+    `KNOWITALL2_OPENAI_API_KEY_FILE` takes precedence, then
+    `KNOWITALL2_OPENAI_API_KEY`, then the Windows key. A missing or unreadable
+    configured file blocks API use. **Remove saved key** affects only the
+    Windows key. For headless clients see [Docker setup](docs/docker-client.md).
+  - Choose a **Monthly API limit** of $1 to $100 in whole dollars. Quick
+    learning and filing share one limit per client data home. It renews at
+    00:00 UTC on the first day of each month, with no carryover. Existing
+    allowance amounts become monthly limits. Only this month's receipts
+    count, including those from before the upgrade. Turning helpers off
+    and back on keeps the same balance.
+  - The client reserves the estimated maximum before generation because it
+    learns the payer afterward. A confirmed complimentary call releases the
+    full reservation. Developer and unknown payers count at estimated usage.
+    Missing receipts hold the reservation until settled or the month ends.
+    Calls belong to the month they started. With too little room for a call,
+    the fallback setting applies even if the call might have been free.
+    The meter cannot distinguish credits from charges to a payment method
+    or see spending by other clients.
+  - New configurations use the original agent when the helper cannot start,
+    including a missing key, exhausted budget or explicit provider rejection.
+    Choose **Wait** to disable fallback. After an ambiguous dispatch, invalid
+    reply or incomplete generation there is no second generation for that
+    attempt. A later filing run can retry. Final review covers quick work.
+    While helpers are active, final review waits for the agent that handled
+    the original chat. Profiles, questions and tidy-up stay with the installed
+    agents.
+  - **Helper usage over seven days** separates API tokens, gross estimates,
+    payer labels, failures and fallbacks by task. A successful API result
+    represents one estimated native call avoided. When enabled, the client
+    samples the prior 14 days of successful native receipts for each agent and
+    task. With at least three receipts, the median times successful helper
+    calls estimates native tokens avoided. Actual subscription savings vary.
   - `--start-from-now <agent>` treats an agent's existing sessions as already
     read, for history that is already captured elsewhere, and
     `--catch-up [FOLDER]` (`--since`, `--estimate`) learns from such sessions
@@ -182,6 +225,19 @@ runnable examples](docs/program-integration.md) before giving it access.
 - Ranking that prefers recently confirmed memories; your own statements never
   fade.
 - Background maintenance after each learning run:
+  - With normal chat routing on, shared tidy-up follows the agent you most
+    recently messaged on this computer. If both received prompts in the past
+    90 minutes, the most recent available one goes first. The main engine
+    breaks a tie. If none of those agents can run, tidy-up waits. After
+    90 quiet minutes, the main engine handles it again. A switch takes
+    effect at the next maintenance turn. Check `knowitall2 learn --status`
+    or **Learning → Who does the learning**.
+  - The prompt hook keeps just the last prompt time per agent here. The
+    computer holding the shared maintenance turn uses its own activity.
+    Learning stays off until enabled. Switching never changes the API
+    settings, adds calls to the daily allowances or authorizes learning
+    another agent's waiting chats. Explicit single-engine routing stays
+    in effect unless an API helper requires original-agent review.
   - reviews groups of related memories that changed since their last review;
   - merges duplicates, replaces outdated memories, and retires temporary
     status, under the same evidence rules as learning;

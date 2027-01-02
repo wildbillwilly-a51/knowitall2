@@ -32,9 +32,13 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("serve", help="run the MCP server on stdio (started by coding agents)")
     commands.add_parser("serve-once", help=argparse.SUPPRESS)
 
+    from .learning import helpers
+    helpers.add_parser(commands)
     headless = commands.add_parser('headless', help='manage both coding agents in a headless container')
     headless.add_argument('action', choices=('init', 'run', 'live', 'ready'))
     headless.add_argument('--interval', type=int, default=60, help='seconds between syncs (5 to 300)')
+    prompt = commands.add_parser("note-prompt", help="for hosts without prompt hooks: note a user's turn for upkeep")
+    prompt.add_argument("agent", choices=("claude-code", "codex"))
 
     serve_http = commands.add_parser(
         "serve-http", help="run a KnowItAll2 server that agents on several computers share (usually in Docker)",
@@ -329,6 +333,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         except (AttributeError, ValueError, OSError):
             pass
     arguments = build_parser().parse_args(argv)
+    if arguments.command == "helpers":
+        from .learning import helpers
+        return helpers.main(arguments)
+    if arguments.command == "note-prompt":
+        from .learning.engines import note_prompt
+        from .learning.state import load_settings
+
+        if load_settings().enabled:
+            try:
+                note_prompt(arguments.agent)
+            except OSError:
+                print("Could not record the prompt time.", file=sys.stderr)
+                return 1
+        return 0
     if arguments.command == 'headless':
         from .headless import main as headless_main
 

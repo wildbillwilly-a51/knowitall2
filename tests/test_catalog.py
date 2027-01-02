@@ -102,6 +102,36 @@ class FilingTests(CatalogTestCase):
         self.assertEqual((1, cataloguer.FILE_BATCH), (report.calls, report.filed))
         self.assertIsNone(self.store.get_meta(cataloguer.ATTACHED_FILE_SINCE))
 
+    def test_filing_keeps_bounds_conditions_and_authority_without_changing_memories(self):
+        examples = [
+            ("Atlas must not publish reports automatically.", "Atlas must publish reports automatically."),
+            ("Atlas must publish reports automatically.", "Atlas must not publish reports automatically."),
+            ("Atlas exports must contain no more than 32 files.", "Keep exports under 32 files."),
+            ("Only offline labs may skip verification before deploying Atlas.", "All deployments require verification."),
+            ("Atlas purge --dry-run previews deletion without removing anything.", "Always preview before deletion."),
+            ("When Atlas fails with an expired cache, refresh it.", "Refresh Atlas for all failures."),
+            ("Always ask me before deleting an Atlas snapshot.", "Deletion requires approval."),
+            ("Atlas reports use UTC and live under /var/reports.", "Reports use UTC-based folders."),
+            ("Atlas tests use sample data and require checksums.", "Atlas tests use toy data and require checksums."),
+        ]
+        rows = [self.save(source) for source, _ in examples]
+        engine = FakeEngine(file=[{"notes": [note(row, proposed) for row, (_, proposed) in zip(rows, examples)]}])
+        before = self.memory.recall("Atlas", project_path=self.project)
+        self.run_catalog(engine, budget=1)
+        self.assertEqual(before, self.memory.recall("Atlas", project_path=self.project))
+        notes = self.store.notes_for([row.id for row in rows])
+        for record in rows:
+            self.assertEqual(record, self.store.get(record.id))
+        for row in rows[:-1]:
+            self.assertEqual(row.text, notes[row.id]["headline"])
+        self.assertEqual(examples[-1][1], notes[rows[-1].id]["headline"])
+        long = self.save("Verify all packages before sending them to the remote archive after an audit. " * 2
+                         + "Only test builds are exempt.", subjects=["packages", "audit"])
+        title = cataloguer._headline(long, "All packages need verification.")
+        self.assertIn("packages", title)
+        self.assertIn("full memory", title)
+        self.assertLessEqual(len(title), cataloguer.HEADLINE_CHARACTERS)
+
     def test_memories_are_filed_under_systems_with_plain_headlines(self) -> None:
         address = self.save("vCenter vc01 is at 10.20.30.16 and manages two ESXi hosts.", source="observed")
         route = self.save("Use govc through jump01 for read-only vCenter inventory.")

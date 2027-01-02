@@ -188,7 +188,9 @@ def guarded(call):
         try:
             result = call(extractor, *args, **kwargs)
         except ExtractionError as exc:
-            if enabled and exc.blocking and exc.category != "cooldown":
+            # A local budget can reopen at rollover or when another reservation
+            # settles as complimentary. Recheck it without pausing the provider.
+            if enabled and exc.blocking and exc.category not in ("cooldown", "budget"):
                 try:
                     note(extractor.name, exc)
                 except (OSError, LockBusy, ValueError, TypeError, KeyError):

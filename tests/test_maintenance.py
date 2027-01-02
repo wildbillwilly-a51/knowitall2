@@ -466,6 +466,13 @@ class GateTests(MaintenanceTestCase):
         self.assertTrue(keeps_everything(sources, "NAS backups run nightly at 02:00 to /volume1/backups, encrypted "
                                                   "with restic, and are kept for 30 days on the offsite bucket."))
 
+    def test_combination_cannot_add_an_exception(self):
+        a = self.save("Iris reports are visible only to staff.")
+        b = self.save("Iris reports are visible only to staff except public samples.")
+        self.run_maintenance(FakeReviewer([[{"kind": "combine", "keep_id": "", "ids": [a.id, b.id],
+                                             "text": b.text, "reason": ""}]]))
+        self.assertEqual(["active", "active"], [self.status(r.id) for r in (a, b)])
+
     def test_a_combined_memory_is_dated_like_its_newest_input_and_drops_a_dispute(self) -> None:
         first = self.save("The NAS nas01 shares media over SMB.", subjects=["NAS"])
         self.clock.value = "2026-09-28T12:00:00Z"

@@ -42,7 +42,11 @@ def answer(path: str) -> tuple[int, Any]:
         if match is None:
             continue
         try:
-            return 200, route(parse_qs(parts.query), {}, match)
+            result = route(parse_qs(parts.query), {}, match)
+            if route is api.learning:
+                result.pop("api_learning", None)
+                result["settings"] = {k: v for k, v in result["settings"].items() if not k.startswith("api_")}
+            return 200, result
         except api.NotFound as exc:
             return 404, {"error": str(exc)}
         except MemoryInputError as exc:

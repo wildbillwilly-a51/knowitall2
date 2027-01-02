@@ -216,13 +216,13 @@ def _maintenance_notice(now: datetime) -> tuple[Notice | None, datetime | None]:
         from . import cover
         from .state import load_settings
 
-        if out := cover.main_engine_out(load_settings(), now=now):
+        if out := cover.upkeep_out(load_settings(), now=now):
             if not out["late"]:
-                return None, None   # it waits for the main engine, as intended
+                return None, None   # an ordinary pause
             since = out["since"].isoformat()
-            return Notice("maintenance", "engine:" + since, since,
-                          f"KnowItAll2 has not tidied up its memories since {since[:10]}, because {out['name']}, its "
-                          f"main engine, cannot run. {cover.main_engine_help(out)}"), None
+            return Notice("maintenance", f"engine:{out['name']}:{since}", since,
+                          f"KnowItAll2 tidy-up is waiting for {out['name']}, unavailable since {since[:10]}. "
+                          f"{cover.upkeep_help(out)}"), None
     if now - observed >= STALE_MAINTENANCE:
         try:
             last_start = _time(read_text(moments.learner_dir() / "last-start").strip())
