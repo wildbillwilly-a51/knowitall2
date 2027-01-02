@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "product": "knowitall2",
+  "channel": "stable",
+  "version": "0.40.1",
+  "sequence": 14,
+  "commit": "231360b81393f9e8ac50d005860eb13428483546",
+  "released": "2027-01-02T09:45:30Z",
+  "state_layout": 5,
+  "notes": "- Give AI helpers more room to finish. Quick learning and catalog filing now have separate output limits. The filing helper handles up to eight memories at once. Incomplete answers report when the output limit was reached.\n- Keep evidence with the right memory. Tidy-up checks the scope of statements and their citations more closely. Inventory and project summaries use stricter checks for hostnames and addresses.",
+  "images": {
+    "amd64": {
+      "file": "knowitall2-0.40.1-amd64.tar.gz",
+      "sha256": "f786a755b90dee546c1522653ea4de99ed6c5f9fb7381b8ca2a9f5acad7ebbc0",
+      "size": 49974780,
+      "reference": "knowitall2-server:0.40.1"
+    }
+  }
+}
